@@ -652,6 +652,11 @@ elif [[ $_mem_mb -le 2500 ]]; then TIER=2; SOCK_MAX=33554432;  SOCK_DEF=1048576
 elif [[ $_mem_mb -le 8500 ]]; then TIER=3; SOCK_MAX=67108864;  SOCK_DEF=2097152
 else                               TIER=4; SOCK_MAX=134217728; SOCK_DEF=2097152
 fi
+# Потолок АВТОтюнинга TCP — отдельно и ниже: вся TCP-память ядра (tcp_mem) — около 9% RAM, и на 4 ГБ пять
+# соединений по 64 МБ выбирали её целиком. Аудит флота: 44 тысячи обрывов TCPAbortOnMemory на одной такой ноде.
+# 16 МБ — это ещё ~1 Гбит/с на соединение при RTT 60 мс. SOCK_MAX остаётся сокетам с явным размером (UDP, QUIC).
+TCP_MAX=$SOCK_MAX
+if [[ $_mem_mb -le 4500 ]]; then TCP_MAX=16777216; elif [[ $_mem_mb -le 8500 ]]; then TCP_MAX=33554432; fi
 # tcp_ecn: 2 (пассивный — принимаем ECN от клиента, но НЕ инициируем на исходящих)
 # безопаснее 1 на путях с битыми middlebox (исходящие коннекты ноды к апстримам).
 TCP_ECN_MODE="${TCP_ECN_MODE:-2}"; [[ "$TCP_ECN_MODE" =~ ^[012]$ ]] || TCP_ECN_MODE=2
@@ -671,7 +676,7 @@ QDISC="${QDISC:-fq}"
 [[ "$QDISC" =~ ^(fq|fq_codel|cake)$ ]] || { warn "QDISC='$QDISC' не из fq|fq_codel|cake — беру fq"; QDISC=fq; }
 # overcommit: на tier1 (≤1.2G) heuristic (0) безопаснее агрессивного always-overcommit (1).
 OVERCOMMIT=1; [[ "$TIER" -le 1 ]] && OVERCOMMIT=0
-info "RAM-tier $TIER (~${_mem_mb} MB): sock_max=$SOCK_MAX def=$SOCK_DEF ecn=$TCP_ECN_MODE tfo=$TFO_VAL overcommit=$OVERCOMMIT qdisc=$QDISC"
+info "RAM-tier $TIER (~${_mem_mb} MB): sock_max=$SOCK_MAX tcp_max=$TCP_MAX def=$SOCK_DEF ecn=$TCP_ECN_MODE tfo=$TFO_VAL overcommit=$OVERCOMMIT qdisc=$QDISC"
 
 SYSCTL_FILE=/etc/sysctl.d/99-node-accelerator.conf
 SYSCTL_CT_FILE=/etc/sysctl.d/99-node-accelerator-conntrack.conf
@@ -774,8 +779,11 @@ port_in_list() {
 # protect, и на новой ноде порт Hysteria вида 36712 оставался без резерва до ре-рана.
 na_node_listen_ports() {
     local k u x
+    # xray — на любом адресе (nginx ходит к нему по 127.0.0.1 с тех же эфемерных портов), остальные
+    # (haproxy, nginx, контейнеры) — на внешних: такой порт исходящее соединение тоже могло занять
     ss -Htlnp 2>/dev/null \
-        | awk '/users:\(\("(xray|rw-core|rw-node)"/ { la = $4; sub(/.*:/, "", la); if (la ~ /^[0-9]+$/) print la }' || true
+        | awk '{ p = $4; sub(/.*:/, "", p); if (p !~ /^[0-9]+$/) next
+                 if ($0 ~ /users:\(\("(xray|rw-core|rw-node)"/ || $4 !~ /^(127\.|\[::1\]|\[::ffff:127\.)/) print p }' || true
     for k in TCP_PORTS UDP_PORTS; do
         u="${!k:-}"
         [[ -n "$u" ]] || u="$(sed -nE 's/^: "\$\{'"$k"':?=([^}]*)\}".*/\1/p' "$CONF_DIR/protect.conf" 2>/dev/null | tail -1)"
@@ -898,8 +906,8 @@ net.ipv4.tcp_sack                 = 1
 net.ipv4.tcp_window_scaling       = 1
 # 131072 — дефолт ядра с 4.20 (первое окно 64К). Прежнее 87380 из старых гайдов сужало
 # стартовое окно приёма на каждом соединении.
-net.ipv4.tcp_rmem                 = 4096 131072 $SOCK_MAX
-net.ipv4.tcp_wmem                 = 4096 65536 $SOCK_MAX
+net.ipv4.tcp_rmem                 = 4096 131072 $TCP_MAX
+net.ipv4.tcp_wmem                 = 4096 65536 $TCP_MAX
 net.ipv4.tcp_notsent_lowat        = 131072
 net.ipv4.tcp_ecn                  = $TCP_ECN_MODE
 net.ipv4.ip_local_port_range      = 10000 65535

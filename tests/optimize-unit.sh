@@ -222,7 +222,29 @@ expect "fs.nr_open не ниже, чем было" test "$(sv fs.nr_open)" = 107
 expect "vm.max_map_count не ниже дистрибутивного" test "$(sv vm.max_map_count)" = 1048576
 expect "optmem_max не ниже дефолта ядра" test "$(sv net.core.optmem_max)" -ge 131072
 expect "inotify: меньшее исходное поднимается до нашего минимума" test "$(sv fs.inotify.max_user_watches)" = 524288
-expect "tcp_rmem: стартовый буфер не ниже дефолта ядра (131072)" test "$(sv net.ipv4.tcp_rmem)" = "4096 131072 33554432"
+expect "tcp_rmem: стартовый буфер не ниже дефолта ядра (131072)" test "$(sv net.ipv4.tcp_rmem)" = "4096 131072 16777216"
+# порты в резерв: xray — на любом адресе, остальные — только на внешних (haproxy-хоп терял порт при перезапуске)
+awk '/^na_node_listen_ports\(\) \{/ { f = 1 } f { print } f && /^}$/ { ok = 1; exit } END { exit !ok }' "$OPT" > "$T/nlp.sh" || { echo "  ✘ нет na_node_listen_ports"; fail=1; }
+mkdir -p "$T/nlp"; cat > "$T/nlp/ss" <<'NLP'
+#!/bin/sh
+cat <<'R'
+LISTEN 0 4096 127.0.0.1:10085 0.0.0.0:* users:(("xray",pid=1,fd=1))
+LISTEN 0 4096 192.0.2.5:21004 0.0.0.0:* users:(("haproxy",pid=2,fd=1))
+LISTEN 0 4096 *:21005 *:* users:(("haproxy",pid=2,fd=2))
+LISTEN 0 4096 127.0.0.1:12345 0.0.0.0:* users:(("other",pid=3,fd=1))
+LISTEN 0 4096 [::1]:12346 [::]:* users:(("other",pid=3,fd=2))
+LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=4,fd=1))
+R
+NLP
+chmod +x "$T/nlp/ss"
+expect "резерв: haproxy на внешнем адресе — да, чужое на 127.0.0.1 — нет" test "$(PATH="$T/nlp:$PATH"; CONF_DIR=/nonexistent; TCP_PORTS=""; UDP_PORTS=""; detect_node_port() { :; }; . "$T/nlp.sh"; na_node_listen_ports | sort -n | paste -sd, -)" = "10085,21004,21005"
+# вся TCP-память ядра — около 9% RAM: с потолком 64 МБ пять соединений выбирали её на 4 ГБ, и ядро рвало остальные
+# исполняем РОВНО этот блок: от _mem_kb до строки с TCP_MAX, и только если он нашёлся целиком
+awk '/^_mem_kb=/ { f = 1 } f { print } f && /^if \[\[ \$_mem_mb -le 4500/ { ok = 1; exit } END { exit !ok }' "$OPT" > "$T/tiers.sh" && [ "$(grep -c '' "$T/tiers.sh")" -le 20 ] \
+    || { echo "  ✘ не смог извлечь расчёт потолков"; fail=1; echo 'TCP_MAX=0; SOCK_MAX=0' > "$T/tiers.sh"; }
+"$REAL_SED" -i.bak "s#/proc/meminfo#$T/mem1#" "$T/tiers.sh"
+tcpmax() { printf 'MemTotal: %s kB\n' "$1" > "$T/mem1"; ( . "$T/tiers.sh"; echo "$TCP_MAX/$SOCK_MAX" ); }
+expect "потолок TCP-буфера: 1, 4, 8 и 16 ГБ" test "$(tcpmax 1000000) $(tcpmax 4015000) $(tcpmax 8048000) $(tcpmax 16280000)" = "16777216/16777216 16777216/67108864 33554432/67108864 134217728/134217728"
 expect "kernel.panic = 10 (авторебут после паники)" test "$(sv kernel.panic)" = 10
 # общий сторож: ни один одночисловой «потолок» не опущен ниже исходного
 LOW=""

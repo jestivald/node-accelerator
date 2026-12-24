@@ -112,6 +112,8 @@ sandbox_paths() {
         -e "s#/etc/logrotate.d#$T/etc/logrotate.d#g" \
         -e "s#/etc/os-release#$T/etc/os-release#g" \
         -e "s#/etc/machine-id#$T/etc/machine-id#g" \
+        -e "s#/etc/default/grub#$T/etc/default/grub#g" \
+        -e "s#/boot/vmlinuz#$T/boot/vmlinuz#g" \
         -e "s#/tmp/na-fw-safety.pid#$T/na-fw-safety.pid#g" \
         -e "s#/etc/letsencrypt#$T/etc/letsencrypt#g" \
         -e "s#/root/.acme.sh#$T/root/.acme.sh#g" \
@@ -1077,6 +1079,7 @@ LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))
 LISTEN 0 128 0.0.0.0:10050 0.0.0.0:* users:(("monitor-agent",pid=20,fd=4))
 LISTEN 0 128 [::]:10050 [::]:* users:(("monitor-agent",pid=20,fd=5))
 LISTEN 0 4096 127.0.0.1:10085 0.0.0.0:* users:(("xray",pid=10,fd=8))
+LISTEN 0 4096 127.0.0.1:12345 0.0.0.0:* users:(("local-only",pid=30,fd=8))
 LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=5,fd=14))
 LTP
 # + исходящие UDP-сокеты xray на эфемерных портах (на ноде их десятки): не слушатели
@@ -1105,12 +1108,19 @@ grep_ok "input: маркер strict и живая accept расходятся" "
 grep_not "input: при живой accept нет policy drop" "policy drop на input" "$T/o17accept.txt"
 sed 's/^fw_mode=strict/fw_mode=skip/' "$T/protect.installed.orig" > "$PROT"
 env TERM=dumb NA_TEST_NO_TABLE=1 "$WBASH" "$DIAG" > "$T/o17f.txt" 2>/dev/null || true
+cp "$NFTD/ruleset" "$T/ruleset.own" 2>/dev/null || : > "$T/ruleset.own"
+printf 'table inet my_fw {\n\tchain input {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\ntable ip filter {\n\tchain FORWARD {\n\t\ttype filter hook forward priority filter; policy drop;\n\t}\n}\n' > "$NFTD/ruleset"
+NA_TEST_NO_TABLE=1 TERM=dumb "$WBASH" "$DIAG" > "$T/o17own.txt" 2>/dev/null || true
+grep_not "другой файрвол с policy drop — не «открыты миру»" "открыты миру" "$T/o17own.txt"
+grep_ok "…а кто их закрывает" "input закрывает другой файрвол (inet my_fw)" "$T/o17own.txt"
+cp "$T/ruleset.own" "$NFTD/ruleset"
 grep_ok "FW_MODE=skip: слушатель вне портов открыт миру — ▲" "▲  слушают публично вне разрешённых портов и открыты миру" "$T/o17f.txt"
 cp "$T/chain.orig" "$NFTD/chain-input"
 cp "$T/protect.installed.orig" "$PROT"
 # порт xray в эфемерном диапазоне без резерва — ▲; зарезервирован — тишина
-grep_ok  "xray :10085 в эфемерном диапазоне без резерва → ▲" "без резерва: 10085(xray)" "$T/o17c.txt"
-env TERM=dumb NA_TEST_RESV=10085,20000-20010 "$WBASH" "$DIAG" > "$T/o17e.txt" 2>/dev/null || true
+grep_ok  "xray :10085 в эфемерном диапазоне без резерва → ▲" "без резерва: 10050(monitor-agent) 10085(xray)" "$T/o17c.txt"
+grep_not "…чужой слушатель на 127.0.0.1 — не в счёт" "12345(" "$T/o17c.txt"
+env TERM=dumb NA_TEST_RESV=10050,10085,20000-20010 "$WBASH" "$DIAG" > "$T/o17e.txt" 2>/dev/null || true
 grep_not "зарезервирован → ▲ нет" "без резерва:" "$T/o17e.txt"
 cp "$T/chain.orig" "$NFTD/chain-input"
 rm -f "$SSD/listen-tp" "$SSD/listen-up"
@@ -1514,12 +1524,18 @@ grep_ok "node-agent: учитывается dport из фрагмента опе
 # …и если в маркере порта нет: правило держит фрагмент, ре-ран protect его сохранит
 cp "$PROT" "$T/prot.44"; sed 's/^node_port=.*/node_port=/' "$T/prot.44" > "$PROT"
 diag44 > "$T/o33mark.txt" 2>/dev/null
-grep_ok "node-agent: порта нет ни в маркере, ни во фрагментах — ✘" "✘  node-agent слушает :2222, а в маркере node_port=" "$T/o33mark.txt"
+grep_ok "node-agent: порт есть в живых правилах, но не в настройках — ▲: закроет ре-ран" "▲  node-agent слушает :2222: в живых правилах порт есть" "$T/o33mark.txt"
 mkdir -p "$T/etc/node-accelerator/na_filter.d/input"
 echo 'tcp dport { 443, 2222 } accept' > "$T/etc/node-accelerator/na_filter.d/input/agent.nft"
 diag44 > "$T/o33frag.txt" 2>/dev/null
 grep_ok "node-agent: порт держит na_filter.d/input — ✔" "✔  node-agent порт(ы) 2222 согласованы с живой цепочкой" "$T/o33frag.txt"
 rm -rf "${T:?}/etc/node-accelerator/na_filter.d"; cp "$T/prot.44" "$PROT"
+cp "$T/chain.44" "$NFTD/chain-input"; cp "$SSD/estab-mss" "$T/mss.44"
+printf '0 0 10.0.0.5:2222 203.0.113.5:40000\n' >> "$SSD/estab-mss"
+diag44 > "$T/o33live.txt" 2>/dev/null
+grep_not "node-agent: своего правила нет, но панель из WHITELIST на связи — не ✘" "✘  node-agent" "$T/o33live.txt"
+grep_ok "…а справка" "соединение с панелью есть — она в WHITELIST" "$T/o33live.txt"
+cp "$T/mss.44" "$SSD/estab-mss"
 # FW_MODE=open: правил на порт агента нет намеренно — порты и так открыты, ✘ здесь ложный
 sed 's/policy drop/policy accept/' "$T/chain.44" > "$NFTD/chain-input"
 diag44 > "$T/o33open.txt" 2>/dev/null
@@ -1750,6 +1766,23 @@ grep_not "CS allowlist: при scope SSH подсказка CAPI не нужна
 NA_TEST_CS_TABLE=1 diag44 --json > "$T/o37old.json" 2>/dev/null
 check "CS allowlist: старый cscli, остаётся сверка с парсером" 1 "$(jget "$T/o37old.json" whitelist_drift_crowdsec)"
 rm -rf "${T:?}/etc/crowdsec"
+
+echo "== 37b. v4.4: закреплённый GRUB и обрывы из-за TCP-памяти =="
+mkdir -p "$T/etc/default/grub.d" "$T/boot"
+echo 'GRUB_DEFAULT="saved"' > "$T/etc/default/grub"; : > "$T/boot/vmlinuz-6.18.47-x64v3-xanmod1"; : > "$T/boot/vmlinuz-6.18.69-x64v3-xanmod2"
+printf '#!/bin/sh\n[ "$1" = list ] && echo "saved_entry=gnulinux-6.18.47-x64v3-xanmod1-advanced-x"\n' > "$BIN/grub-editenv"; chmod +x "$BIN/grub-editenv"
+diag44 > "$T/o37pin.txt" 2>/dev/null
+grep_ok "GRUB закреплён на прежнем ядре — ▲" "▲  установлено ядро 6.18.69-x64v3-xanmod2, а GRUB закреплён" "$T/o37pin.txt"
+rm -f "${T:?}/boot/vmlinuz-6.18.69-x64v3-xanmod2"; diag44 > "$T/o37pin2.txt" 2>/dev/null
+grep_ok "закреплён, но новее ядра нет — справка" "[*] GRUB закреплён (GRUB_DEFAULT=saved" "$T/o37pin2.txt"
+echo 'GRUB_DEFAULT=0' > "$T/etc/default/grub.d/90-own.cfg"; diag44 > "$T/o37pin3.txt" 2>/dev/null
+grep_not "drop-in снял закрепление — молчим" "GRUB закреплён" "$T/o37pin3.txt"
+rm -rf "${T:?}/etc/default" "${T:?}/boot" "${BIN:?}/grub-editenv"
+[[ ! -f "$T/proc/net/netstat" ]] || cp "$T/proc/net/netstat" "$T/netstat.44"
+printf 'TcpExt: SyncookiesSent TCPAbortOnMemory ListenDrops\nTcpExt: 0 44042 0\n' > "$T/proc/net/netstat"
+diag44 > "$T/o37mem.txt" 2>/dev/null
+grep_ok "TCPAbortOnMemory — ▲" "▲  ядро рвало TCP-соединения из-за нехватки TCP-памяти: TCPAbortOnMemory=44042" "$T/o37mem.txt"
+if [[ -f "$T/netstat.44" ]]; then cp "$T/netstat.44" "$T/proc/net/netstat"; else rm -f "${T:?}/proc/net/netstat"; fi
 
 echo "== 38. v4.4: мусор из одной утилиты не роняет весь документ =="
 for t in sysctl wc cat; do

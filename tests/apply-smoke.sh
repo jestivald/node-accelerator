@@ -815,6 +815,10 @@ run "$T/v44-lr1.log" TCP_PORTS=443
     || bad "v4.4 ручные правила: не показаны или нет подсказки"
 grep -q 'tcp dport 8443' "$T/v44-lr1.log" && bad "v4.4 ручные правила: порт прошлой настройки принят за ручное правило"
 grep -qE 'restart na-fw-safety.timer|start na-firewall' "$NA_TEST_SYSTEMCTL_LOG" && bad "v4.4 ручные правила: файрвол тронут до остановки"
+cp "$T/state/protect.installed" "$T/marker.keep"
+sed "s/^nft_sha256=.*/nft_sha256=$(sha256sum "$NFTF" | awk '{print $1}')/" "$T/marker.keep" > "$T/state/protect.installed"
+run "$T/v44-lr1b.log"; [ "$rc" -eq 4 ] || bad "v4.4 ручные правила: метка сошлась (na-fw до 4.4 её пересчитывал) — и правила стёрты молча (exit $rc)"
+cp "$T/marker.keep" "$T/state/protect.installed"
 # DRY_RUN — показывает, но не падает
 set +e; env ENABLE_CROWDSEC=0 REMNAWAVE_NONINTERACTIVE=1 DRY_RUN=1 bash "$T/scripts/protect.sh" > "$T/v44-lr2.log" 2>&1; rc=$?; set -e
 { [ "$rc" -eq 0 ] && grep -qF 'набор frontlist_v4' "$T/v44-lr2.log"; } || bad "v4.4 ручные правила: DRY_RUN их не показал (exit $rc)"

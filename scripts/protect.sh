@@ -1589,9 +1589,9 @@ load_includes() {
             [[ -f "$_f" && ! -L "$_f" ]] || continue
             _body="$(cat "$_f")"
             if [[ "$_kind" == table ]]; then
-                INCLUDE_TABLE+=$'\n'"    # ── локальное: $_f"$'\n'"$_body"$'\n'
+                INCLUDE_TABLE+=$'\n'"    # ── локальное: $_f"$'\n'"$_body"$'\n'"    # ── конец локального"$'\n'
             else
-                INCLUDE_INPUT+=$'\n'"        # ── локальное: $_f"$'\n'"$_body"$'\n'
+                INCLUDE_INPUT+=$'\n'"        # ── локальное: $_f"$'\n'"$_body"$'\n'"        # ── конец локального"$'\n'
             fi
             INCLUDE_N=$((INCLUDE_N+1))
         done
@@ -1896,19 +1896,19 @@ keep_local_rules() {   # keep_local_rules <список lost_rules> <прежн�
     ok "ручные правила перенесены — теперь они переживут любой ре-ран: $(ls "$f_in" "$f_tb" 2>/dev/null | paste -sd' ' - || true)"
 }
 local_rules_guard() {
-    local cur="$CONF_DIR/na_filter.nft" tmp lost mark
-    local -a base=("$NFT_NEW")
+    local cur="$CONF_DIR/na_filter.nft" tmp lost
     tmp="$(mktemp -d)" || return 0
     nft -t list table inet na_filter > "$tmp/live" 2>/dev/null || : > "$tmp/live"
     cat "$STATE_DIR/protect.installed" "$CONF_DIR/protect.conf" > "$tmp/known" 2>/dev/null || true
-    base+=("$tmp/known"); : > "$tmp/prev"
+    : > "$tmp/frag"
     if [[ -r "$cur" ]]; then
-        # файл таким и записан прошлым прогоном — ручных правок в нём нет, а живое с ним сверяем
-        mark="$(sed -n 's/^nft_sha256=//p' "$STATE_DIR/protect.installed" 2>/dev/null | tail -n 1 || true)"
-        if [[ -n "$mark" && "$(sha256sum "$cur" | awk '{print $1}')" == "$mark" ]]; then base+=("$cur"); else cat "$cur" > "$tmp/prev"; fi
+        # фрагмент из na_filter.d, который оператор убрал сам, — не потеря
+        awk '/# ── локальное: /{f=1} /# ── конец локального|# уже забаненные/{f=0} f' "$cur" > "$tmp/frag"
+        cat "$cur" > "$tmp/all"
     fi
-    cat "$tmp/prev" "$tmp/live" > "$tmp/all"
-    lost="$(lost_rules "$tmp/all" "${base[@]}")" || lost=""
+    # контрольной сумме в маркере не верим: na-fw до v4.4 пересчитывал её и поверх ручных правок
+    cat "$tmp/live" >> "$tmp/all"
+    lost="$(lost_rules "$tmp/all" "$NFT_NEW" "$tmp/known" "$tmp/frag")" || lost=""
     rm -rf "${tmp:?}"
     [[ -n "$lost" ]] || return 0
     warn "в действующем файрволе есть своё — вписано руками в na_filter.nft или в живую таблицу, в новом файле его не будет:"
@@ -2963,6 +2963,7 @@ case "$cmd" in
         else say "сейфти не взведён — подтверждать нечего, na_filter на месте"; fi ;;
     allow)
         [[ -f "$NFT_FILE" ]] || die "нет $NFT_FILE — protect не ставился (или FW_MODE=skip)"
+        sha_was="$(sha256sum "$NFT_FILE" | awk '{print $1}')"
         case "$sub" in
             list)
                 has_table || note "живой таблицы na_filter нет — правила сейчас не действуют"
@@ -3064,8 +3065,9 @@ case "$cmd" in
                 fi
             done
         fi
-        # 6) хэш файла в маркере: правка через na-fw — не «ручная»
-        if [[ -f "$STATE_DIR/protect.installed" ]]; then
+        # 6) хэш файла в маркере: правка через na-fw — не «ручная». Но если файл уже был правлен руками, метку
+        # не освежаем: иначе диагностика перестаёт о нём предупреждать
+        if grep -qxF "nft_sha256=$sha_was" "$STATE_DIR/protect.installed" 2>/dev/null; then
             sha="$(sha256sum "$NFT_FILE" | awk '{print $1}')"
             sed -i.na-tmp -E "s/^nft_sha256=.*/nft_sha256=$sha/" "$STATE_DIR/protect.installed" && rm -f "$STATE_DIR/protect.installed.na-tmp"
         fi

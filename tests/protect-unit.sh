@@ -486,7 +486,8 @@ table inet na_filter {
 }
 NF
     echo 203.0.113.7 > "$F/live/na_filter.whitelist_v4"
-    printf 'nft_sha256=old\n' > "$F/state/protect.installed"
+    printf 'nft_sha256=%s\n' "$(sha256sum "$F/etc/na_filter.nft" | awk '{print $1}')" > "$F/state/protect.installed"
+    sha0="$(cat "$F/state/protect.installed")"
     fw() { PATH="$F/bin:$PATH" "$WBASH" "$F/na-fw" "$@" 2>&1; }
     live() { paste -sd' ' "$F/live/$1" 2>/dev/null || true; }   # live <таблица.набор>
     # только v4 при пустом v6-whitelist: под pipefail grep по пустой семье ронял na-fw посередине
@@ -523,7 +524,12 @@ SCN
     check "allow add: CrowdSec-yaml пересобран" 1 "$(grep -c '"198.51.100.9"' "$F/crowdsec/parsers/s02-enrich/na-whitelist.yaml")"
     # парсер действует только на журнал этой ноды — решения CAPI снимает лишь allowlist
     check "allow add: адрес в allowlist CrowdSec" 1 "$(grep -c '^allowlists add node-accelerator 198.51.100.9$' "$F/cscli.log")"
-    check "allow add: хэш в маркере обновлён" 0 "$(grep -c '^nft_sha256=old$' "$F/state/protect.installed")"
+    check "allow add: хэш в маркере обновлён" "нет|да" "$([[ "$(cat "$F/state/protect.installed")" == "$sha0" ]] && echo да || echo нет)|$(grep -qx "nft_sha256=$(sha256sum "$F/etc/na_filter.nft" | awk '{print $1}')" "$F/state/protect.installed" && echo да || echo нет)"
+    # файл уже правлен руками: метку не освежаем — иначе диагностика перестаёт об этом говорить
+    cp "$F/state/protect.installed" "$F/marker.keep"; echo 'nft_sha256=рука' > "$F/state/protect.installed"
+    fw allow add 198.51.100.200 >/dev/null; fw allow del 198.51.100.200 >/dev/null
+    check "na-fw поверх ручной правки метку не освежает" "nft_sha256=рука" "$(cat "$F/state/protect.installed")"
+    cp "$F/marker.keep" "$F/state/protect.installed"
     fw allow del 203.0.113.7 >/dev/null
     check "allow del: убран из conf" 1 "$(grep -c 'WHITELIST:=198.51.100.9,2001:db8::5}' "$F/etc/protect.conf")"
     check "allow del: убран из файла" 0 "$(grep -c '203.0.113.7' "$F/etc/na_filter.nft")"

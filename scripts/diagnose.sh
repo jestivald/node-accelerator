@@ -364,6 +364,23 @@ dnat_guard_live() {
         echo -1
     fi
 }
+# foreign_hook <input|forward> [drop] — чужие таблицы nft со своей цепочкой на этом хуке (с drop — только с
+# policy drop): файрвол соседнего стека или самого оператора. Docker, CrowdSec и iptables-nft — не в счёт.
+foreign_hook() {
+    _to 10 nft -t list ruleset 2>/dev/null | awk -v hook="$1" -v pol="${2:-}" '
+        $1 == "table" { t = $2 " " $3; skip = ($3 ~ /^(na_|crowdsec|docker)/ || ($2 ~ /^ip6?$/ && $3 ~ /^(nat|filter|raw|mangle|security)$/)); next }
+        !skip && /hook / { for (i = 1; i < NF; i++) if ($i == "hook" && $(i + 1) == hook && (pol == "" || $0 ~ "policy " pol)) if (!s[t]++) l = l (l ? ", " : "") t }
+        END { print l }'
+}
+# grub_pinned — пункт меню, на котором закреплён GRUB (GRUB_DEFAULT=saved + saved_entry); rc=1 — не закреплён
+grub_pinned() {
+    local d e
+    d="$(cat /etc/default/grub /etc/default/grub.d/*.cfg 2>/dev/null | sed -nE "s/^[[:space:]]*GRUB_DEFAULT=[\"']?([^\"'#]*)[\"']?.*/\1/p" | tail -n 1)"
+    [[ "$d" == saved ]] && command -v grub-editenv >/dev/null 2>&1 || return 1
+    e="$(grub-editenv list 2>/dev/null | sed -n 's/^saved_entry=//p')"
+    [[ -n "$e" ]] || return 1
+    echo "$e"
+}
 # fw_live_ports tcp|udp — сервисные порты из ЖИВЫХ правил (то, что действует сейчас):
 # per-port наборы cc4_<порт> (TCP: `meter cc4_443` на nft 1.0.6, `@cc4_443` на 1.1) и
 # udp4_<порт> (UDP).
@@ -912,11 +929,11 @@ node_eph_unreserved() {
     [[ "$lo" =~ ^[0-9]+$ && "$hi" =~ ^[0-9]+$ ]] || return 0
     resv="$(val net.ipv4.ip_local_reserved_ports)"
     while IFS=$'\t' read -r a p pr; do
-        [[ "$pr" == xray || "$pr" == rw-core || "$pr" == rw-node ]] || continue
-        (( p >= lo && p <= hi )) || continue
+        [[ "$p" =~ ^[0-9]+$ ]] && (( p >= lo && p <= hi )) || continue
         port_in_list "$p" "$resv" && continue
         [[ " $out " == *" $p($pr) "* ]] || out+="${out:+ }$p($pr)"
-    done < <(listen_rows tcp; listen_rows udp)
+    done < <({ listen_rows tcp | while IFS=$'\t' read -r a p pr; do addr_public "$a" && printf '%s\t%s\t%s\n' "$a" "$p" "$pr"; done
+               { listen_rows tcp; listen_rows udp; } | awk -F'\t' '$3 == "xray" || $3 == "rw-core" || $3 == "rw-node"'; } | sort -u -t$'\t' -k2,3)
     echo "$out"
 }
 
@@ -1443,6 +1460,15 @@ if [[ "${KREL,,}" == *xanmod* ]]; then
     pass "XanMod-ядро активно ($KREL) → BBRv3 доступен"
     if XMU="$(xanmod_update)"; then
         info "доступно обновление XanMod: ${XMU#* } (пакет ${XMU%% *}, по кэшу apt) — apt-get install --only-upgrade ${XMU%% *} + ребут в окно обслуживания"
+    fi
+    # GRUB_DEFAULT=saved с записанным пунктом: новое ядро встанет, но после ребута нода молча вернётся в старое
+    if GRUB_PIN="$(grub_pinned)"; then
+        XM_NEW="$(for f in /boot/vmlinuz-*xanmod*; do [[ -f "$f" ]] && echo "${f##*/vmlinuz-}"; done | sort -V | tail -n 1)"
+        if [[ -n "$XM_NEW" && "$XM_NEW" != "$KREL" && "$GRUB_PIN" != *"$XM_NEW"* ]]; then
+            wrn "установлено ядро $XM_NEW, а GRUB закреплён на другом пункте ($GRUB_PIN) — ребут его не поднимет: grub-reboot на новый пункт, после проверки — grub-set-default"
+        else
+            info "GRUB закреплён (GRUB_DEFAULT=saved, пункт $GRUB_PIN): после обновления ядра новый пункт надо выбрать самому — grub-reboot, затем grub-set-default"
+        fi
     fi
 else
     if [[ "$XM_EN" == 0 ]]; then
@@ -2056,7 +2082,9 @@ DNAT_P="$(dnat_ports)"
 if [[ -n "$DNAT_P" ]]; then
     case "$(dnat_guard_live)" in
         1) info "опубликованы через DNAT: $DNAT_P — под защитой na_filter (dnat_guard=1)" ;;
-        0) wrn "опубликованы через DNAT мимо na_filter: $DNAT_P — переход в dnat_guard в живом forward не найден (protect v4.2 — dnat_guard)" ;;
+        0)  FWD_OWN="$(foreign_hook forward)"
+            if [[ -n "$FWD_OWN" ]]; then info "опубликованы через DNAT мимо na_filter: $DNAT_P — но forward стерегут другие таблицы: $FWD_OWN (что именно они режут, смотри в них)"
+            else wrn "опубликованы через DNAT мимо na_filter: $DNAT_P — переход в dnat_guard в живом forward не найден (protect v4.2 — dnat_guard)"; fi ;;
         *) info "опубликованы через DNAT: $DNAT_P — na_filter не стоит или не прочитана, она их не стережёт" ;;
     esac
 fi
@@ -2089,7 +2117,9 @@ if [[ -n "$LST_OUT" ]]; then
         strict) info "слушают публично, но strict их режет (доступны только whitelist/флоту): $LST_OUT — если сервис нужен всем, добавь порт в TCP_PORTS/UDP_PORTS" ;;
         # open — по замыслу (динамические inbound'ы 3x-ui): открыты, но с per-IP лимитами
         open)   info "слушают вне перечисленных портов (FW_MODE=open — открыты по замыслу, с per-IP лимитами): $LST_OUT" ;;
-        *)      wrn "слушают публично вне разрешённых портов и открыты миру (na_filter ${FW_MODE_NOW:-нет} — правил нет): $LST_OUT" ;;
+        *)      IN_OWN="$(foreign_hook input drop)"
+                if [[ -n "$IN_OWN" ]]; then info "слушают публично, na_filter не стоит, но input закрывает другой файрвол ($IN_OWN): $LST_OUT — что из них открыто, решает он"
+                else wrn "слушают публично вне разрешённых портов и открыты миру (na_filter ${FW_MODE_NOW:-нет} — правил нет): $LST_OUT"; fi ;;
     esac
 fi
 NOL=""
@@ -2196,6 +2226,14 @@ elif [[ "$C_UDPERR" -gt 0 && "$C_UDPIN" -gt 0 && $(( C_UDPERR * 100 / C_UDPIN ))
 else
     info "UDP RcvbufErrors = $C_UDPERR с загрузки (рост к следующему запуску покажет дельта — снимок сохранён)"
 fi
+# TCP-память ядра кончалась: соединения при этом не тормозят, а рвутся — и нигде, кроме счётчика, этого не видно
+TCP_OOM="$(awk '/^TcpExt:/{ if (!h) { for (i = 2; i <= NF; i++) n[i] = $i; h = 1; next } for (i = 2; i <= NF; i++) if (n[i] == "TCPAbortOnMemory") print $i }' /proc/net/netstat 2>/dev/null)"
+if [[ "$TCP_OOM" =~ ^[0-9]+$ ]] && (( TCP_OOM > 0 )); then
+    TCP_OOM_T="ядро рвало TCP-соединения из-за нехватки TCP-памяти: TCPAbortOnMemory=$TCP_OOM с загрузки (tcp_mem=$(val net.ipv4.tcp_mem | tr '\t' ' '), потолок буфера $(val net.ipv4.tcp_rmem | awk '{print $3}'))"
+    if (( TCP_OOM >= 100 )); then wrn "$TCP_OOM_T — на нодах до 8 ГБ его снижает ре-ран optimize 4.4"
+    else info "$TCP_OOM_T"; fi
+fi
+unset TCP_OOM TCP_OOM_T
 # Переполнение accept-очереди: SYN/ACK отброшен, клиент ждёт ретрансмита (секунды)
 if [[ "$DW" -ge 0 && "$D_LOVF" -ge 0 ]]; then
     if [[ "$D_LOVF" -gt 0 ]]; then
@@ -2256,10 +2294,17 @@ if [[ -n "$NP_DET" ]]; then
                 NP_MARK_MISS+="${NP_MARK_MISS:+,}$_np"
             fi
         done
-        if [[ -n "$NP_MISS" ]]; then
+        # правила нет, но панель на связи — её адрес в WHITELIST, и он принят раньше любых портов
+        NP_LIVE=""
+        for _np in ${NP_MISS//,/ }; do
+            [[ -n "$(ss -tnH state established 2>/dev/null | awk -v p="$_np" '{ l = $3; sub(/.*:/, "", l) } l == p && $4 !~ /^(127\.|\[::1\])/ { print; exit }')" ]] && NP_LIVE+="${NP_LIVE:+,}$_np"
+        done
+        if [[ -n "$NP_MISS" && "$NP_LIVE" == "$NP_MISS" ]]; then
+            info "node-agent слушает :$NP_MISS, своего правила у порта нет, но соединение с панелью есть — она в WHITELIST. Сменится её адрес — обнови WHITELIST"
+        elif [[ -n "$NP_MISS" ]]; then
             bad "node-agent слушает :$NP_MISS, но этого dport нет в живой input-цепочке — проверь правила или прогони protect (NODE_PORT=auto)"
         elif [[ -n "$NP_MARK_MISS" ]]; then
-            bad "node-agent слушает :$NP_MARK_MISS, а в маркере node_port=${NP_FW:-?} — проверь конфигурацию перед ре-раном protect"
+            wrn "node-agent слушает :$NP_MARK_MISS: в живых правилах порт есть, а в настройках protect (node_port=${NP_FW:-?}) — нет, ре-ран его закроет. Закрепить: NODE_PORT=…,$NP_MARK_MISS или фрагмент в na_filter.d/input"
         else
             pass "node-agent порт(ы) $NP_DET согласованы с живой цепочкой (node_port=${NP_FW:-?})"
         fi
