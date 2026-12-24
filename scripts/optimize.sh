@@ -1716,13 +1716,23 @@ if [ "${1:-}" = stop ]; then
     zramctl --reset "$d" 2>/dev/null
     rm -f "$own"; exit 0
 fi
-modprobe zram 2>/dev/null || exit 0
+# Отказ — код 1: с exit 0 юнит на буте был «зелёным», а нода — без swap'а.
+modprobe zram 2>/dev/null || { echo "na-zram: модуль zram не загрузился" >&2; exit 1; }
 case "$(swapon --show=NAME --noheadings 2>/dev/null)" in *"/dev/zram"*) exit 0;; esac
 SIZE="$(awk '/^MemTotal:/{printf "%d", $2*1024/2}' /proc/meminfo 2>/dev/null)"
-[ -n "$SIZE" ] || exit 0
-DEV="$(zramctl --find --size "$SIZE" --algorithm lz4 2>/dev/null || zramctl --find --size "$SIZE" 2>/dev/null || true)"
-[ -n "$DEV" ] || exit 0
-# отказ — устройство освободить и сказать правду: с exit 0 юнит на буте был «зелёным» без swap'а
+[ -n "$SIZE" ] || { echo "na-zram: не прочитан MemTotal" >&2; exit 1; }
+# Только что созданное устройство ещё держит udev (blkid), и zramctl отвечает «Device or resource busy»:
+# до v4.4 lz4 из-за этого почти никогда не ставился, а загруженный бут изредка оставался без swap'а вовсе.
+DEV=""
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    udevadm settle --timeout=5 >/dev/null 2>&1
+    DEV="$(zramctl --find --size "$SIZE" --algorithm lz4 2>/dev/null)" && [ -n "$DEV" ] && break
+    # lz4 в ядре нет — алгоритм по умолчанию
+    DEV=""; [ "$i" -lt 6 ] || DEV="$(zramctl --find --size "$SIZE" 2>/dev/null)" || DEV=""
+    [ -z "$DEV" ] || break
+    sleep 0.3
+done
+[ -n "$DEV" ] || { echo "na-zram: zramctl не дал устройство" >&2; exit 1; }
 if ! mkswap "$DEV" >/dev/null 2>&1 || ! swapon -p 100 "$DEV" 2>/dev/null; then
     zramctl --reset "$DEV" 2>/dev/null
     echo "na-zram: $DEV — mkswap/swapon не прошёл" >&2; exit 1

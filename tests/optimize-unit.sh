@@ -998,6 +998,21 @@ printf '#!/bin/sh\nexit 0\n' > "$ZT/bin/mkswap"; chmod +x "$ZT/bin"/*
 z9() { rc=0; : > "$ZT/calls"; PATH="$ZT/bin:$PATH" "$WBASH" "$ZT/na-zram-setup" "$@" > "$ZT/out" 2>&1 || rc=$?; }
 z9
 expect "включение: своё устройство записано" grep -qx /dev/zram1 "$ZT/own"
+# udev держит только что созданное устройство: первые попытки — «Device or resource busy»
+cp "$ZT/bin/zramctl" "$ZT/zramctl.ok"; rm -f "$ZT/own"
+cat > "$ZT/bin/zramctl" <<ZC
+#!/bin/sh
+echo "zramctl \$*" >> "$ZT/calls"; [ "\$1" = --find ] || exit 0
+n=\$(grep -c -- --find "$ZT/calls"); [ "\$n" -gt "\${STUB_ZRAM_BUSY:-3}" ] || { echo "zramctl: /dev/zram1: failed to reset: Device or resource busy" >&2; exit 1; }
+echo /dev/zram1
+ZC
+printf '#!/bin/sh\nexit 0\n' > "$ZT/bin/sleep"; cp "$ZT/bin/sleep" "$ZT/bin/udevadm"; chmod +x "$ZT/bin"/*
+z9
+expect "устройство занято udev — ждём и берём его" test "$rc $(cat "$ZT/own" 2>/dev/null)" = "0 /dev/zram1"
+expect "…с lz4, а не с алгоритмом по умолчанию" test "$(grep -- --find "$ZT/calls" | tail -1 | grep -c lz4)" = 1
+rm -f "$ZT/own"; STUB_ZRAM_BUSY=99 z9
+expect "так и не освободилось — код 1, а не зелёный юнит без swap'а" test "$rc" = 1
+cp "$ZT/zramctl.ok" "$ZT/bin/zramctl"; z9
 printf 'Filename Type Size Used Priority\n/dev/zram0 partition 1 0 100\n/dev/zram1 partition 1 0 100\n' > "$ZT/swaps"
 z9 stop
 expect "stop: снят только свой zram1" test "$(grep '^swapoff' "$ZT/calls")" = "swapoff /dev/zram1"
