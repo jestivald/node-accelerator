@@ -332,7 +332,7 @@ YML
 # NA_TEST_SCOPE_FAIL=1 — правила проходят nft -c, но не загружаются (ни юнитом, ни напрямую)
 printf '#!/bin/sh\necho "$*" >> "%s/nft.log"\ncase "$*" in "-f "*) [ "${NA_TEST_SCOPE_FAIL:-0}" = 1 ] && exit 1;; esac\nexit 0\n' "$CS" > "$CS/bin/nft"
 # NA_TEST_BOUNCER_DOWN=1 — bouncer не поднимается (set-only без таблицы): is-active ≠ 0
-printf '#!/bin/sh\necho "$*" >> "%s/systemctl.log"\ncase "$*" in "is-enabled --quiet crowdsec-nft-scope.service") exit 1;; "is-active --quiet crowdsec-firewall-bouncer") [ "${NA_TEST_BOUNCER_DOWN:-0}" = 1 ] && exit 3;; "restart na-crowdsec-scope.service") [ "${NA_TEST_SCOPE_FAIL:-0}" = 1 ] && exit 1;; esac\nexit 0\n' "$CS" > "$CS/bin/systemctl"
+printf '#!/bin/sh\necho "$*" >> "%s/systemctl.log"\ncase "$*" in "is-enabled --quiet crowdsec-nft-scope.service") exit 1;; "is-active --quiet crowdsec-firewall-bouncer") [ "${NA_TEST_BOUNCER_DOWN:-0}" = 1 ] && exit 3; c="'"$CS"'/polls"; n=$(cat "$c" 2>/dev/null || echo 0); echo $((n+1)) > "$c"; [ "$n" -ge "${NA_TEST_BOUNCER_LATE:-0}" ] || exit 3;; "restart na-crowdsec-scope.service") [ "${NA_TEST_SCOPE_FAIL:-0}" = 1 ] && exit 1;; esac\nexit 0\n' "$CS" > "$CS/bin/systemctl"
 printf '#!/bin/sh\nexit 0\n' > "$CS/bin/sleep"
 chmod +x "$CS/bin"/*
 sed -n '/^# ─── Область действия блок-листов CrowdSec/,/^# ─── Сейфти-таймер/p' "$PROTECT" | sed '$d' \
@@ -346,7 +346,8 @@ else
 CONF_DIR='$CS/conf'; BACKUP='$CS/backup'; CS_BOUNCER_YAML='$CS/bouncer.yaml'
 CROWDSEC_SCOPE='$1'; SSH_NFT='22, 2200'; SSH_EFF='22,2200'; WL4='203.0.113.7, 198.51.100.0/29'; WL6=''
 . '$CS/scope.sh'
-crowdsec_scope_apply" 2>&1
+crowdsec_scope_apply
+echo \"eff=\$CROWDSEC_SCOPE_EFF\"" 2>&1
     }
     OUT="$(cs_run ssh)"
     check "ssh: bouncer переведён в set-only (обе семьи)" 2 "$(grep -c 'set-only: true' "$CS/bouncer.yaml")"
@@ -381,6 +382,15 @@ crowdsec_scope_apply" 2>&1
           "$(grep -cE '^(stop|start|restart) crowdsec-firewall-bouncer' "$CS/systemctl.log")"
     # bouncer не поднялся в set-only (нет таблицы, старый процесс снёс и т.п.) — назад на all
     : > "$CS/systemctl.log"
+    # LAPI перечитывает настройки: первый запуск баунсера отвергнут, systemd повторит через 10 с — ждём дольше и поднимаем сами
+    rm -f "$CS/polls"; : > "$CS/systemctl.log"; OUT="$(NA_TEST_BOUNCER_LATE=13 cs_run ssh)"
+    check "баунсер поднялся не сразу — область всё равно SSH" "1|0" "$(grep -c 'eff=ssh' <<<"$OUT")|$(grep -c 'возвращаю CROWDSEC_SCOPE=all' <<<"$OUT")"
+    check "…и поднимали его сами, не дожидаясь systemd" да "$([[ "$(grep -c '^start crowdsec-firewall-bouncer$' "$CS/systemctl.log")" -ge 3 ]] && echo да || echo нет)"
+    # область уже стояла: баунсер не поднялся вовсе — клиентские порты блок-листам не открываем
+    OUT="$(NA_TEST_BOUNCER_DOWN=1 cs_run ssh)"
+    check "баунсер не поднялся на ре-ране — область остаётся на SSH и об этом сказано" "1|1|0" \
+          "$(grep -c 'eff=ssh' <<<"$OUT")|$(grep -c 'область остаётся на SSH' <<<"$OUT")|$(grep -c 'возвращаю CROWDSEC_SCOPE=all' <<<"$OUT")"
+    rm -f "$CS/sys/na-crowdsec-scope.service"   # первое переключение: прежней области нет — как раньше, назад на all
     OUT="$(NA_TEST_BOUNCER_DOWN=1 cs_run ssh)"
     check "ssh, bouncer не поднялся → предупреждение и откат на all" 1 \
           "$(printf '%s\n' "$OUT" | grep -c 'возвращаю CROWDSEC_SCOPE=all')"

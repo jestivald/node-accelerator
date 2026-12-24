@@ -621,7 +621,10 @@ CS_LEGACY_FLAG="$STATE_DIR/crowdsec-legacy-scope.disabled"
 _cs_bouncer_up() {   # _cs_bouncer_up [<таблица> <набор>] — bouncer active (и набор на месте)
     local n=0
     until systemctl is-active --quiet crowdsec-firewall-bouncer 2>/dev/null; do
-        (( ++n > 10 )) && return 1
+        (( ++n > 45 )) && return 1
+        # LAPI, перечитывая настройки, отвечает баунсеру «access forbidden», тот выходит, а systemd повторит
+        # его только через RestartSec (10 с). Ждали мы те же 10 с — и область уезжала на все порты
+        (( n % 5 )) || systemctl start crowdsec-firewall-bouncer >/dev/null 2>&1 || true
         sleep 1
     done
     [[ -z "${1:-}" ]] || nft list set ip "$1" "$2" >/dev/null 2>&1
@@ -648,7 +651,8 @@ _cs_to_all() {   # bouncer снова сам ставит правила (на �
     systemctl start crowdsec-firewall-bouncer >/dev/null 2>&1 || true
 }
 crowdsec_scope_apply() {
-    local want="$CROWDSEC_SCOPE" t4 t6 s4 s6 wl4 wl6 legacy=crowdsec-nft-scope.service
+    local want="$CROWDSEC_SCOPE" t4 t6 s4 s6 wl4 wl6 legacy=crowdsec-nft-scope.service was_ssh=0
+    if [[ -f "$CS_SCOPE_UNIT" ]] || systemctl is-enabled --quiet "$legacy" 2>/dev/null; then was_ssh=1; fi
     [[ -f "$CS_BOUNCER_YAML" ]] || { info "CrowdSec scope: конфига bouncer'а нет ($CS_BOUNCER_YAML) — пропуск"; return 0; }
     if [[ "$want" == ssh ]] && ! grep -qE '^[[:space:]]+set-only:' "$CS_BOUNCER_YAML"; then
         warn "CrowdSec scope: bouncer без опции set-only (старая версия) — блок-листы остаются на ВСЕХ портах (как CROWDSEC_SCOPE=all)"
@@ -736,12 +740,23 @@ CSU
     # через сам юнит, а не голым `nft -f`: до v4.4 он оставался enabled, но ни разу не
     # запущенным — systemctl показывал inactive при живых правилах, и работает ли он вообще,
     # выяснялось только на ребуте
-    local loaded=1
+    local loaded=1 n=0
+    # баунсеру нужна готовая LAPI, а её настройки мы перечитали только что
+    if command -v cscli >/dev/null 2>&1; then
+        until timeout 5 cscli lapi status >/dev/null 2>&1; do (( ++n > 20 )) && break; sleep 1; done
+    fi
     systemctl restart na-crowdsec-scope.service >/dev/null 2>&1 || nft -f "$CS_SCOPE_NFT" 2>/dev/null || loaded=0
     systemctl start crowdsec-firewall-bouncer >/dev/null 2>&1 || true
     # не загрузились — на месте могла остаться таблица прошлого прогона со старым портом SSH: bouncer
     # с ней «жив», а маркер обещал бы новый порт
     if [[ "$loaded" == 0 ]] || ! _cs_bouncer_up "$t4" "$s4"; then
+        # Область уже работала до нас, и правила на месте: не поднялся только баунсер. Открыть блок-листам все
+        # порты — отрезать клиентов за CGNAT ради SSH; systemd поднимет его сам, как только ответит LAPI.
+        if [[ "$loaded" == 1 && "$was_ssh" == 1 ]]; then
+            warn "CrowdSec: баунсер не поднялся за 45 с — область остаётся на SSH, баны пока не действуют. Проверь: systemctl status crowdsec-firewall-bouncer"
+            CROWDSEC_SCOPE_EFF=ssh
+            return 0
+        fi
         warn "CrowdSec scope: правила не загрузились или bouncer не поднялся в set-only (нет набора $s4) — возвращаю CROWDSEC_SCOPE=all, чтобы CrowdSec не остался без правил"
         _cs_to_all
         CROWDSEC_SCOPE_EFF=all
