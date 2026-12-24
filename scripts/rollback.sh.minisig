@@ -1,4 +1,4 @@
-untrusted comment: node-accelerator v4.3
-RUQrJghT9nkdBIKTFs6MLXVapaq//NCZtlT+H4SG+IEoEDPT4hHgCob7eF3xwN/g4lrjTLL5vaSmpPIizxJt4YkT0i3ofBRmjgI=
-trusted comment: timestamp:1795463150	file:rollback.sh	hashed
-FOawWLr8GV7KN1C/6hYfwFf94ZtYGpdhsvScXWGbdKxzMPumHA8l7SX+r7vP5Gqbq5L/TPjLZpw7NTuOzTanCg==
+untrusted comment: signature from minisign secret key
+RUQrJghT9nkdBB129Rj87v04rWhL4vtnJvOMok1qc5yiYsCtoxx4VRYanEuj7/maqDurwFomEtKgWJH8gf3qD8PcSjxmG90C3wk=
+trusted comment: node-accelerator v4.4 scripts/rollback.sh
+Zh/qcepm1N762FA+BVUQYqkBG2IHGjVQ/GwMjTLpMdBBuBek+WlWEXaCT9yqheMymbEiCTmeZ4+Xi+f/nSVOCQ==
