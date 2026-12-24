@@ -234,6 +234,10 @@ jobs:
           done
       - name: правило CROWDSEC_SCOPE=ssh грузится nft этой ОС (whitelist с auto-merge)
         run: bash tests/cs-scope-nft.sh
+      - name: na-fw, блок-листы и fleet-sync на nft этой ОС (auto-merge, замена набора)
+        # v4.4: удаление сети из whitelist на nft 1.0.2–1.0.6 стирало и отдельные адреса внутри неё,
+        # а nft 0.9.3 отвергал каждое обновление блок-листов после первого — заглушка nft этого не видит.
+        run: bash tests/lists-nft.sh
       - name: protect.sh DRY_RUN (дефолты — генерация + nft -c)
         run: DRY_RUN=1 REMNAWAVE_NONINTERACTIVE=1 bash scripts/protect.sh
       - name: protect.sh DRY_RUN (full-feature — blocklists/fleet/whitelist-only/ban-once → nft -c)

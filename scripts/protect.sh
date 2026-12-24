@@ -1969,7 +1969,7 @@ write_fleet_sync() {
         echo '#!/usr/bin/env bash'
         echo '# na-fleet-sync — держит адреса нод флота в nft-наборах na_fleet_v4/v6 (ставит protect.sh,'
         echo '# снимает rollback). Функции ниже вшиты из lib/common.sh.'
-        declare -f ip4_ok ip6_ok v6_full_stream
+        declare -f ip4_ok ip6_ok v6_full_stream nft_set_replace
         cat <<'FSYNC'
 # Наборы принимаются сразу после whitelist. Источник (из /etc/node-accelerator/fleet.env):
 #   1) REMNAWAVE_NODES_URL — статический список БЕЗ токена панели на ноде: JSON того же
@@ -1978,7 +1978,7 @@ write_fleet_sync() {
 #      на заданный оператором URL. CADDY_AUTH_API_TOKEN (опц.) → X-Api-Key для Caddy
 #      Security / Tiny Auth перед панелью.
 # Fail-safe: источник недоступен, ответ оборван или не разобран → прошлый список НЕ трогаем
-# (last-known-good). Список меняется целиком одной nft-транзакцией, а удачный ложится и на диск
+# (last-known-good). Набор меняется целиком (nft_set_replace), а удачный список ложится и на диск
 # (fleet.nft): его поднимает na-firewall.service, не дожидаясь панели. Успех отмечается в
 # fleet-sync.last — na-diagnose показывает его возраст (протухший токен виден, а не молчит).
 set -u
@@ -2090,25 +2090,24 @@ while IFS= read -r a; do
         printf '%s %s\n' "$a" "$x" >> "$TMP/names"
     done
 done < "$TMP/addr"
-V4="$(sort -u "$TMP/v4" | paste -sd, -)"
+sort -u -o "$TMP/v4" "$TMP/v4"
 # один IPv6 в двух записях (2001:db8::1 и 2001:0db8::1) nft считает повтором и отвергает весь список
-V6="$(paste -d' ' <(v6_full_stream < "$TMP/v6") "$TMP/v6" | sort -u -k1,1 | cut -d' ' -f2 | paste -sd, -)"
-[ -n "$V4$V6" ] || keep "в ответе нет ни одного адреса (строк не с адресами: $bad)"
+paste -d' ' <(v6_full_stream < "$TMP/v6") "$TMP/v6" | sort -u -k1,1 | cut -d' ' -f2 | awk 'NF' > "$TMP/v6.u"
+{ [ -s "$TMP/v4" ] || [ -s "$TMP/v6.u" ]; } || keep "в ответе нет ни одного адреса (строк не с адресами: $bad)"
+err="$({ nft_set_replace inet na_filter na_fleet_v4 < "$TMP/v4" && nft_set_replace inet na_filter na_fleet_v6 < "$TMP/v6.u"; } 2>&1)" \
+    || keep "nft не принял список: $err"
 {
     echo "flush set inet na_filter na_fleet_v4"
-    [ -n "$V4" ] && echo "add element inet na_filter na_fleet_v4 { $V4 }"
+    [ -s "$TMP/v4" ] && echo "add element inet na_filter na_fleet_v4 { $(paste -sd, "$TMP/v4") }"
     echo "flush set inet na_filter na_fleet_v6"
-    [ -n "$V6" ] && echo "add element inet na_filter na_fleet_v6 { $V6 }"
+    [ -s "$TMP/v6.u" ] && echo "add element inet na_filter na_fleet_v6 { $(paste -sd, "$TMP/v6.u") }"
 } > "$TMP/upd.nft"
-err="$(nft -f "$TMP/upd.nft" 2>&1)" || keep "nft не принял список: $(head -n 1 <<<"$err" | cut -c 1-200)"
 # копия на диск — через переименование: ребут посреди записи не должен оставить половину файла
 put() { cp "$1" "$2.new" && mv -f "$2.new" "$2"; }
 mkdir -p "$STATE"
 put "$TMP/upd.nft" "$SNAP"; put "$TMP/names" "$NAMES"
 date +%s > "$STAMP"; chmod 0644 "$STAMP"
-n4=$(printf '%s' "$V4" | tr ',' '\n' | grep -c . || true)
-n6=$(printf '%s' "$V6" | tr ',' '\n' | grep -c . || true)
-msg="whitelist нод обновлён: ${n4} v4 + ${n6} v6 (из $(redact_url "$SRC"))"
+msg="whitelist нод обновлён: $(wc -l < "$TMP/v4") v4 + $(wc -l < "$TMP/v6.u") v6 (из $(redact_url "$SRC"))"
 [ "$bad" -gt 0 ] && msg="$msg; пропущено строк не с адресами: $bad"
 [ -n "$stale" ] && msg="$msg; не разрешились, взяты прошлые адреса:$stale"
 [ -n "$lost" ] && msg="$msg; не разрешились:$lost"
@@ -2123,7 +2122,7 @@ write_blocklist_update() {
         echo '#!/usr/bin/env bash'
         echo '# na-blocklist-update — обновляет nft-наборы blocklist_v4/v6 из публичных threat-фидов (ставит'
         echo '# protect.sh, снимает rollback). Функции ниже вшиты из lib/common.sh.'
-        declare -f ip6_ok v6_full_stream
+        declare -f ip6_ok v6_full_stream nft_set_replace
         cat <<'BLUP'
 # Источники: Spamhaus DROP (json v4+v6), FireHOL Level 1 (v4), опц. Tor exit-list.
 # Плюс /etc/node-accelerator/custom-blocklist.txt (локальные дополнения оператора).
@@ -2165,8 +2164,8 @@ clean4() {
           printf "%.0f %d\n", ip, p }
         END { printf "%d %d\n", wide, junk > note }'
 }
-# merge4 — «число длина» → список для nft без вложенных сетей: nft 0.9.x (Ubuntu 20.04, Debian 11)
-# отвергает весь список («interval overlaps»), если адрес фида лежит внутри сети соседнего
+# merge4 — «число длина» → список для nft без вложенных сетей: адрес одного фида внутри сети другого
+# старые nft считают наложением интервалов, да и набор так вдвое короче
 merge4() {
     sort -k1,1n -k2,2n | awk '
         $1 < end { next }
@@ -2246,17 +2245,22 @@ if [ -r "$CUSTOM" ]; then
     clean6 < "$CUSTOM" > "$TMP/custom.v6"; say_note "$CUSTOM (v6)"
 fi
 
-apply() {   # apply <4|6> — набор семейства целиком, одной транзакцией
+apply() {   # apply <4|6> — набор семейства целиком
     local set="$TMP/set$1" err
     cat "$D"/*.v"$1" "$TMP/custom.v$1" 2>/dev/null | "merge$1" > "$set"
     if [ ! -s "$set" ]; then
         [ "$1" = 4 ] && log "0 v4-записей (фиды недоступны?) — last-known-good"
         return 1
     fi
-    { echo "flush set inet na_filter blocklist_v$1"
-      echo "add element inet na_filter blocklist_v$1 { $(paste -sd, "$set") }"; } > "$TMP/live$1.nft"
-    if err="$(nft -f "$TMP/live$1.nft" 2>&1)"; then cp "$TMP/live$1.nft" "$D/live$1.nft"; return 0; fi
-    log "blocklist_v$1: nft не принял список — last-known-good: $(head -n 1 <<<"$err" | cut -c 1-200)"
+    if err="$(nft_set_replace inet na_filter "blocklist_v$1" < "$set" 2>&1)"; then
+        { echo "flush set inet na_filter blocklist_v$1"
+          echo "add element inet na_filter blocklist_v$1 { $(paste -sd, "$set") }"; } > "$D/live$1.nft"
+        return 0
+    fi
+    log "blocklist_v$1: nft не принял список — last-known-good: $err"
+    # замена в два шага (nft 0.9.3) могла оставить набор пустым — возвращаем прошлый удачный
+    nft list set inet na_filter "blocklist_v$1" 2>/dev/null | awk '/elements = \{/ { f = 1 } END { exit !f }' \
+        || { [ -s "$D/live$1.nft" ] && nft -f "$D/live$1.nft" 2>/dev/null; }
     return 1
 }
 ok=0
@@ -2621,7 +2625,7 @@ write_na_fw() {
 # Код возврата: 0 — сделано, 2 — сделано не во всех слоях (что именно — в строках [!]), 1 — отказ.
 # Функции до «set -euo» вшиты из lib/common.sh.
 NAFWH
-        declare -f ip4_ok ip6_ok v6_full_stream v6_full na_safety_pid
+        declare -f ip4_ok ip6_ok v6_full_stream v6_full na_safety_pid nft_set_replace
         cat <<'NAFW'
 set -euo pipefail
 CONF_DIR=/etc/node-accelerator
@@ -2689,18 +2693,17 @@ live_elems() {   # live_elems 4|6 — живой whitelist; слитые сос�
     [[ "$1" == 6 ]] && re='[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}'
     nft list set inet na_filter "whitelist_v$1" 2>/dev/null | sed -n '/elements = {/,/}/p' | grep -oE "$re(/[0-9]+|-$re)?" | paste -sd' ' - || true
 }
-# Живой набор правится поэлементно, итог проверяется по факту: отказ nft раньше глотался, а отчёт
-# всё равно был «обновлён во всех слоях». Аргументы: <семейство таблицы> <таблица> <набор> <4|6> [<адрес>]
-live_sync() {   # перечитать набор из файла одной транзакцией — без мгновения с пустым whitelist
-    local list; list="$(file_elems "$4" | paste -sd, -)"
-    { echo "flush set $1 $2 $3"; [[ -z "$list" ]] || echo "add element $1 $2 $3 { $list }"; } | nft -f - 2>/dev/null
-}
+# Живой набор = файл. Отказ nft раньше глотался, а отчёт всё равно был «обновлён во всех слоях».
+# Аргументы: <семейство таблицы> <таблица> <набор> <4|6> [<адрес>]
+live_sync() { file_elems "$4" | nft_set_replace "$1" "$2" "$3" 2>/dev/null; }
 live_add() {   # отказ — ещё не беда: адрес может быть уже покрыт сетью из набора (старый nft такой add отвергает)
     nft add element "$1" "$2" "$3" "{ $5 }" 2>/dev/null || nft get element "$1" "$2" "$3" "{ $5 }" >/dev/null 2>&1 || live_sync "$@"
 }
-live_del() {   # слитый с соседом в интервал (auto-merge) адрес поэлементно не удаляется, а в файле его уже нет
-    nft delete element "$1" "$2" "$3" "{ $5 }" 2>/dev/null || live_sync "$@"
-}
+# Удаляем не поэлементно, а перечитывая набор: он с auto-merge, и соседние адреса с сетями склеены в
+# один интервал. `delete element` на нём ведёт себя по-разному: nft 1.0.2–1.0.6 вместе с сетью стирал
+# отдельно внесённые адреса внутри неё (панель теряла доступ), 1.0.9+ выбивал дыру в сети, которая
+# осталась в файле, 0.9.x отказывал.
+live_del() { live_sync "$@"; }
 lock() {   # один исполнитель на файрвол: параллельный прогон protect перезаписал бы файл и вернул баны
     command -v flock >/dev/null 2>&1 || return 0
     mkdir -p "$STATE_DIR"; exec 9>"$STATE_DIR/protect.lock"
@@ -2821,8 +2824,6 @@ case "$cmd" in
             tmp="$(mktemp "$SCOPE_NFT.XXXXXX")"
             awk -v l4="$s4l" -v l6="$s6l" '/# na-wl4$/{print l4; next} /# na-wl6$/{print l6; next} {print}' "$SCOPE_NFT" > "$tmp"
             mv -f "$tmp" "$SCOPE_NFT"
-            # поэлементно, как основной whitelist: на nft 0.9.x `flush` + `add` всем списком
-            # падает целиком («interval overlaps»), если адрес лежит внутри CIDR из того же списка
             for x in "${items[@]}"; do
                 f="${x%% *}"; a="${x#* }"; tb="$t4"; fm=ip; [[ "$f" == 6 ]] && { tb="$t6"; fm=ip6; }
                 [[ -n "$tb" ]] || continue

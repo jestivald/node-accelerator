@@ -43,10 +43,18 @@ CURL
 # nft: транзакции — по семействам; refuse4/refuse6 — отказ именно этого набора
 cat > "$T/bin/nft" <<'NFT'
 #!/bin/sh
-[ "$1" = -f ] || exit 0
-case "$(head -n 1 "$2")" in *blocklist_v4) f=4;; *) f=6;; esac
-[ -f "$REC/refuse$f" ] && { echo "Error: interval overlaps with an existing one" >&2; exit 1; }
-cp "$2" "$REC/live$f"
+case "$1" in
+    list) case "$*" in *blocklist_v4) f=4;; *) f=6;; esac; [ -f "$REC/live$f" ] && sed 's/^add element/elements = {/' "$REC/live$f"; exit 0 ;;
+    flush) case "$*" in *blocklist_v4) f=4;; *) f=6;; esac; rm -f "$REC/live$f"; exit 0 ;;
+    -f) ;;
+    *) exit 0 ;;
+esac
+cat "$2" > "$REC/tx"
+case "$(head -n 1 "$REC/tx")" in *blocklist_v4*) f=4;; *) f=6;; esac
+[ -f "$REC/refuse$f" ] && { echo "Error: syntax error, unexpected newline" >&2; exit 1; }
+# nft 0.9.3: flush в той же транзакции не замечен — список с прежними сетями отвергнут
+[ -f "$REC/old" ] && [ -f "$REC/live$f" ] && grep -q '^flush' "$REC/tx" && { echo "Error: interval overlaps with an existing one" >&2; exit 1; }
+cp "$REC/tx" "$REC/live$f"
 NFT
 cat > "$T/bin/logger" <<'LOG'
 #!/bin/sh
@@ -110,6 +118,13 @@ hasnt 4 192.0.2.150; check $? "::ffff:192.0.2.150 не превратился в
 [ "$(grep -o '2a01:0db8:[0-9a-f:]*' "$REC/live6" | wc -l)" -eq 1 ]; check $? "один IPv6 в двух записях — один элемент"
 ! grep -qE '8\.8\.8\.8|8\.0\.0\.0|0\.0\.0\.0/0|fe80|400' "$REC/live4" "$REC/live6"; check $? "опечатки /0, 1.2.3.400 и link-local в набор не попали"
 { logged 'custom-blocklist.txt (v4): отброшено 1' && logged 'custom-blocklist.txt (v6): отброшено 1' && logged 'custom-blocklist.txt (v4): не разобрано строк: 1'; }; check $? "…и названы в журнале"
+
+echo "== nft 0.9.3: замена набора в два шага =="
+: > "$REC/old"; printf '192.0.2.90\n' > "$REC/feed/firehol_level1.netset"
+go
+{ has 4 192.0.2.90 && has 4 198.51.96.0/20; }; check $? "набор обновился (до v4.4 — «last-known-good» на каждом прогоне)"
+! logged 'nft не принял'; check $? "…и без отказа в журнале"
+rm -f "$REC/old"
 
 echo "== семейства независимы =="
 : > "$REC/refuse6"; rm -f "$REC/live4"; printf '192.0.2.79\n' > "$REC/feed/firehol_level1.netset"

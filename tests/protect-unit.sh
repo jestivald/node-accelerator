@@ -435,8 +435,7 @@ else
         -e "s#/etc/crowdsec/parsers/s02-enrich#$F/crowdsec/parsers/s02-enrich#g" \
         -e 's#\[\[ \${EUID:-\$(id -u)} -eq 0 \]\] || die "нужен root"#:#' "$F/gen/na-fw" > "$F/na-fw"
     # nft с памятью: элементы наборов лежат в live/<таблица>.<набор> по строке. add/delete/get/flush
-    # меняют и читают их, как настоящий; notable — таблицы na_filter нет; merged/<адрес> — адрес слит
-    # с соседом в интервал и поэлементно не удаляется (auto-merge старых nft)
+    # меняют и читают их, как настоящий; notable — таблицы na_filter нет; nosync — nft -f отказывает
     cat > "$F/bin/nft" <<NFT
 #!/bin/sh
 D="$F/live"
@@ -447,7 +446,7 @@ one() {   # one <команда> element <семейство> <таблица> <
         case "\$op" in
             add) grep -qxF -- "\$e" "\$f" 2>/dev/null || echo "\$e" >> "\$f" ;;
             get) grep -qxF -- "\$e" "\$f" 2>/dev/null || exit 1 ;;
-            delete) [ ! -e "$F/merged/\$e" ] && grep -qxF -- "\$e" "\$f" 2>/dev/null || exit 1
+            delete) grep -qxF -- "\$e" "\$f" 2>/dev/null || exit 1
                     grep -vxF -- "\$e" "\$f" > "\$f.n"; mv "\$f.n" "\$f" ;;
         esac
     done
@@ -477,7 +476,7 @@ exit 0
 SC
     printf '#!/bin/sh\necho "$*" >> "%s/cscli.log"\ncase "$*" in "decisions delete --ip 192.0.2.66") echo "3 decision(s) deleted";; "decisions delete"*) echo "0 decision(s) deleted";; esac\n[ ! -e "%s/csfail" ]\n' "$F" "$F" > "$F/bin/cscli"
     printf '#!/bin/sh\nexit 0\n' > "$F/bin/sleep"
-    chmod +x "$F/bin"/*; mkdir -p "$F/active" "$F/merged"
+    chmod +x "$F/bin"/*; mkdir -p "$F/active"
     printf ': "${FW_MODE:=strict}"\n: "${WHITELIST:=203.0.113.7}"\n' > "$F/etc/protect.conf"
     cat > "$F/etc/na_filter.nft" <<'NF'
 table inet na_filter {
@@ -538,15 +537,17 @@ SCN
     fw allow add 2001:db8::6 >/dev/null; fw allow add 2001:0db8::6 >/dev/null
     check "add: тот же IPv6 в другой записи не задваивается" 1 "$(grep -o '2001:[0-9a-f:]*' "$F/etc/na_filter.nft" | wc -l | tr -d ' ')"
     fw allow del 2001:db8::6 >/dev/null
-    # адрес, слитый с соседом в интервал, поэлементно не удаляется — набор перечитывается из файла
-    fw allow add 198.51.100.10 >/dev/null; : > "$F/merged/198.51.100.10"
+    # del перечитывает набор из файла: поэлементное удаление из склеенного auto-merge набора у
+    # разных nft стирает лишнее или выбивает дыру в сети (на настоящем nft — tests/lists-nft.sh)
+    fw allow add 198.51.100.10 >/dev/null; : > "$F/nft.log"
     rc=0; fw allow del 198.51.100.10 >/dev/null || rc=$?
-    check "del слитого с соседом адреса: набор перечитан из файла" "0|198.51.100.9" "$rc|$(live na_filter.whitelist_v4)"
+    check "del: набор перечитан из файла, а не правлен поэлементно" "0|198.51.100.9|0" \
+          "$rc|$(live na_filter.whitelist_v4)|$(grep -c 'delete element inet na_filter whitelist' "$F/nft.log")"
     fw allow add 198.51.100.10 >/dev/null; : > "$F/nosync"
     rc=0; OUT="$(fw allow del 198.51.100.10)" || rc=$?
     check "…не вышло и так — сказано прямо, код 2 (а не «во всех слоях»)" "2|1|0" \
           "$rc|$(grep -c 'не удалён из живого сета' <<<"$OUT")|$(grep -c 'во всех слоях (' <<<"$OUT")"
-    rm -f "$F/merged"/* "$F/nosync"; echo 198.51.100.9 > "$F/live/na_filter.whitelist_v4"; echo 198.51.100.9 > "$F/live/crowdsec.na_wl4"
+    rm -f "$F/nosync"; echo 198.51.100.9 > "$F/live/na_filter.whitelist_v4"; echo 198.51.100.9 > "$F/live/crowdsec.na_wl4"
     # сейфти снял таблицу, а файл остался: раньше add печатал «обновлён во всех слоях» при пустом фаерволе
     : > "$F/notable"
     rc=0; OUT="$(fw allow add 198.51.100.11)" || rc=$?
