@@ -421,7 +421,11 @@ apt_install() {
         na_dpkg_repair
         na_apt install -y -qq -f >/dev/null 2>&1 || true
         na_apt update -qq 2>/dev/null || true
-        na_apt install -y -qq --no-install-recommends "$@" >/dev/null
+        na_apt install -y -qq --no-install-recommends "$@" >/dev/null || {
+            local rc=$?
+            [[ "${OS_ID:-}:${OS_VER:-}" != debian:11 ]] || warn "Debian 11 снята с поддержки 31.08.2026: пакеты из её репозиториев убирают (отсюда 404). Обнови систему до Debian 12/13 или поправь источники в /etc/apt/sources.list"
+            return "$rc"
+        }
     fi
 }
 

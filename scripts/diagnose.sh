@@ -1938,7 +1938,7 @@ if nft -t list table inet na_filter >/dev/null 2>&1; then
     if [[ -n "$NFT_SHA_MARK" && -r "$NFT_FILE" ]]; then
         NFT_SHA_NOW="$(file_sha256 "$NFT_FILE")"
         if [[ -n "$NFT_SHA_NOW" && "$NFT_SHA_NOW" != "$NFT_SHA_MARK" ]]; then
-            wrn "$NFT_FILE правлен руками после прогона protect (sha256 ≠ маркеру) — ре-ран protect его перезапишет; локальные правила — в $(mark_val include_dir | grep . || echo "$CONF_DIR/na_filter.d")/*.nft"
+            wrn "$NFT_FILE правлен руками после прогона protect (sha256 ≠ маркеру) — свои правила держи в $(mark_val include_dir | grep . || echo "$CONF_DIR/na_filter.d")/input/*.nft; ре-ран protect 4.4 остановится и покажет, что пропадёт (NA_LOCAL_RULES=keep — перенести)"
         else
             [[ -n "$NFT_SHA_NOW" ]] && pass "$NFT_FILE совпадает с записанным protect (ручных правок нет)"
         fi

@@ -28,6 +28,8 @@
 #   PORTSCAN_LOG_RATE=60               строк [na portscan] в МИНУТУ в журнал (0 = не
 #   PORTSCAN_LOG_BURST=30              логировать вовсе; на бан не влияет — он по meter'ам)
 #   ENABLE_PORTSCAN_BAN=1  ENABLE_CROWDSEC=1  ENABLE_SYNPROXY=0
+#   NA_LOCAL_RULES=keep|drop             правила, вписанные руками в na_filter.nft: перенести в na_filter.d
+#                                        и продолжить | стереть. Не задан — прогон остановится (код 4)
 #   CROWDSEC_STRICT=1                  ставить CrowdSec ТОЛЬКО из пиннингованного APT-репо;
 #                                      не поднялся — пропустить (0 = разрешить curl|bash)
 #   UDP_BULK_PORTS=""                  порты объёмного UDP-туннеля (Hysteria2/TUIC): свой,
@@ -1579,21 +1581,24 @@ rate_set icmp6 ipv6_addr "$ICMP_RATE" "$ICMP_BURST" second
 #   na_filter.d/input/*.nft — в цепочку input сразу после whitelist/fleet (accept-правила
 #                             своих адресов идут раньше автобана и лимитов).
 NA_INCLUDE_DIR="$CONF_DIR/na_filter.d"
-INCLUDE_TABLE=""; INCLUDE_INPUT=""; INCLUDE_N=0
-for _kind in table input; do
-    for _f in "$NA_INCLUDE_DIR/$_kind"/*.nft; do
-        [[ -f "$_f" && ! -L "$_f" ]] || continue
-        _body="$(cat "$_f")"
-        if [[ "$_kind" == table ]]; then
-            INCLUDE_TABLE+=$'\n'"    # ── локальное: $_f"$'\n'"$_body"$'\n'
-        else
-            INCLUDE_INPUT+=$'\n'"        # ── локальное: $_f"$'\n'"$_body"$'\n'
-        fi
-        INCLUDE_N=$((INCLUDE_N+1))
+load_includes() {
+    local _kind _f _body
+    INCLUDE_TABLE=""; INCLUDE_INPUT=""; INCLUDE_N=0
+    for _kind in table input; do
+        for _f in "$NA_INCLUDE_DIR/$_kind"/*.nft; do
+            [[ -f "$_f" && ! -L "$_f" ]] || continue
+            _body="$(cat "$_f")"
+            if [[ "$_kind" == table ]]; then
+                INCLUDE_TABLE+=$'\n'"    # ── локальное: $_f"$'\n'"$_body"$'\n'
+            else
+                INCLUDE_INPUT+=$'\n'"        # ── локальное: $_f"$'\n'"$_body"$'\n'
+            fi
+            INCLUDE_N=$((INCLUDE_N+1))
+        done
     done
-done
+}
+load_includes
 [[ "$INCLUDE_N" -gt 0 ]] && info "локальные правила оператора: $INCLUDE_N файл(ов) из $NA_INCLUDE_DIR"
-unset _kind _f _body
 
 # ─── Опубликованные Docker-порты (forward) ───────────────────────────────────
 # Трафик к контейнеру с `-p` (bridge) после DNAT идёт через hook forward, а не input: на
@@ -1651,6 +1656,7 @@ fi
 NFT_REJECTED="$CONF_DIR/na_filter.nft.rejected"
 title "Генерация nftables → $NFT_FILE"
 
+gen_ruleset() {
 cat > "$NFT_NEW" <<NFT
 #!/usr/sbin/nft -f
 # node-accelerator / protect.sh @ $(date -Is)
@@ -1786,6 +1792,142 @@ $DNAT_JUMP
     chain output  { type filter hook output  priority filter; policy accept; }
 }
 NFT
+}
+gen_ruleset
+
+# ─── Ручные правила в na_filter.nft ──────────────────────────────────────────
+# Правило, вписанное прямо в na_filter.nft или в живую таблицу (вход с соседнего сервера, свой порт), любой
+# ре-ран стирал молча — и у ноды пропадал тот вход, который на нём держался. Аудит флота: такие правила — на
+# каждой четвёртой ноде, под трафиком клиентов. Теперь прогон показывает их и останавливается (код 4), пока
+# оператор не выберет: NA_LOCAL_RULES=keep — перенести в na_filter.d и продолжить, drop — больше не нужны.
+# lost_rules <прежнее> <основа…> — правила, наборы и цепочки прежнего файла, которых в новом не будет.
+# Сравниваем не строки (между версиями меняется оформление), а то, на что правило ссылается: порты, адреса,
+# наборы, протоколы, интерфейсы. Основа — новый файл, маркер и conf: порты прошлой настройки — не ручные.
+# stdout: «<цепочка><TAB><правило>», «set<TAB><имя>», «chain<TAB><имя>».
+lost_rules() {
+    local prev="$1"; shift
+    awk '
+        # DHCP генератор ставит, только если нашёл внешний интерфейс, — без него это не ручные правила
+        BEGIN { k = split("порт 67|порт 68|порт 546|порт 547|адрес fe80::/10", a, "|"); for (i = 1; i <= k; i++) base[a[i]] = 1 }
+        # refs: на что ссылается строка — в T[1..n]; комментарии и префиксы лога — не ссылки
+        function refs(s, T,  n, l, m, a, i, k) {
+            n = 0; gsub(/(comment|prefix) "[^"]*"/, "", s); sub(/#.*$/, "", s)
+            l = s
+            while (match(l, /[ds]port (\{[^}]*\}|[0-9][0-9-]*)/)) {
+                m = substr(l, RSTART + 6, RLENGTH - 6); l = substr(l, RSTART + RLENGTH)
+                gsub(/[{},]/, " ", m); k = split(m, a, " "); for (i = 1; i <= k; i++) T[++n] = "порт " a[i]
+            }
+            l = s
+            while (match(l, /(ip protocol|ip6 nexthdr|meta l4proto) (\{[^}]*\}|[a-z0-9-]+)/)) {
+                m = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH)
+                sub(/^(ip protocol|ip6 nexthdr|meta l4proto) /, "", m); gsub(/[{},]/, " ", m)
+                k = split(m, a, " "); for (i = 1; i <= k; i++) T[++n] = "протокол " a[i]
+            }
+            l = s
+            if (l ~ /(accept|return|jump|goto)/) while (match(l, /[io]if(name)? (\{[^}]*\}|"[^"]*"|[A-Za-z0-9_.*-]+)/)) {
+                m = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH)
+                sub(/^[io]if(name)? /, "", m); gsub(/[{},"]/, " ", m)
+                k = split(m, a, " "); for (i = 1; i <= k; i++) T[++n] = "интерфейс " a[i]
+            }
+            if (match(s, /(jump|goto) [A-Za-z0-9_.-]+/)) { m = substr(s, RSTART, RLENGTH); sub(/^(jump|goto) /, "", m); T[++n] = "цепочка " m }
+            gsub(/[{},;"]/, " ", s); k = split(s, a, " ")
+            for (i = 1; i <= k; i++) {
+                if (a[i] ~ /^@/) T[++n] = a[i]
+                else if (a[i] ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ || (a[i] ~ /:.*:/ && a[i] ~ /^[0-9a-fA-F:.\/-]+$/)) T[++n] = "адрес " tolower(a[i])
+            }
+            return n
+        }
+        # имена наборов генератора, в том числе прошлых версий
+        function ours(n) {
+            return n ~ /^(whitelist|autoban|suspect|blocklist|bogon|na_fleet|na_nodeport_wl)_v[46]$/ \
+                || n ~ /^(ssh|sshs|icmp|na|psc?|spsyn|osyn|oudp|occ)[46]$/ || n ~ /^(syn|udp|cc|amp)[46]_[0-9]+$/
+        }
+        FNR == 1 { chain = "" }
+        { line = $0; gsub(/^[ \t]+|[ \t]+$/, "", line) }
+        line ~ /^(set|map) [^ ]+ \{/   { name = $2; if (!old) known[name] = 1; else if (!(name in known) && !ours(name) && !seen["s" name]++) print "set\t" name; if (old) next }
+        line ~ /^chain [^ ]+ *\{/      { chain = $2; if (!old) { chains[chain] = 1; base["цепочка " chain] = 1 } else if (!(chain in chains) && !seen["c" chain]++) print "chain\t" chain; if (old) next }
+        !old {
+            n = refs(line, T); for (i = 1; i <= n; i++) base[T[i]] = 1
+            # conf и маркер: KEY:=443,8443 и tcp_ports=443,8443
+            if (line ~ /^(: "\$\{)?[A-Za-z_]+(:=|=)/) { gsub(/^[^=]*=|[}"]/, "", line); k = split(line, a, /[, ]+/)
+                for (i = 1; i <= k; i++) { base["порт " a[i]] = 1; base["адрес " tolower(a[i])] = 1 } }
+            next
+        }
+        {
+            gsub(/counter packets [0-9]+ bytes [0-9]+/, "counter", line); bare = line
+            gsub(/(comment|prefix) "[^"]*"/, "", bare); sub(/#.*$/, "", bare)
+            if (bare !~ /(^|[ \t}])(accept|drop|reject|return|masquerade|notrack|queue|(jump|goto|dnat|snat|redirect)( .*)?|(mark|dscp|size) set .*)[ \t;]*$/) next
+            n = refs(bare, T); lost = 0; id = chain
+            for (i = 1; i <= n; i++) { id = id "|" T[i]; if (!(T[i] in base) && !(T[i] ~ /^@/ && (substr(T[i], 2) in known || ours(substr(T[i], 2))))) lost = 1 }
+            if (lost && !seen[id]++) print (chain == "" ? "?" : chain) "\t" line
+        }
+    ' "$@" old=1 "$prev"
+}
+
+# nft_block <set|chain> <имя> — определение целиком со stdin, по балансу скобок
+nft_block() {
+    awk -v kind="$1" -v name="$2" '
+        !on && $1 == kind && $2 == name { on = 1 }
+        on { gsub(/ expires [0-9a-z]+/, ""); sub(/^[ \t]+/, "        "); print; line = $0; gsub(/"[^"]*"|#.*$/, "", line)
+             depth += gsub(/\{/, "", line); depth -= gsub(/\}/, "", line); if (depth <= 0) exit }'
+}
+keep_local_rules() {   # keep_local_rules <список lost_rules> <прежний файл> — в na_filter.d и сгенерировать заново
+    local kind what ts f_in f_tb other="" block
+    ts="$(date +%Y%m%d-%H%M%S)"; f_in="$NA_INCLUDE_DIR/input/40-kept-$ts.nft"; f_tb="$NA_INCLUDE_DIR/table/40-kept-$ts.nft"
+    while IFS=$'\t' read -r kind what; do
+        case "$kind" in input|set|chain) ;; *) other+="${other:+; }[$kind] $what" ;; esac
+    done <<<"$1"
+    [[ -z "$other" ]] || { err "автоматически переношу только правила цепочки input; эти перенеси сам: $other"; return 1; }
+    mkdir -p "$NA_INCLUDE_DIR/input" "$NA_INCLUDE_DIR/table"
+    while IFS=$'\t' read -r kind what; do
+        case "$kind" in
+            input) printf '        %s\n' "$what" >> "$f_in" ;;
+            set)   # живой набор — с адресами, которые в нём сейчас
+                block="$(nft list set inet na_filter "$what" 2>/dev/null | nft_block set "$what" || true)"
+                [[ -n "$block" ]] || block="$(nft_block set "$what" < "$2")"
+                printf '%s\n' "$block" >> "$f_tb" ;;
+            chain) nft_block chain "$what" < "$2" >> "$f_tb" ;;
+        esac
+    done <<<"$1"
+    load_includes; gen_ruleset
+    if ! nft -c -f "$NFT_NEW"; then
+        rm -f "$f_in" "$f_tb"; err "перенесённые правила не прошли nft -c — перенеси их сам"; return 1
+    fi
+    ok "ручные правила перенесены — теперь они переживут любой ре-ран: $(ls "$f_in" "$f_tb" 2>/dev/null | paste -sd' ' - || true)"
+}
+local_rules_guard() {
+    local cur="$CONF_DIR/na_filter.nft" tmp lost mark
+    local -a base=("$NFT_NEW")
+    tmp="$(mktemp -d)" || return 0
+    nft -t list table inet na_filter > "$tmp/live" 2>/dev/null || : > "$tmp/live"
+    cat "$STATE_DIR/protect.installed" "$CONF_DIR/protect.conf" > "$tmp/known" 2>/dev/null || true
+    base+=("$tmp/known"); : > "$tmp/prev"
+    if [[ -r "$cur" ]]; then
+        # файл таким и записан прошлым прогоном — ручных правок в нём нет, а живое с ним сверяем
+        mark="$(sed -n 's/^nft_sha256=//p' "$STATE_DIR/protect.installed" 2>/dev/null | tail -n 1 || true)"
+        if [[ -n "$mark" && "$(sha256sum "$cur" | awk '{print $1}')" == "$mark" ]]; then base+=("$cur"); else cat "$cur" > "$tmp/prev"; fi
+    fi
+    cat "$tmp/prev" "$tmp/live" > "$tmp/all"
+    lost="$(lost_rules "$tmp/all" "${base[@]}")" || lost=""
+    rm -rf "${tmp:?}"
+    [[ -n "$lost" ]] || return 0
+    warn "в действующем файрволе есть своё — вписано руками в na_filter.nft или в живую таблицу, в новом файле его не будет:"
+    awk -F'\t' '{ print "      " ($1 == "set" ? "набор " $2 : $1 == "chain" ? "цепочка " $2 : ($1 == "input" ? "" : "[" $1 "] ") $2) }' <<<"$lost" >&2
+    case "${NA_LOCAL_RULES:-}" in
+        drop) warn "NA_LOCAL_RULES=drop — не переношу"; return 0 ;;
+        keep) if [[ "$DRY_RUN" == 1 ]]; then info "DRY-RUN: NA_LOCAL_RULES=keep перенёс бы их в $NA_INCLUDE_DIR"; return 0; fi
+              if keep_local_rules "$lost" "$cur"; then return 0; fi ;;
+        *)  [[ "$DRY_RUN" != 1 ]] || { info "DRY-RUN: настоящий прогон на этом остановится (NA_LOCAL_RULES=keep|drop)"; return 0; }
+            if [[ -t 0 && -z "${REMNAWAVE_NONINTERACTIVE:-}" ]] && confirm "Перенести их в $NA_INCLUDE_DIR и продолжить?"; then
+                if keep_local_rules "$lost" "$cur"; then return 0; fi
+            fi ;;
+    esac
+    rm -f "$NFT_NEW"
+    err "остановлено до изменений файрвола: действующие правила прежние. Перенести свои правила в $NA_INCLUDE_DIR (встанут сразу после whitelist) и продолжить — NA_LOCAL_RULES=keep; больше не нужны — NA_LOCAL_RULES=drop"
+    exit 4
+}
+[[ -z "${NA_LOCAL_RULES:-}" || "$NA_LOCAL_RULES" == keep || "$NA_LOCAL_RULES" == drop ]] || { err "NA_LOCAL_RULES='$NA_LOCAL_RULES' — ожидается keep|drop"; exit 1; }
+local_rules_guard
 
 # ─── Проверка синтаксиса ДО применения ───────────────────────────────────────
 chmod 0644 "$NFT_NEW"

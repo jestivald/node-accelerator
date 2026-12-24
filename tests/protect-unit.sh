@@ -685,6 +685,21 @@ check "«,» → пусто (протект отвергает)"    ""          
 # держал его весь SAFETY_DELAY, и ре-ран/na-fw отказывались «идёт прогон protect»
 check "nohup-таймер сейфти закрывает fd 9" 1 "$(grep -c '>"$logf" 2>&1 9>&- &$' "$PROTECT")"
 
+# ── lost_rules: файлы прошлых генераторов — не ручные правки ──
+sed -n '/^lost_rules() {/,/^}/p' "$PROTECT" > "$T/lost.sh"
+if [ ! -s "$T/lost.sh" ]; then
+    checkf "в $PROTECT нет lost_rules"
+else
+    . "$T/lost.sh"
+    for f in "$REPO_ROOT"/tests/fixtures/na_filter-v*.nft; do
+        check "lost_rules: ${f##*/} против нового файла — ничего своего" "" "$(lost_rules "$f" "$REPO_ROOT/tests/fixtures/na_filter-new.nft")"
+    done
+    printf 'table inet na_filter {\n chain input {\n  ip saddr 198.51.100.68 tcp dport { 21117, 21118 } counter packets 5 bytes 6 accept comment "a"\n  tcp dport 443 accept\n  ip protocol gre accept\n  jump mine\n  log prefix "x 198.51.100.1 " accept\n }\n chain mine {\n  ip6 saddr 2001:db8:9::1 drop\n }\n}\n' > "$T/hand.nft"
+    check "lost_rules: свои порты, адреса, протокол и цепочка — названы, остальное нет" \
+          "input:ip saddr 198.51.100.68 tcp dport { 21117, 21118 } counter accept comment \"a\"|input:ip protocol gre accept|input:jump mine|chain:mine|mine:ip6 saddr 2001:db8:9::1 drop" \
+          "$(lost_rules "$T/hand.nft" "$REPO_ROOT/tests/fixtures/na_filter-new.nft" | tr '\t' ':' | paste -sd'|' -)"
+fi
+
 echo
 echo "итого: ok=$PASS fail=$FAIL"
 [[ "$FAIL" -eq 0 ]]

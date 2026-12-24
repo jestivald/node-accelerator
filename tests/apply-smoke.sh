@@ -784,6 +784,61 @@ reset_t; rm -rf "${T:?}/conf"
 run "$T/v44-skip.log" FW_MODE=skip ENABLE_CTGUARD=1
 { [ "$rc" -eq 0 ] && [ -s "$T/conf/ctguard.conf" ] && [ -e "$T/sbin/na-ctguard" ]; } || bad "v4.4 skip: ctguard на чистой ноде не поставился (exit $rc)"
 
+# ── ручные правила в na_filter.nft: ре-ран стирал их молча, и у ноды пропадал вход, который на них держался ──
+cat > "$T/bin/nft" <<'NFTL'
+#!/bin/sh
+# живая таблица — файл live.nft рядом (его нет — таблицы нет); применённый файл ею и становится
+case "$1:$2" in -f:/*) grep -q '^table inet na_filter {$' "$2" && cp "$2" "$NA_TEST_LIVE" ;; esac
+case "$*" in
+    "-t list table inet na_filter") [ -s "$NA_TEST_LIVE" ] && cat "$NA_TEST_LIVE" || exit 1 ;;
+    "list set inet na_filter frontlist_v4")
+        [ -s "$NA_TEST_LIVE" ] || exit 1
+        printf 'table inet na_filter {\n\tset frontlist_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { 192.0.2.0/24,\n\t\t\t     198.51.100.128/25 }\n\t}\n}\n' ;;
+esac
+exit 0
+NFTL
+chmod +x "$T/bin/nft"; export NA_TEST_LIVE="$T/live.nft"
+hand() {   # вписать в файл автозагрузки то, что вписывают руками
+    awk -v v="$1" '/# уже забаненные/ && !d { d = 1
+        print "        ip saddr 198.51.100.68 tcp dport 14443 ct state new accept comment \"west-20261222\""
+        if (v == "set") print "        ip saddr @frontlist_v4 tcp dport { 80, 443 } ct state new accept" } { print }
+        v == "set" && /set whitelist_v6/ { print "    set frontlist_v4 { type ipv4_addr; flags interval; elements = { 192.0.2.0/24 } }" }
+        v == "fwd" && /chain forward/ { print "        iifname \"wg0\" accept" }' "$NFTF" > "$T/hand.nft"; cp "$T/hand.nft" "$NFTF"
+}
+rm -f "$NA_TEST_LIVE"; reset_t; run "$T/v44-lr0.log" TCP_PORTS=443,8443
+[ "$rc" -eq 0 ] || bad "v4.4 ручные правила: чистый прогон упал (exit $rc)"
+hand set; cp "$NFTF" "$T/before.nft"; cp "$T/conf/protect.conf" "$T/before.conf"; : > "$NA_TEST_SYSTEMCTL_LOG"
+run "$T/v44-lr1.log" TCP_PORTS=443
+{ [ "$rc" -eq 4 ] && cmp -s "$NFTF" "$T/before.nft" && cmp -s "$T/conf/protect.conf" "$T/before.conf" && [ ! -e "$T/state/safety.pending.new" ]; } \
+    || bad "v4.4 ручные правила: ре-ран не остановился до изменений (exit $rc)"
+{ grep -qF 'ip saddr 198.51.100.68 tcp dport 14443 ct state new accept comment "west-20261222"' "$T/v44-lr1.log" && grep -qF 'набор frontlist_v4' "$T/v44-lr1.log" && grep -qF 'NA_LOCAL_RULES=keep' "$T/v44-lr1.log"; } \
+    || bad "v4.4 ручные правила: не показаны или нет подсказки"
+grep -q 'tcp dport 8443' "$T/v44-lr1.log" && bad "v4.4 ручные правила: порт прошлой настройки принят за ручное правило"
+grep -qE 'restart na-fw-safety.timer|start na-firewall' "$NA_TEST_SYSTEMCTL_LOG" && bad "v4.4 ручные правила: файрвол тронут до остановки"
+# DRY_RUN — показывает, но не падает
+set +e; env ENABLE_CROWDSEC=0 REMNAWAVE_NONINTERACTIVE=1 DRY_RUN=1 bash "$T/scripts/protect.sh" > "$T/v44-lr2.log" 2>&1; rc=$?; set -e
+{ [ "$rc" -eq 0 ] && grep -qF 'набор frontlist_v4' "$T/v44-lr2.log"; } || bad "v4.4 ручные правила: DRY_RUN их не показал (exit $rc)"
+# keep: набор — с живыми адресами, правило — в input сразу после whitelist
+cp "$NFTF" "$NA_TEST_LIVE"; run "$T/v44-lr3.log" NA_LOCAL_RULES=keep
+{ [ "$rc" -eq 0 ] && [ "$(cat "$T/conf/na_filter.d/input"/40-kept-*.nft 2>/dev/null | grep -c '')" = 2 ] && grep -q '198.51.100.128/25' "$T/conf/na_filter.d/table"/40-kept-*.nft; } \
+    || bad "v4.4 ручные правила: keep не перенёс (exit $rc): $(tail -2 "$T/v44-lr3.log")"
+[ "$(grep -nE 'whitelist_v6 accept|dport 14443|# уже забаненные' "$NFTF" | sed -E 's/.*(whitelist_v6|14443|забаненные).*/\1/' | paste -sd'|' -)" = "whitelist_v6|14443|забаненные" ] || bad "v4.4 ручные правила: перенесённое правило не на месте"
+[ "$(grep -c 'set frontlist_v4' "$NFTF")" = 1 ] || bad "v4.4 ручные правила: набор frontlist_v4 не попал в новый файл"
+# дальше ре-ран молчит — и при смене портов, и если фрагмент убрали намеренно
+cp "$NFTF" "$NA_TEST_LIVE"; run "$T/v44-lr4.log" TCP_PORTS=443
+[ "$rc" -eq 0 ] || bad "v4.4 ручные правила: после переноса ре-ран снова остановился (exit $rc)"
+cp "$NFTF" "$NA_TEST_LIVE"; rm -f "${T:?}/conf/na_filter.d/input"/40-kept-*.nft; run "$T/v44-lr5.log"
+[ "$rc" -eq 0 ] || bad "v4.4 ручные правила: убранный оператором фрагмент принят за потерю (exit $rc)"
+# файл цел, а правило добавили прямо в живую таблицу
+{ cat "$NFTF"; printf 'table inet na_filter {\n\tchain input {\n\t\tip saddr 198.51.100.9 tcp dport 8447 counter packets 1105165 bytes 66309900 accept comment "live"\n\t}\n}\n'; } > "$NA_TEST_LIVE"
+run "$T/v44-lr6.log"; { [ "$rc" -eq 4 ] && grep -qF 'tcp dport 8447 counter accept comment "live"' "$T/v44-lr6.log"; } || bad "v4.4 ручные правила: правило только в живой таблице не замечено (exit $rc)"
+run "$T/v44-lr7.log" NA_LOCAL_RULES=drop; [ "$rc" -eq 0 ] || bad "v4.4 ручные правила: drop не продолжил (exit $rc)"
+# не из input — сами не переносим
+rm -f "$NA_TEST_LIVE"; hand fwd; run "$T/v44-lr8.log" NA_LOCAL_RULES=keep
+{ [ "$rc" -eq 4 ] && grep -qF 'перенеси сам: [forward] iifname "wg0" accept' "$T/v44-lr8.log" && ! ls "$T/conf/na_filter.d/input"/40-kept-*.nft >/dev/null 2>&1; } || bad "v4.4 ручные правила: правило из forward (exit $rc)"
+run "$T/v44-lr9.log" NA_LOCAL_RULES=да; [ "$rc" -eq 1 ] || bad "v4.4 ручные правила: мусор в NA_LOCAL_RULES принят"
+unset NA_TEST_LIVE; reset_t
+
 # ── копии списков fleet и блок-листов: поднимаются на ре-ране, а при выключенном модуле — убраны ──
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/nft.log"\nexit 0\n' "$T" > "$T/bin/nft"; chmod +x "$T/bin/nft"
 reset_t; : > "$T/nft.log"; mkdir -p "$T/state/blocklist.d"

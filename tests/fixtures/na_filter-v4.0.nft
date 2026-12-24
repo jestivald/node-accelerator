@@ -1,0 +1,155 @@
+#!/usr/sbin/nft -f
+# node-accelerator / protect.sh @ 2026-12-24T08:09:40+00:00
+# FW_MODE=strict
+# Управляем ТОЛЬКО своей таблицей — НЕ flush ruleset (живём рядом с CrowdSec/Docker).
+
+table inet na_filter {}
+delete table inet na_filter
+
+table inet na_filter {
+
+    set whitelist_v4 { type ipv4_addr; flags interval; auto-merge; elements = { 203.0.113.7 } }
+    set whitelist_v6 { type ipv6_addr; flags interval; auto-merge; elements = { 2001:db8::7 } }
+
+    # size — потолок записей: portscan-бан ловит чистый SYN (тривиально спуфится),
+    # без лимита спуф-флуд раздул бы set в памяти ядра. При переполнении новые баны
+    # просто не добавляются (старые живут по timeout).
+    set autoban_v4 { type ipv4_addr; flags timeout; size 65536; }
+    set autoban_v6 { type ipv6_addr; flags timeout; size 65536; }
+    set suspect_v4 { type ipv4_addr; flags timeout; size 65536; }
+    set suspect_v6 { type ipv6_addr; flags timeout; size 65536; }
+    set blocklist_v4 { type ipv4_addr; flags interval; auto-merge; }
+    set blocklist_v6 { type ipv6_addr; flags interval; auto-merge; }
+
+    set na_nodeport_wl_v4 { type ipv4_addr;  }
+    set na_nodeport_wl_v6 { type ipv6_addr;  }
+
+    # bogon/martian источники (RFC1918, CGNAT, loopback, link-local, TEST-NET, multicast)
+    set bogon_v4 {
+        type ipv4_addr; flags interval; auto-merge
+        elements = {
+            0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+            169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24,
+            192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24,
+            224.0.0.0/3
+        }
+    }
+
+    # bogon-источники IPv6, которые НЕ могут легитимно прийти как saddr на WAN.
+    # СОЗНАТЕЛЬНО без fe80::/10 (NDP/RA — link-local source) и без ff00::/8 (multicast):
+    # их дроп убил бы соседство/автоконфиг IPv6. Только однозначно поддельные диапазоны.
+    set bogon_v6 {
+        type ipv6_addr; flags interval; auto-merge
+        elements = {
+            ::1/128, ::/128, ::ffff:0:0/96, 100::/64, 2001:db8::/32, fc00::/7
+        }
+    }
+
+    # битые TCP-флаги / скан-пакеты → лог(rl) + drop
+    chain scan_drop {
+        limit rate 5/second log prefix "[na badflags] " level info
+        counter drop
+    }
+
+
+
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        iif lo accept
+        ct state established,related accept
+        ct state invalid drop
+
+        # whitelist — всегда сверху (в т.ч. твой текущий SSH-IP)
+        ip  saddr @whitelist_v4 accept
+        ip6 saddr @whitelist_v6 accept
+
+
+        # уже забаненные
+        ip  saddr @autoban_v4 drop
+        ip6 saddr @autoban_v6 drop
+        # статич-блоклисты (Spamhaus DROP / FireHOL L1 [/ Tor]) — обновляет na-blocklist-update
+        ip  saddr @blocklist_v4 drop
+        ip6 saddr @blocklist_v6 drop
+
+
+
+        # flag-drop: NULL, XMAS, SYN+FIN, SYN+RST, FIN+RST и прочие невалидные комбинации
+        tcp flags & (fin|syn|rst|psh|ack|urg) == 0x0                       jump scan_drop
+        tcp flags & (fin|syn|rst|psh|ack|urg) == (fin|syn|rst|psh|ack|urg) jump scan_drop
+        tcp flags & (fin|psh|urg) == (fin|psh|urg)                         jump scan_drop
+        tcp flags & (syn|fin) == (syn|fin)                                 jump scan_drop
+        tcp flags & (syn|rst) == (syn|rst)                                 jump scan_drop
+        tcp flags & (fin|rst) == (fin|rst)                                 jump scan_drop
+        tcp flags & (fin|ack) == fin                                       jump scan_drop
+        tcp flags & (psh|ack) == psh                                       jump scan_drop
+        tcp flags & (ack|urg) == urg                                       jump scan_drop
+
+        # ICMP: пинг работает, флуд режется. Лимит PER-IP (meter), НЕ глобальный — иначе
+        # нода с сотнями пингующих клиентов упирается в общий потолок и пинг «пропадает».
+        ip protocol icmp icmp type echo-request meter icmp4 { ip saddr limit rate 10/second burst 20 packets } accept
+        ip protocol icmp icmp type echo-request drop
+        ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+        icmpv6 type echo-request meter icmp6 { ip6 saddr limit rate 10/second burst 20 packets } accept
+        icmpv6 type echo-request drop
+        icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, packet-too-big, time-exceeded, parameter-problem, destination-unreachable, mld-listener-query, mld-listener-report, mld-listener-done } accept
+
+
+
+        # SSH connect-flood (ban-once): перебор → 1-й раз suspect+drop, 2-й в окне → бан 24h
+        tcp dport { 22 } ct state new meter ssh4 { ip saddr limit rate 6/minute burst 5 packets } accept
+        tcp dport { 22 } ct state new meter ssh6 { ip6 saddr limit rate 6/minute burst 5 packets } accept
+        tcp dport { 22 } ct state new limit rate 5/second log prefix "[na ssh-flood] " level warn
+        tcp dport { 22 } ct state new ip saddr @suspect_v4 add @autoban_v4 { ip saddr timeout 24h } drop
+        tcp dport { 22 } ct state new ip6 saddr @suspect_v6 add @autoban_v6 { ip6 saddr timeout 24h } drop
+        tcp dport { 22 } ct state new meta nfproto ipv4 add @suspect_v4 { ip saddr timeout 30m } drop
+        tcp dport { 22 } ct state new meta nfproto ipv6 add @suspect_v6 { ip6 saddr timeout 30m } drop
+
+        # сервисные TCP-порты (per-IP лимиты)
+
+        # порт 443: per-IP лимит одновременных коннектов (анти-exhaustion)
+        tcp dport 443 ct state new meter cc4_443 { ip saddr ct count over 2048 } drop
+        tcp dport 443 ct state new meter cc6_443 { ip6 saddr ct count over 2048 } drop
+        # порт 443: per-IP SYN-rate (масштабируется по числу клиентов, не глобальный потолок)
+        tcp dport 443 ct state new meter syn4_443 { ip saddr limit rate 200/second burst 400 packets } accept
+        tcp dport 443 ct state new meter syn6_443 { ip6 saddr limit rate 200/second burst 400 packets } accept
+        tcp dport 443 ct state new limit rate 5/second log prefix "[na synflood] " level info
+        tcp dport 443 ct state new drop
+        # порт 8443: per-IP лимит одновременных коннектов (анти-exhaustion)
+        tcp dport 8443 ct state new meter cc4_8443 { ip saddr ct count over 2048 } drop
+        tcp dport 8443 ct state new meter cc6_8443 { ip6 saddr ct count over 2048 } drop
+        # порт 8443: per-IP SYN-rate (масштабируется по числу клиентов, не глобальный потолок)
+        tcp dport 8443 ct state new meter syn4_8443 { ip saddr limit rate 200/second burst 400 packets } accept
+        tcp dport 8443 ct state new meter syn6_8443 { ip6 saddr limit rate 200/second burst 400 packets } accept
+        tcp dport 8443 ct state new limit rate 5/second log prefix "[na synflood] " level info
+        tcp dport 8443 ct state new drop
+
+        # сервисные UDP-порты (per-IP лимиты)
+
+        # порт 443/udp: per-IP rate (QUIC/Hysteria2/TUIC) — анти-UDP-flood
+        udp dport 443 meter udp4_443 { ip saddr limit rate 200/second burst 400 packets } accept
+        udp dport 443 meter udp6_443 { ip6 saddr limit rate 200/second burst 400 packets } accept
+        udp dport 443 drop
+
+        # node-agent: ТОЛЬКО whitelist (общий — принят выше) + пиры панели из
+        # @na_nodeport_wl_* (допуск лишь к этому порту) — остальным drop (контрол-порт не светим).
+        # Пожарно пустить панель без ре-рана: nft add element inet na_filter na_nodeport_wl_v4 '{ <IP> }'
+        tcp dport { 2222 } ip  saddr @na_nodeport_wl_v4 accept
+        tcp dport { 2222 } ip6 saddr @na_nodeport_wl_v6 accept
+        tcp dport { 2222 } ct state new drop
+
+        # ANTI-SCAN (ban-once): 1-й быстрый скан → suspect, 2-й в окне 30m → бан.
+        meta nfproto ipv4 tcp flags & (fin|syn|rst|ack) == syn ct state new limit rate 5/second log prefix "[na portscan] " level info
+        # уже suspect и снова бьёт быстрее порога → confirmed-бан
+        meta nfproto ipv4 tcp flags & (fin|syn|rst|ack) == syn ct state new ip saddr @suspect_v4 meter psc4 { ip saddr limit rate over 15/minute burst 30 packets } add @autoban_v4 { ip saddr timeout 1h } drop
+        meta nfproto ipv6 tcp flags & (fin|syn|rst|ack) == syn ct state new ip6 saddr @suspect_v6 meter psc6 { ip6 saddr limit rate over 15/minute burst 30 packets } add @autoban_v6 { ip6 saddr timeout 1h } drop
+        # ещё не suspect и бьёт быстрее порога → пометить suspect (без бана; скан дропнет catch-all)
+        meta nfproto ipv4 tcp flags & (fin|syn|rst|ack) == syn ct state new meter ps4 { ip saddr limit rate over 15/minute burst 30 packets } add @suspect_v4 { ip saddr timeout 30m }
+        meta nfproto ipv6 tcp flags & (fin|syn|rst|ack) == syn ct state new meter ps6 { ip6 saddr limit rate over 15/minute burst 30 packets } add @suspect_v6 { ip6 saddr timeout 30m }
+
+        counter drop
+    }
+
+    chain forward { type filter hook forward priority filter; policy accept; }
+    chain output  { type filter hook output  priority filter; policy accept; }
+}
