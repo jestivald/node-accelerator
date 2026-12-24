@@ -8,6 +8,13 @@
 # shellcheck disable=SC2034
 NA_VERSION="4.4"
 
+# `su` без «-» на Debian оставляет PATH обычного пользователя: nft, sysctl и ethtool «не найдены», и
+# откат печатал «удалены», не тронув живую таблицу с policy drop. Дописываем sbin в конец.
+for _p in /usr/local/sbin /usr/sbin /sbin; do
+    [[ ":$PATH:" == *":$_p:"* ]] || PATH+=":$_p"
+done
+export PATH; unset _p
+
 # Числа — только с десятичной ТОЧКОЙ, сообщения утилит — на C. На ноде с LANG/LC_ALL=
 # de_DE.UTF-8 mawk читал «0.35» из /proc/loadavg как 0 (в JSON уезжал "load1":0), printf
 # печатал «0,99» прямо в na-report --json, а пороги --retrans сравнивали «4,99» как 4
@@ -80,7 +87,9 @@ tty_tput() { if is_tty; then tput "$@" 2>/dev/null || true; fi; return 0; }
 na_clear() {
     is_tty && [[ "${TERM:-dumb}" != dumb ]] || return 0
     local rows
-    rows="$(stty size </dev/tty 2>/dev/null || true)"; rows="${rows%% *}"
+    # SIGTTOU: на Ubuntu 26.04 stty (uutils) ещё и записывает настройки терминала, а sudo-rs держит
+    # команду конвейера в фоновой группе — `curl … | sudo bash` вставал на пустом экране навсегда
+    rows="$(trap '' TTOU; stty size </dev/tty 2>/dev/null || true)"; rows="${rows%% *}"
     [[ "$rows" =~ ^[0-9]+$ && "$rows" -gt 0 ]] || rows=50
     printf '%*s' "$rows" '' | tr ' ' '\n'
     printf '\033[H'
@@ -322,6 +331,15 @@ cpu_psabi_level() {
     [[ $lvl -eq 2 ]] && _hasall "avx avx2 bmi1 bmi2 f16c fma abm movbe xsave" && lvl=3
     [[ $lvl -eq 3 ]] && _hasall "avx512f avx512bw avx512cd avx512dq avx512vl" && lvl=4
     echo "$lvl"
+}
+
+# initrd_ok <версия ядра> — initrd есть и читается: недописанный файл (место в /boot кончилось) не
+# пуст, а ядро с ним останавливается на поиске корня. Таймаут: на обрезанном файле lsinitramfs Ubuntu
+# 26.04 (3cpio) крутится вечно — ровно в том случае, ради которого проверка и нужна.
+initrd_ok() {
+    [[ -s "/boot/initrd.img-$1" ]] || return 1
+    command -v lsinitramfs >/dev/null 2>&1 || return 0
+    timeout 60 lsinitramfs "/boot/initrd.img-$1" >/dev/null 2>&1
 }
 
 backup_dir() {

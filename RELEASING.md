@@ -18,12 +18,14 @@
    git add scripts/*.minisig scripts/lib/*.minisig && git commit -m "release: sign modules"
    ```
 
-4. **Merge** (`--no-ff`) → push main.
-5. **Проверка merge-коммита и тег.** Запустить `bash tests/release-check.sh` на финальном
-   merge-коммите перед созданием тега. Push тега `v*` запускает эту же проверку в CI.
+4. **Merge** (`--no-ff`) — локально, без push.
+5. **Проверка merge-коммита, тег и push — вместе.** Запустить `bash tests/release-check.sh` на финальном
+   merge-коммите. `install.sh` из main берёт модули с тега своей версии: ветка и тег должны появиться
+   одновременно, иначе между двумя push установка из main падает с «Не скачал». Push тега `v*` запускает
+   эту же проверку в CI.
 
    ```bash
-   git tag -a vX.Y <merge-sha> -m "vX.Y — <однострочник>" && git push origin vX.Y
+   git tag -a vX.Y <merge-sha> -m "vX.Y — <однострочник>" && git push --atomic origin main vX.Y
    # релиз с выдержкой из CHANGELOG — через GitHub API/UI, vX.Y пометить latest
    ```
 

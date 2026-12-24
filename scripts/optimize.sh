@@ -311,13 +311,6 @@ nic_driver() {
     [[ -n "$d" ]] || d="$(readlink "/sys/class/net/$1/device/driver" 2>/dev/null || true)"
     [[ -n "$d" ]] && basename "$d"
 }
-# initrd_ok <версия> — initrd есть и читается: недописанный файл (место в /boot кончилось) не
-# пуст, а ядро с ним останавливается на поиске корня.
-initrd_ok() {
-    [[ -s "/boot/initrd.img-$1" ]] || return 1
-    command -v lsinitramfs >/dev/null 2>&1 || return 0
-    lsinitramfs "/boot/initrd.img-$1" >/dev/null 2>&1
-}
 # xanmod_postcheck <версия> <NIC> — поднимется ли новое ядро с сетью: initrd собран, а
 # драйвер текущего NIC есть в /lib/modules/<версия> модулем или встроенным. Ядро без
 # драйвера сетевой карты загрузится — и оставит ноду без сети. stdout — причины, rc=1.
@@ -358,14 +351,14 @@ xanmod_postcheck() {
 # питания, паника, рестарт у хостера — увела бы ноду в него без оператора; до v4.4 мы только просили
 # «НЕ ПЕРЕЗАГРУЖАЙСЯ». Без версии — только недонастроенные пакеты. rc=1 — снять не вышло.
 xanmod_drop() {
-    local -a list=()
+    local -a pkgs=()
     [[ "$(uname -r)" != *xanmod* ]] || return 1
-    mapfile -t list < <(dpkg-query -W -f='${Package} ${db:Status-Status}\n' 2>/dev/null | awk -v m="$1" -v kv="$2" '
+    mapfile -t pkgs < <(dpkg-query -W -f='${Package} ${db:Status-Status}\n' 2>/dev/null | awk -v m="$1" -v kv="$2" '
         $2 == "not-installed" || $2 == "config-files" { next }
         $1 == m || (kv != "" && ($1 == "linux-image-" kv || $1 == "linux-headers-" kv)) \
             || (kv == "" && $1 ~ /^linux-(image|headers)-.*xanmod/ && $2 != "installed") { print $1 }')
-    (( ${#list[@]} )) || return 1
-    na_apt purge -y -qq "${list[@]}" >/dev/null 2>&1 || return 1
+    (( ${#pkgs[@]} )) || return 1
+    na_apt purge -y -qq "${pkgs[@]}" >/dev/null 2>&1 || return 1
     update-grub >/dev/null 2>&1 || true
     [[ -z "$2" || ! -e "/boot/vmlinuz-$2" ]] && [[ -z "$(dpkg --audit 2>/dev/null || true)" ]] || return 1
     rm -f "$STATE_DIR/xanmod.pkg"
@@ -1166,9 +1159,13 @@ DefaultLimitNPROC=1048576
 L
 cp /etc/systemd/system.conf.d/na-limits.conf /etc/systemd/user.conf.d/na-limits.conf
 
+# Учёт — чтобы откат снял только НАШУ строку, а не такую же, стоявшую до нас. При первой установке
+# заводим его и пустым: без файла откат принимает установку за старую (до v4.4) и снимает обе.
+if [[ ! -f "$STATE_DIR/optimize.installed" && ! -f "$STATE_DIR/pam-limits.added" ]]; then
+    mkdir -p "$STATE_DIR"; : > "$STATE_DIR/pam-limits.added"
+fi
 for pam in common-session common-session-noninteractive; do
     f="/etc/pam.d/$pam"
-    # учёт — чтобы откат снял только НАШУ строку, а не такую же, стоявшую до нас
     if [[ -f "$f" ]] && ! grep -q '^session.*pam_limits.so' "$f"; then
         echo "session required pam_limits.so" >> "$f"
         mkdir -p "$STATE_DIR"; echo "$f" >> "$STATE_DIR/pam-limits.added"

@@ -56,6 +56,7 @@ tool="$(basename "$0")"
 root="$NA_T/root"
 case "$tool:$1" in
     systemctl:is-enabled) exit 1 ;;
+    systemctl:daemon-reload) [[ "${NA_T_KILL:-0}" == 0 ]] || kill -9 "$PPID" ;;   # откат оборвался на середине
     systemctl:cat) [[ "${NA_T_LEGACY:-0}" == 1 ]]; exit ;;
     nft:delete) [[ "${NA_T_NFT_STUCK:-}" != "$3 $4" ]]; exit ;;
     nft:list)
@@ -66,6 +67,7 @@ case "$tool:$1" in
     sysctl:--system)
         if [[ "${NA_T_SYSCTL_RESET:-0}" == 1 ]]; then
             echo 0 > "$root/proc/sys/net/ipv4/ip_forward"
+            [[ ! -d "$root/proc/sys/net/ipv6/conf/all" ]] || echo 0 > "$root/proc/sys/net/ipv6/conf/all/forwarding"
             echo 32 > "$root/proc/sys/net/netfilter/nf_conntrack_max"
         fi ;;
     sysctl:-n) cat "$root/proc/sys/${2//.//}"; exit ;;
@@ -85,6 +87,8 @@ case "$tool:$1" in
 esac
 STUB
 done
+# lsinitramfs: содержимое TRUNC — обрезанный архив
+printf '#!/bin/sh\n! grep -q TRUNC "$1"\n' > "$BIN/lsinitramfs"
 printf '#!/bin/sh\nif [ "$1" = -r ]; then echo "${NA_T_UNAME:-6.1.0-stock}"; else echo "${NA_T_UNAME:-6.1.0-stock}"; fi\n' > "$BIN/uname"
 chmod +x "$BIN"/*
 export PATH="$BIN:$PATH"
@@ -231,13 +235,21 @@ linux-image-6.1-stock installed
 PKGS
 }
 xanmod_fixture
-touch "$S/boot/vmlinuz-6.1-xanmod1" "$S/boot/initrd.img-6.1-xanmod1" "$S/boot/vmlinuz-6.1-stock"
+touch "$S/boot/vmlinuz-6.1-xanmod1" "$S/boot/vmlinuz-6.1-stock"; echo x > "$S/boot/initrd.img-6.1-xanmod1"
 NA_REMOVE_XANMOD=1 RB optimize
 check "без стокового initrd purge не вызывается" no "$(seen ' purge ')"
-check "отказ объяснён отсутствием стокового initrd" yes "$(seen 'нет стокового ядра с initrd' "$T/out")"
+check "отказ объяснён отсутствием стокового initrd" yes "$(seen 'нет стокового ядра с годным initrd' "$T/out")"
+check "…и код 1" 1 "$rc"
 kept "без стокового initrd сохранена метка" "$STATE/xanmod.pkg"
+: > "$S/boot/initrd.img-6.1-stock"; NA_REMOVE_XANMOD=1 RB optimize
+check "пустой стоковый initrd — тоже не ядро" no "$(seen ' purge ')"
+# годный initrd у старого ядра, а загрузится старшее — с обрезанным
+echo x > "$S/boot/initrd.img-6.1-stock"; touch "$S/boot/vmlinuz-6.9-stock"; echo TRUNC > "$S/boot/initrd.img-6.9-stock"
+NA_REMOVE_XANMOD=1 RB optimize
+check "судим по старшему стоковому ядру: его и загрузит GRUB" no "$(seen ' purge ')"
+check "…оно названо" yes "$(seen 'старшее — 6.9-stock' "$T/out")"
+rm -f "$S/boot/vmlinuz-6.9-stock" "$S/boot/initrd.img-6.9-stock"
 
-touch "$S/boot/initrd.img-6.1-stock"
 NA_T_UNAME=6.1.0-xanmod1 NA_REMOVE_XANMOD=1 RB optimize
 check "с XanMod-ядра purge не вызывается" no "$(seen ' purge ')"
 kept "с XanMod-ядра метка остаётся" "$STATE/xanmod.pkg"
@@ -251,10 +263,33 @@ check "purge обходит неустановленный образ" no "$(see
 kept "после сбоя purge остаётся метка" "$STATE/xanmod.pkg"
 kept "после сбоя purge остаётся список APT" "$S/etc/apt/sources.list.d/xanmod.list"
 kept "после сбоя purge остаётся ключ APT" "$S/etc/apt/keyrings/xanmod-archive-keyring.gpg"
+sed -i.bak '/^linux-xanmod-x64v3 /d' "$S/packages"; rm -f "$S/packages.bak"
 NA_REMOVE_XANMOD=1 RB optimize
+check "метапакета уже нет — в список не попал (apt отверг бы весь)" no "$(seen 'linux-headers-6.1-xanmod1 linux-xanmod-x64v3')"
 gone "метка снята после удаления пакетов" "$STATE/xanmod.pkg"
 gone "список APT снят после удаления пакетов" "$S/etc/apt/sources.list.d/xanmod.list"
 gone "ключ APT снят после удаления пакетов" "$S/etc/apt/keyrings/xanmod-archive-keyring.gpg"
+
+echo "== 5b. «XanMod первым» снимается, только если штатное ядро поднимется =="
+install_all
+touch "$S/boot/vmlinuz-6.18-xanmod1" "$S/boot/vmlinuz-7.0-generic"; echo TRUNC > "$S/boot/initrd.img-7.0-generic"
+NA_T_UNAME=6.18-xanmod1 RB optimize
+kept "штатное ядро с битым initrd: порядок в GRUB не меняем" "$S/etc/default/grub.d/98-na-xanmod.cfg"
+check "…сказано и код 1" "yes 1" "$(seen 'загрузится штатное 7.0-generic' "$T/out") $rc"
+echo x > "$S/boot/initrd.img-7.0-generic"; NA_T_UNAME=6.18-xanmod1 RB optimize
+gone "initrd починили — drop-in снят" "$S/etc/default/grub.d/98-na-xanmod.cfg"
+install_all; printf 'nic=none\nreboot_risk=нет initrd\n' > "$STATE/optimize.installed"; touch "$S/boot/vmlinuz-6.18-xanmod1"
+RB optimize
+check "негодное ядро осталось: «НЕ ПЕРЕЗАГРУЖАЙСЯ» не теряется вместе с маркером" "yes 1" "$(seen 'НЕ ПЕРЕЗАГРУЖАЙСЯ' "$T/out") $rc"
+
+echo "== 5c. \`su\` без «-»: sbin нет в PATH =="
+install_all
+rc=0; : > "$T/calls"; mkdir -p "$T/usrbin" "$T/sbinonly"; cp "$BIN/nft" "$T/sbinonly/nft"
+for c in "$BIN"/*; do [[ "${c##*/}" == nft ]] || ln -sf "$c" "$T/usrbin/${c##*/}"; done
+sed "s#for _p in /usr/local/sbin #for _p in $T/sbinonly /usr/local/sbin #; s#for _p in $S/usr/local/sbin #for _p in $T/sbinonly $S/usr/local/sbin #" "$T/scripts/lib/common.sh" > "$T/c" && cp "$T/scripts/lib/common.sh" "$T/c.keep" && cp "$T/c" "$T/scripts/lib/common.sh"
+PATH="$T/usrbin:/usr/bin:/bin" "$WBASH" "$T/scripts/rollback.sh" protect > "$T/out" 2>&1 < /dev/null || rc=$?
+cp "$T/c.keep" "$T/scripts/lib/common.sh"
+check "nft найден в sbin и таблица удалена" yes "$(seen 'nft delete table inet na_filter')"
 
 echo "== 6. локи: занятость до мутаций, порядок для all и тот же inode =="
 for pair in 'protect protect' 'optimize optimize' 'all protect' 'all optimize'; do
@@ -279,6 +314,14 @@ for pair in 'protect protect' 'optimize optimize' 'all protect' 'all optimize'; 
     RB "$mode"
     check "$mode после освобождения $lock: inode сохранён" "$inode" "$(ls -id "$STATE/$lock.lock" 2>/dev/null | awk '{print $1}' || true)"
 done
+
+# запасной таймер сейфти v4.0–v4.2 наследовал замок: `sleep` держал его весь SAFETY_DELAY
+install_all
+"$WBASH" -c 'exec 9>"$1"; flock -n 9; exec -a "sh -c sleep 60; na-fw-safety-revert" bash -c "sleep 60; :" 9>&9' _ "$STATE/protect.lock" & old=$!
+sleep 0.5; echo "$old" > "$STATE/na-fw-safety.pid"
+RB protect
+check "замок держит старый сейфти-таймер — он снят, откат прошёл" 0 "$rc"
+kill "$old" 2>/dev/null || true; wait "$old" 2>/dev/null || true
 
 echo "== 7. сейфти: живой таймер, чужой PID и старый /tmp =="
 install_all
@@ -314,6 +357,9 @@ check "nf_conntrack_max доведён до 2× счётчика после --sy
 echo 0 > "$S/proc/sys/net/ipv4/ip_forward"
 RB optimize
 check "исходный ip_forward=0 сохраняется" 0 "$(cat "$S/proc/sys/net/ipv4/ip_forward")"
+mkdir -p "$S/proc/sys/net/ipv6/conf/all"; echo 1 > "$S/proc/sys/net/ipv6/conf/all/forwarding"
+NA_T_SYSCTL_RESET=1 RB optimize
+check "форвардинг IPv6 — тоже" 1 "$(cat "$S/proc/sys/net/ipv6/conf/all/forwarding")"
 
 echo "== 9. CrowdSec scope: оставить SSH, вернуть ручной или снять при purge =="
 scope_fixture() {
@@ -336,6 +382,11 @@ NA_T_LEGACY=1 RB protect
 gone "при возврате ручного scope наш юнит снят" "$S/etc/systemd/system/na-crowdsec-scope.service"
 check "ручной scope включён" yes "$(seen 'enable crowdsec-nft-scope.service')"
 check "ручной scope перезапущен" yes "$(seen 'restart crowdsec-nft-scope.service')"
+# возврат ручного scope оборвался: нашего юнита уже нет, флаг остался, баунсер остановлен
+install_all; : > "$STATE/crowdsec-legacy-scope.disabled"
+NA_T_LEGACY=1 RB protect
+check "повтор после обрыва: ручной scope и баунсер подняты" "yes yes" "$(seen 'restart crowdsec-nft-scope.service') $(seen 'start crowdsec-firewall-bouncer')"
+gone "…флаг снят" "$STATE/crowdsec-legacy-scope.disabled"
 scope_fixture
 printf 'table ip cs_custom {}\ntable ip6 cs_custom6 {}\n' > "$CONF/na-crowdsec-scope.nft"
 NA_PURGE_CROWDSEC=1 RB protect
@@ -376,7 +427,12 @@ RB optimize
 check "старый zram с двумя устройствами: disable без --now" yes "$(seen 'systemctl disable na-zram.service')"
 check "старый zram с двумя устройствами: stop не вызывается" no "$(seen 'systemctl disable --now na-zram.service')"
 check "старый zram: предупреждение о свопе до ребута" yes "$(seen 'своп остаётся до ребута' "$T/out")"
-echo 'ExecStop=/bin/sh -c "swapoff $(cat /run/na-zram.dev)"' > "$S/etc/systemd/system/na-zram.service"
+install_all; echo '/dev/zram0 partition 200 1 100' >> "$S/proc/swaps"
+RB optimize
+check "старый юнит и единственный zram (может быть чужим) — тоже без остановки" no "$(seen 'systemctl disable --now na-zram.service')"
+install_all; printf '%s\n' '/dev/zram0 partition 200 1 100' '/dev/zram1 partition 200 1 100' >> "$S/proc/swaps"
+# юнит — такой, как его пишет optimize 4.4
+sed -n "/^ExecSt.*na-zram-setup/p" "$REPO_ROOT/scripts/optimize.sh" > "$S/etc/systemd/system/na-zram.service"
 RB optimize
 check "новый zram с двумя устройствами: disable --now" yes "$(seen 'systemctl disable --now na-zram.service')"
 
@@ -385,11 +441,17 @@ install_all
 line='session required pam_limits.so'
 printf '%s\n' "$line" > "$S/etc/pam.d/common-session-noninteractive"
 printf '%s\n' "$S/etc/pam.d/common-session-noninteractive" > "$STATE/pam-limits.added"
+NA_T_KILL=1 RB optimize
+check "контроль: откат оборван на середине, маркер ещё на месте" "137 yes" "$rc $([[ -f "$STATE/optimize.installed" ]] && echo yes || echo no)"
 RB optimize
-check "PAM: чужая строка сохраняется, даже при установленном optimize" yes "$(seen "$line" "$S/etc/pam.d/common-session")"
+check "PAM: чужая строка сохраняется — и при повторе оборванного отката" yes "$(seen "$line" "$S/etc/pam.d/common-session")"
 check "PAM: своя строка убрана" no "$(seen "$line" "$S/etc/pam.d/common-session-noninteractive")"
 RB optimize
 check "PAM: без optimize и учёта чужая строка сохраняется" yes "$(seen "$line" "$S/etc/pam.d/common-session")"
+install_all; : > "$STATE/pam-limits.added"   # строка стояла в обоих файлах до нас — учёт пуст
+RB optimize
+check "PAM: пустой учёт — ни одной строки не трогаем" yes "$(seen "$line" "$S/etc/pam.d/common-session")"
+gone "PAM: учёт снят вместе с маркером" "$STATE/pam-limits.added"
 
 echo "== 13. NIC, governor: восстановление из снимков =="
 install_all
@@ -398,13 +460,14 @@ for cpu in cpu0 cpu1; do
     mkdir -p "$S/sys/devices/system/cpu/$cpu/cpufreq"
     echo performance > "$S/sys/devices/system/cpu/$cpu/cpufreq/scaling_governor"
 done
-printf 'nic\teth-example\ntxqueuelen\t1000\ntcp-segmentation-offload\toff\ngeneric-segmentation-offload\ton\ngeneric-receive-offload\toff\nlarge-receive-offload\toff\nscatter-gather\ton\n' \
+printf 'nic\teth-example\ntxqueuelen\t1000\ntcp-segmentation-offload\toff\ngeneric-segmentation-offload\ton\ngeneric-receive-offload\toff\nlarge-receive-offload\ton\nscatter-gather\ton\n' \
     > "$STATE/nic-orig.tsv"
 echo schedutil > "$STATE/governor.orig"
 : > "$S/usr/local/sbin/na-nic-setup"
 RB optimize
 check "txqueuelen возвращён из снимка" yes "$(seen 'ip link set dev eth-example txqueuelen 1000')"
-check "sg восстановлен перед tso/gso/gro/lro" $'ethtool -K eth-example sg on\nethtool -K eth-example tso off\nethtool -K eth-example gso on\nethtool -K eth-example gro off\nethtool -K eth-example lro off' "$(awk '/^ethtool -K/' "$T/calls")"
+# LRO «on» из снимка не навязываем: при форвардинге ядро держит его выключенным само
+check "sg восстановлен перед tso/gso/gro, lro on не трогаем" $'ethtool -K eth-example sg on\nethtool -K eth-example tso off\nethtool -K eth-example gso on\nethtool -K eth-example gro off' "$(awk '/^ethtool -K/' "$T/calls")"
 check "команды изменения колец нет" no "$(seen 'ethtool -G')"
 check "кольца остаются до ребута" yes "$(seen 'кольца — до ребута' "$T/out")"
 for cpu in cpu0 cpu1; do

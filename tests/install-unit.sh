@@ -170,19 +170,49 @@ if command -v minisign >/dev/null 2>&1; then
     signed_run stdin
     check "неизвестный формат комментария отвергнут" test "$rc" = 1
 
+    # подпись до v4.4 доказывает только имя файла: под новым тегом целый старый комплект сошёл бы за релиз
     sign protect.sh
     signed_run "$T/repo/install.sh"
-    check "старый формат timestamp/file принимается с верным именем" exact_json
+    check "старый формат подписи под тегом v4.4+ отвергнут" test "$rc" = 1
+    NA_REF=v4.3 signed_run "$T/repo/install.sh"
+    check "…а под своим тегом (v4.3) — новый формат чужой версии отвергнут" test "$rc" = 1
+    for m in "${modules[@]}"; do sign "$m"; done
+    NA_REF=v4.3 signed_run "$T/repo/install.sh"
+    check "старый релиз под своим тегом проверяется по имени файла" exact_json
+    NA_REF=main signed_run "$T/repo/install.sh"
+    check "…и на ветке" exact_json
     sign protect.sh -t $'timestamp:123\tfile:diagnose.sh\thashed'
-    signed_run "$T/repo/install.sh"
-    check "старый формат timestamp/file отвергается с чужим именем" test "$rc" = 1
-    sign protect.sh
+    NA_REF=v4.3 signed_run "$T/repo/install.sh"
+    check "старый формат с чужим именем отвергнут" test "$rc" = 1
+    for m in "${modules[@]}"; do sign "$m" -t "node-accelerator v$version scripts/$m"; done
     echo '# tampered' >> "$T/repo/scripts/protect.sh"
     signed_run "$T/repo/install.sh"
     check "изменённый после подписания файл отвергнут" test "$rc" = 1
 else
     echo "  skip (нет minisign)"
 fi
+
+# ── кому доверять соседние модули: владелец, ссылка, ACL ──
+# сами сменить владельца не можем — подменяем строку ls для scripts/ (как для чужой группы выше)
+trust() {   # trust <awk-правка строки ls> — прогон из файла; взяты ли соседние модули
+    cat > "$T/bin/ls" <<STUB
+#!/usr/bin/env bash
+if [[ "\$*" == "-ldn $T/repo/scripts" ]]; then /bin/ls "\$@" | awk '$1'; else exec /bin/ls "\$@"; fi
+STUB
+    chmod +x "$T/bin/ls"; run "$T/repo/install.sh" diagnose --json; rm -f "$T/bin/ls"
+    if [[ -s "$NA_TEST_CURL_LOG" ]]; then echo скачаны; else echo рядом; fi
+}
+check "контроль: свои модули берутся рядом" test "$(trust '{print}')" = рядом
+check "чужой владелец scripts/ — модули скачаны" test "$(trust '{$3=65534; print}')" = скачаны
+check "scripts/ — символическая ссылка: скачаны" test "$(trust '{sub(/^./,"l"); print}')" = скачаны
+check "запись остальным — скачаны" test "$(trust '{$1=substr($1,1,8) "w" substr($1,10); print}')" = скачаны
+# «+» в правах — ACL: бит группы показывает маску, писать может и посторонний
+check "ACL с записью — скачаны" test "$(trust '{$1=substr($1,1,5) "w" substr($1,7) "+"; $4=0; print}')" = скачаны
+check "ACL без записи (метка SELinux, чтение) — рядом" test "$(trust '{$1=substr($1,1,5) "-" substr($1,7) "+"; print}')" = рядом
+for c in optimize protect all rollback persist; do
+    NA_TEST_NO_ROOT=1 run "$T/repo/install.sh" "$c"
+    check "$c без root — отказ до запуска модуля" test "$rc" = 93
+done
 
 cat > "$T/bin/gpg" <<'GPG'
 #!/bin/sh

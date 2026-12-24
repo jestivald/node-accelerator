@@ -76,7 +76,7 @@ sandbox() {   # системные пути → в песочницу
   awk '/^# ─── 2b\./{f=1} /^# ─── 3\./{f=0} f' "$REPO_ROOT/scripts/optimize.sh"; } | sandbox > "$T/section.sh"
 [ -s "$T/section.sh" ] || { echo "[x] не смог извлечь секцию 2b из optimize.sh"; exit 1; }
 
-awk '/^    # psi=1 в GRUB_CMDLINE_LINUX_DEFAULT/{f=1} f{print} f && /^    fi$/{exit}' \
+awk '/^    # psi=1 в GRUB_CMDLINE_LINUX_DEFAULT/{f=1} f{print} f && /^    fi$/ && ++n == 2 {exit}' \
     "$REPO_ROOT/scripts/rollback.sh" | sandbox > "$T/rollback-psi.sh"
 [ -s "$T/rollback-psi.sh" ] || { echo "[x] не смог извлечь psi-блок из rollback.sh"; exit 1; }
 
@@ -222,6 +222,11 @@ run_rb
 expect "блок отработал (rc=0)" test "$rc" -eq 0
 expect "psi=1 убран, строка опрятна" test "$(cmdline)" = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"'
 expect "update-grub позван" test "$(ug_calls)" -eq 1
+
+echo "== rollback: обновлялись с v4.3 — есть и токен в /etc/default/grub, и drop-in =="
+reset_case; set_grub "quiet psi=1"; marker 1; echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT psi=1"' > "$PSID"
+run_rb
+expect "снято и то и другое" test "$(eff)" = "quiet"
 
 echo "== rollback: psi в середине значения =="
 reset_case; set_grub "quiet psi=1 splash"; marker 1

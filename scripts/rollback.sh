@@ -33,8 +33,19 @@ remove_nft_table() {
     return 1
 }
 
+# stock_kernel — старшее штатное ядро в /boot: его выберет GRUB, когда уйдёт «XanMod первым» или сам
+# XanMod. stock_ready — оно поднимется: уже загружено или с годным initrd (раньше хватало любого ядра
+# с любым файлом initrd — даже пустым, а грузилось старшее).
+stock_kernel() {
+    local f
+    for f in /boot/vmlinuz-*; do
+        [[ -f "$f" && "$f" != *xanmod* ]] && echo "${f##*/vmlinuz-}"
+    done | sort -V | tail -n 1
+}
+stock_ready() { [[ -n "$1" ]] && { [[ "$1" == "$(uname -r)" ]] || initrd_ok "$1"; }; }
+
 rollback_xanmod() {
-    local pkg running image version stock="" installed
+    local pkg running stock installed
     local -a packages=()
     pkg="$(cat "$STATE_DIR/xanmod.pkg")"
     running="$(uname -r)"
@@ -49,15 +60,9 @@ rollback_xanmod() {
         rollback_rc=1
         return
     fi
-    for image in /boot/vmlinuz-*; do
-        version="${image##*/vmlinuz-}"
-        if [[ -f "$image" && "$version" != *xanmod* && -f "/boot/initrd.img-$version" ]]; then
-            stock="$version"
-            break
-        fi
-    done
-    if [[ -z "$stock" ]]; then
-        err "XanMod оставлен: в /boot нет стокового ядра с initrd."
+    stock="$(stock_kernel)"
+    if ! stock_ready "$stock"; then
+        err "XanMod оставлен: в /boot нет стокового ядра с годным initrd${stock:+ (старшее — $stock, загрузилось бы оно; update-initramfs -c -k $stock)}."
         rollback_rc=1
         return
     fi
@@ -67,7 +72,8 @@ rollback_xanmod() {
         return
     fi
     mapfile -t packages < <(awk '$2 == "installed" && $1 ~ /^linux-(image|headers)-.*xanmod/ { print $1 }' <<<"$installed")
-    [[ "$pkg" =~ ^linux-xanmod[-a-z0-9.+]+$ ]] && packages+=("$pkg")
+    # метапакета уже нет — apt отверг бы весь список, и ядро осталось бы
+    [[ "$pkg" =~ ^linux-xanmod[-a-z0-9.+]+$ ]] && pkg_ok "$pkg" && packages+=("$pkg")
     if (( ${#packages[@]} )); then
         info "Удаляю XanMod: ${packages[*]}"
         if ! na_apt purge -y -qq "${packages[@]}" >/dev/null 2>&1; then
@@ -103,17 +109,16 @@ rollback_optimize() {
         case "$pam" in /etc/pam.d/common-session|/etc/pam.d/common-session-noninteractive) ;; *) continue ;; esac
         [[ -f "$pam" ]] && sed -i '/^session required pam_limits.so$/d' "$pam" 2>/dev/null || true
     done
-    rm -f "$STATE_DIR/pam-limits.added"
 
-    # ExecStop старого na-zram снимал все zram, включая своп оператора.
-    # При нескольких устройствах оставляем активный своп до перезагрузки.
+    # ExecStop старого na-zram (до v4.4) снимал все zram, включая своп оператора, а чей он, старый
+    # юнит не знает: при любом активном zram только убираем его из автозагрузки.
     local svc
     for svc in na-rps na-nic-tune na-cpu-perf na-thp-off na-zram na-mss-clamp; do
         if [[ "$svc" == na-zram && -f /etc/systemd/system/na-zram.service ]] \
-           && ! grep -qF na-zram.dev /etc/systemd/system/na-zram.service \
-           && awk '$1 ~ /^\/dev\/zram[0-9]+$/ { n++ } END { exit !(n > 1) }' /proc/swaps 2>/dev/null; then
+           && ! grep -qF 'na-zram-setup stop' /etc/systemd/system/na-zram.service \
+           && awk '$1 ~ /^\/dev\/zram[0-9]+$/ { n++ } END { exit !(n > 0) }' /proc/swaps 2>/dev/null; then
             systemctl disable "$svc.service" >/dev/null 2>&1 || true
-            warn "Старый na-zram: активны несколько zram, своп остаётся до ребута."
+            warn "Старый na-zram: его остановка сняла бы любой zram, в том числе чужой, — своп остаётся до ребута."
         else
             systemctl disable --now "$svc.service" >/dev/null 2>&1 || true
         fi
@@ -146,8 +151,11 @@ rollback_optimize() {
             rollback_rc=1
         fi
     fi
-    remove_nft_table inet na_mss
-    rm -f "$CONF_DIR/na_mss.nft"
+    # MSS clamp ставился не всем: проверка на хосте, где nft не разрешён, краснила бы любой откат
+    if [[ -f "$CONF_DIR/na_mss.nft" ]] || nft list table inet na_mss >/dev/null 2>&1; then
+        remove_nft_table inet na_mss
+        rm -f "$CONF_DIR/na_mss.nft"
+    fi
 
     systemctl daemon-reload
 
@@ -156,8 +164,9 @@ rollback_optimize() {
     # файл, а остальные держат наши значения до перезагрузки; маски очередей и THP тоже.
     # Возвращаем то, что было ДО первого применения (снимки optimize v4.2+), затем
     # `sysctl --system` — чужие файлы по-прежнему главнее снимка.
-    local rt="" n line k v p forward ct_max ct_count
-    forward="$(sysctl -n net.ipv4.ip_forward 2>/dev/null)"
+    local rt="" n line k v p forward4 forward6 ct_max ct_count
+    forward4="$(sysctl -n net.ipv4.ip_forward 2>/dev/null)"
+    forward6="$(sysctl -n net.ipv6.conf.all.forwarding 2>/dev/null)"
     if [[ -s "$STATE_DIR/sysctl.orig" ]]; then
         n=0
         while IFS= read -r line; do
@@ -185,14 +194,16 @@ rollback_optimize() {
     sysctl --system >/dev/null 2>&1 || true
     # Чужие drop-in действуют уже после снимка: они могли выключить транзит
     # Docker/relay или поставить потолок conntrack ниже рабочего объёма.
-    if [[ "$forward" == 1 && "$(sysctl -n net.ipv4.ip_forward 2>/dev/null)" == 0 ]]; then
-        if sysctl -q -w net.ipv4.ip_forward=1 2>/dev/null; then
-            warn "net.ipv4.ip_forward возвращён в 1: sysctl --system отключил форвардинг под живым трафиком."
+    for k in net.ipv4.ip_forward net.ipv6.conf.all.forwarding; do
+        v="$forward4"; [[ "$k" == net.ipv6.* ]] && v="$forward6"
+        [[ "$v" == 1 && "$(sysctl -n "$k" 2>/dev/null)" == 0 ]] || continue
+        if sysctl -q -w "$k=1" 2>/dev/null; then
+            warn "$k возвращён в 1: sysctl --system отключил форвардинг под живым трафиком."
         else
-            err "Не удалось восстановить net.ipv4.ip_forward=1"
+            err "Не удалось восстановить $k=1"
             rollback_rc=1
         fi
-    fi
+    done
     ct_count="$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)"
     ct_max="$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null)"
     if [[ "$ct_count" =~ ^[0-9]+$ && "$ct_max" =~ ^[0-9]+$ ]] && (( ct_max < ct_count * 2 )); then
@@ -261,6 +272,8 @@ rollback_optimize() {
                 [[ "$v" == on || "$v" == off ]] || continue
                 # r8169: включённые TSO/SG в снимке — выбор ядра 6.13+, с ними карта и зависает
                 [[ "$nic_drv" == r8169 && "$v" == on && ( "$flag" == tso || "$flag" == sg ) ]] && continue
+                # LRO при форвардинге ядро держит выключенным само — не навязываем до ребута
+                [[ "$flag" == lro && "$v" == on ]] && continue
                 ethtool -K "$nic_restore" "$flag" "$v" 2>/dev/null || warn "$nic_restore: не восстановлен $flag — до ребута"
             done
         else
@@ -283,19 +296,28 @@ rollback_optimize() {
 
     # «XanMod первым» — наш drop-in: без него первым в меню снова ядро со старшим номером. Меню
     # пересобираем один раз: если ниже снимается ещё и psi, это сделает он.
+    # Оно должно подняться: штатное ядро без годного initrd увело бы ноду в никуда на первом же ребуте.
+    local stock; stock="$(stock_kernel)"
     if [[ -f /etc/default/grub.d/98-na-xanmod.cfg ]]; then
-        rm -f /etc/default/grub.d/98-na-xanmod.cfg
-        [[ -f /etc/default/grub.d/99-na-psi.cfg ]] || update-grub >/dev/null 2>&1 || warn "Не удалось обновить GRUB после снятия 98-na-xanmod.cfg"
-        rt+="порядок ядер в GRUB — снова по номеру версии; "
+        if [[ -n "$stock" ]] && ! stock_ready "$stock"; then
+            err "Оставлен /etc/default/grub.d/98-na-xanmod.cfg: без него загрузится штатное $stock, а годного initrd у него нет (update-initramfs -c -k $stock и повторить откат)"
+            rollback_rc=1
+        else
+            rm -f /etc/default/grub.d/98-na-xanmod.cfg
+            [[ -f /etc/default/grub.d/99-na-psi.cfg ]] || update-grub >/dev/null 2>&1 || warn "Не удалось обновить GRUB после снятия 98-na-xanmod.cfg"
+            rt+="порядок ядер в GRUB — снова по номеру версии${stock:+ (штатное — $stock)}; "
+        fi
     fi
 
-    # psi=1 в GRUB_CMDLINE_LINUX_DEFAULT принадлежит нам только по старой метке.
+    # psi=1 в GRUB_CMDLINE_LINUX_DEFAULT принадлежит нам только по старой метке, а после обновления с
+    # v4.3 на облачном образе есть и он, и drop-in — снимаем оба.
     # Замена подстроки ломала соседний параметр вроде other=psi=1.
     if [[ -f /etc/default/grub.d/99-na-psi.cfg ]]; then
         if rm -f /etc/default/grub.d/99-na-psi.cfg; then
             update-grub >/dev/null 2>&1 || warn "Не удалось обновить GRUB после снятия 99-na-psi.cfg"
         fi
-    elif [[ -f /etc/default/grub ]] \
+    fi
+    if [[ -f /etc/default/grub ]] \
        && grep -qx 'psi=1' "$STATE_DIR/optimize.installed" 2>/dev/null \
        && grep -qE "^[[:blank:]]*GRUB_CMDLINE_LINUX_DEFAULT=[\"']([^\"']*[[:blank:]])?psi=1([[:blank:]]|[\"'])" /etc/default/grub; then
         if sed -i -E "/^[[:blank:]]*GRUB_CMDLINE_LINUX_DEFAULT=[\"']/{
@@ -320,10 +342,21 @@ rollback_optimize() {
     if [[ -f "$r8169_rule" ]]; then
         if compgen -G '/boot/vmlinuz-*xanmod*' >/dev/null; then
             info "оставлено $r8169_rule: пока стоит ядро XanMod, без него карта Realtek r8169 может зависнуть (снимется вместе с ядром)"
-        else rm -f "$r8169_rule"; fi
+        else
+            rm -f "$r8169_rule"
+            [[ -n "$stock" ]] && ver_ge "${stock%%[!0-9.]*}" 6.13 \
+                && warn "Realtek r8169: штатное $stock тоже включает TSO само. Начнёт зависать передача (NETDEV WATCHDOG) — ethtool -K <карта> tso off sg off"
+        fi
     fi
-    rm -f "$STATE_DIR/optimize.installed" "$CONF_DIR/optimize.conf"
-    info "Runtime после отката optimize: ${rt%; }. Лимиты nofile для сервисов — после ребута; XanMod — по флагу"
+    # «НЕ ПЕРЕЗАГРУЖАЙСЯ» жило в маркере, который сейчас уйдёт, а негодное ядро остаётся первым в меню
+    local risk; risk="$(sed -n 's/^reboot_risk=//p' "$STATE_DIR/optimize.installed" 2>/dev/null | head -n 1)"
+    if [[ -n "$risk" && "$(uname -r)" != *xanmod* ]] && compgen -G '/boot/vmlinuz-*xanmod*' >/dev/null; then
+        err "НЕ ПЕРЕЗАГРУЖАЙСЯ: ядро XanMod осталось и к загрузке не готово ($risk). Снять его: NA_REMOVE_XANMOD=1 rollback optimize"
+        rollback_rc=1
+    fi
+    # учёт PAM — вместе с маркером: прерванный откат без него принял бы установку за старую
+    rm -f "$STATE_DIR/optimize.installed" "$STATE_DIR/pam-limits.added" "$CONF_DIR/optimize.conf"
+    info "Runtime после отката optimize: ${rt%; }. Лимиты nofile для сервисов, qdisc на карте и ip_forward — после ребута; XanMod — по флагу; доустановленные пакеты (irqbalance, ethtool, logrotate) остаются"
 }
 
 rollback_protect() {
@@ -372,7 +405,9 @@ rollback_protect() {
     # Оставляем наш scope или возвращаем прежний ручной; при purge снимаем наш.
     local cs_legacy=crowdsec-nft-scope.service restore_legacy=0
     local scope_nft="$CONF_DIR/na-crowdsec-scope.nft" cs_v4="" cs_v6=""
-    if [[ -f /etc/systemd/system/na-crowdsec-scope.service ]]; then
+    # флаг — тоже повод: оборванный возврат ручного scope оставлял баунсер остановленным, а повтор этот
+    # блок пропускал, потому что нашего юнита уже нет
+    if [[ -f /etc/systemd/system/na-crowdsec-scope.service || -f "$STATE_DIR/crowdsec-legacy-scope.disabled" ]]; then
         if [[ "${NA_PURGE_CROWDSEC:-0}" == 1 && -r "$scope_nft" ]]; then
             cs_v4="$(awk '$1 == "table" && $2 == "ip" { print $3; exit }' "$scope_nft")"
             cs_v6="$(awk '$1 == "table" && $2 == "ip6" { print $3; exit }' "$scope_nft")"
@@ -451,7 +486,15 @@ remove_cli_if_orphaned() {
 # Для all нужны оба лока до первого изменения: иначе занятый optimize
 # обнаружится после частичного отката protect. Порядок един для всех запусков.
 case "$WHAT" in
-    protect|all) na_lock protect || { err "protect занят, откат не начат"; exit 1; } ;;
+    protect|all)
+        if ! na_lock protect; then
+            # Запасной таймер сейфти (nohup) версий до v4.3 наследовал замок и держал его весь
+            # SAFETY_DELAY: `sleep` — его потомок. Мы и так снимаем файрвол — гасим и пробуем снова.
+            if _sp="$(na_safety_pid "$STATE_DIR/na-fw-safety.pid")"; then
+                pkill -P "$_sp" 2>/dev/null || true; kill "$_sp" 2>/dev/null || true; sleep 1
+            fi
+            na_lock protect || { err "protect занят (идёт прогон protect или na-fw), откат не начат"; exit 1; }
+        fi ;;
 esac
 case "$WHAT" in
     optimize|all) na_lock optimize || { err "optimize занят, откат не начат"; exit 1; } ;;

@@ -41,6 +41,8 @@ _na_trusted() {
     l="$(ls -ldn "$1" 2>/dev/null)" || return 1
     read -r mode _ uid gid _ <<<"$l"
     [[ "${mode:0:1}" != l && "${mode:8:1}" != w ]] || return 1
+    # «+» — есть ACL: бит группы тогда показывает маску, и запись может быть у кого угодно
+    [[ "$mode" != *+ || "${mode:5:1}" != w ]] || return 1
     [[ "$uid" == 0 || "$uid" == "$(id -u)" || ( -n "${SUDO_UID:-}" && "$uid" == "$SUDO_UID" ) ]] || return 1
     [[ "${mode:5:1}" == w && "$gid" != 0 ]] || return 0
     # При umask 002 запись получает и личная группа владельца. Старый запрет
@@ -118,14 +120,17 @@ verify_sig() {  # verify_sig <файл> [url-без-расширения] — б
         fi
         [[ -f "$file.minisig" ]] || { echo "[x] нет .minisig для $(basename "$file")"; return 1; }
         # Валидную подпись можно перенести вместе с чужим или старым модулем.
-        # Проверяем подписанный комментарий; старые подписи доказывают только имя.
+        # Проверяем подписанный комментарий. Подписи до v4.4 доказывают только имя файла — под тегом
+        # v4.4 и новее им не место: иначе за новый релиз сошёл бы целый старый комплект.
         comment="$(minisign -V -Q -P "$NA_MINISIGN_PUBKEY" -m "$file" 2>/dev/null)" || return 1
         if [[ "$comment" =~ ^node-accelerator[[:blank:]](v[0-9]+\.[0-9]+(\.[0-9]+)?)[[:blank:]](scripts/[^[:space:]]+)$ ]]; then
             [[ "${BASH_REMATCH[3]}" == "scripts/${file#"$SCRIPTS"/}" ]] || return 1
             local signed_tag="${BASH_REMATCH[1]}"
             [[ ! "$NA_REF" =~ $tag_re || "$signed_tag" == "$NA_REF" ]]
         elif [[ "$comment" =~ ^timestamp:[0-9]+[[:blank:]]+file:([^[:space:]]+)([[:blank:]]|$) ]]; then
-            [[ "${BASH_REMATCH[1]}" == "${file##*/}" ]]
+            [[ "${BASH_REMATCH[1]}" == "${file##*/}" ]] || return 1
+            [[ "$NA_REF" =~ ^v([0-9]+)\.([0-9]+) ]] || return 0
+            (( 10#${BASH_REMATCH[1]} < 4 || ( 10#${BASH_REMATCH[1]} == 4 && 10#${BASH_REMATCH[2]} < 4 ) ))
         else
             return 1
         fi
@@ -358,7 +363,8 @@ menu_style() {
         M_OK=$'\033[32m' M_WARN=$'\033[33m' M_FAIL=$'\033[31m'
     fi
     # ширина — с терминала меню: `tput cols` внутри $(…) смотрит на пайп и отдаёт 80
-    cols="$(stty size <&"${M_IN:-0}" 2>/dev/null || true)"
+    # TTOU — см. na_clear: stty из uutils под sudo-rs вставал навсегда (Ubuntu 26.04)
+    cols="$(trap '' TTOU; stty size <&"${M_IN:-0}" 2>/dev/null || true)"
     cols="${cols##* }"
     [[ "$cols" =~ ^[0-9]+$ && "$cols" -gt 0 ]] || cols="$(tput cols 2>/dev/null || true)"
     [[ "$cols" =~ ^[0-9]+$ && "$cols" -gt 0 ]] || cols=80
@@ -755,6 +761,8 @@ show_menu() {
         usage >&2
         exit 2
     fi
+    # не root: шапка читала бы nft без прав и писала «na_filter НЕ загружена» на здоровой ноде
+    [[ ! -t "$M_IN" ]] || require_root
     trap menu_on_int INT
     while :; do
         menu_render

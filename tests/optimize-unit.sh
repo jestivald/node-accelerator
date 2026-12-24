@@ -497,7 +497,8 @@ expect "rollback снимает оба имени journald drop-in" \
 # ════════════════════════════════════════════════════════════════════════════
 echo "== 5. XanMod: Secure Boot, место в /boot, готовность нового ядра =="
 # ════════════════════════════════════════════════════════════════════════════
-awk '/^NA_SB_EFIVAR=/{f=1} /^install_xanmod\(\) \{/{f=0} f' "$OPT" \
+fn_initrd() { awk '/^initrd_ok\(\) \{/{f=1} f{print} f && /^}$/{exit}' "$REPO_ROOT/scripts/lib/common.sh"; }
+{ fn_initrd; awk '/^NA_SB_EFIVAR=/{f=1} /^install_xanmod\(\) \{/{f=0} f' "$OPT"; } \
   | "$REAL_SED" -e "s#/sys/firmware#$T/sys/firmware#g" -e "s#/boot/#$T/boot/#g" \
                 -e "s#/lib/modules#$T/lib/modules#g" -e "s#/sys/class/net#$SYSN#g" > "$T/xm-section.sh"
 [ -s "$T/xm-section.sh" ] || { echo "  ✘ не смог извлечь проверки XanMod из optimize.sh"; fail=1; }
@@ -657,7 +658,7 @@ expect "…и ключ из проверки на месте" grep -qx pinned "$
 echo "== 5c. ре-ран до перезагрузки: ядро XanMod прошлого прогона всё ещё ждёт ребута =="
 # Исполняем сам блок выбора ядра (секция 2) поверх его хелперов. Прошлый прогон поставил
 # XanMod (reboot_needed=1 в маркере, та же загрузка), ре-ран ядро сам не ставит.
-{ awk '/^NA_SB_EFIVAR=/{f=1} /^install_xanmod\(\) \{/{f=0} f' "$OPT"
+{ fn_initrd; awk '/^NA_SB_EFIVAR=/{f=1} /^install_xanmod\(\) \{/{f=0} f' "$OPT"
   awk '/^if .*ENABLE_XANMOD" == "1"/{f=1} /^# ─── 2b\./{f=0} f' "$OPT"; } \
   | "$REAL_SED" -e "s#/sys/firmware#$T/sys/firmware#g" -e "s#/boot/#$T/boot/#g" \
                 -e "s#/lib/modules#$T/lib/modules#g" -e "s#/sys/class/net#$SYSN#g" \
