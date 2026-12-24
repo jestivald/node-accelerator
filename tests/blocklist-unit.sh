@@ -44,18 +44,31 @@ CURL
 cat > "$T/bin/nft" <<'NFT'
 #!/bin/sh
 case "$1" in
-    list) case "$*" in *blocklist_v4) f=4;; *) f=6;; esac; [ -f "$REC/live$f" ] && sed 's/^add element/elements = {/' "$REC/live$f"; exit 0 ;;
-    flush) case "$*" in *blocklist_v4) f=4;; *) f=6;; esac; rm -f "$REC/live$f"; exit 0 ;;
+    list) case "$*" in *blocklist_v4) f=4;; *) f=6;; esac
+          [ -s "$REC/live$f" ] && printf 'table inet na_filter {\n\tset blocklist_v%s {\n\t\telements = { %s }\n\t}\n}\n' "$f" \
+              "$(sed -n 's/^add element [^{]*{\(.*\)}$/\1/p' "$REC/live$f" | paste -sd, -)"
+          exit 0 ;;
+    # ядро 5.4: flush работает только в одной из двух чётностей поколения, а сдвигает её любая транзакция
+    flush) case "$*" in *blocklist_v4) f=4;; *) f=6;; esac
+           [ -f "$REC/k54" ] && [ ! -f "$REC/gen" ] && exit 0
+           rm -f "$REC/live$f"; exit 0 ;;
+    add) [ "$*" = "add table inet na_gen" ] && : > "$REC/gen"; exit 0 ;;
+    delete) rm -f "$REC/gen"; exit 0 ;;
     -f) ;;
     *) exit 0 ;;
 esac
 cat "$2" > "$REC/tx"
 case "$(head -n 1 "$REC/tx")" in *blocklist_v4*) f=4;; *) f=6;; esac
 [ -f "$REC/refuse$f" ] && { echo "Error: syntax error, unexpected newline" >&2; exit 1; }
+# …а refuse_add — отказ на добавлении, когда прежнее уже удалено (первая попытка; возврат прежнего проходит)
+[ -f "$REC/refuse_add" ] && ! grep -q '^flush' "$REC/tx" && { rm -f "$REC/refuse_add"; echo "Error: Could not process rule: No space left on device" >&2; exit 1; }
+# ядро 5.4: flush молча ничего не сделал — новое легло поверх прежнего, rc=0
+[ -f "$REC/k54" ] && grep -q '^flush' "$REC/tx" && { cat "$REC/tx" >> "$REC/live$f"; exit 0; }
 # nft 0.9.3: flush в той же транзакции не замечен — список с прежними сетями отвергнут
 [ -f "$REC/old" ] && [ -f "$REC/live$f" ] && grep -q '^flush' "$REC/tx" && { echo "Error: interval overlaps with an existing one" >&2; exit 1; }
 cp "$REC/tx" "$REC/live$f"
 NFT
+printf '#!/bin/sh\n[ "$*" = -r ] && [ -f "$REC/k54" ] && { echo 5.4.0-216-generic; exit 0; }\nexec "%s" "$@"\n' "$(command -v uname)" > "$T/bin/uname"
 cat > "$T/bin/logger" <<'LOG'
 #!/bin/sh
 shift 2; printf '%s\n' "$*" >> "$REC/logger.out"
@@ -124,7 +137,19 @@ echo "== nft 0.9.3: замена набора в два шага =="
 go
 { has 4 192.0.2.90 && has 4 198.51.96.0/20; }; check $? "набор обновился (до v4.4 — «last-known-good» на каждом прогоне)"
 ! logged 'nft не принял'; check $? "…и без отказа в журнале"
-rm -f "$REC/old"
+: > "$REC/refuse_add"; printf '192.0.2.95\n' > "$REC/feed/firehol_level1.netset"
+go
+{ has 4 192.0.2.90 && hasnt 4 192.0.2.95; }; check $? "новое не принято вторым шагом — возвращено прежнее, набор не пуст"
+rm -f "$REC/old" "$REC/refuse_add"
+
+echo "== ядро 5.4: flush молча не срабатывает, а замена рапортует успех =="
+: > "$REC/k54"; printf '192.0.2.91\n' > "$REC/feed/firehol_level1.netset"
+go
+has 4 192.0.2.91; check $? "новая запись в наборе"
+hasnt 4 192.0.2.90; check $? "убранная из фида — не осталась (до v4.4 набор только рос, а нода, убранная из панели, сохраняла доступ)"
+! logged 'nft не принял'; check $? "…и без отказа в журнале"
+[ ! -f "$REC/gen" ]; check $? "…служебная таблица na_gen не оставлена"
+rm -f "$REC/k54"
 
 echo "== семейства независимы =="
 : > "$REC/refuse6"; rm -f "$REC/live4"; printf '192.0.2.79\n' > "$REC/feed/firehol_level1.netset"

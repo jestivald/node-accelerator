@@ -38,7 +38,16 @@ nftables:
     table: $TB6
     chain: crowdsec6-chain
 YML
-printf '#!/bin/sh\nexit 0\n' > "$T/bin/systemctl"; printf '#!/bin/sh\nexit 0\n' > "$T/bin/sleep"
+# правило на ноде грузит юнит — стаб делает то же, что его ExecStart; прежнего ручного юнита нет
+cat > "$T/bin/systemctl" <<SC
+#!/bin/sh
+case "\$*" in
+  "cat "*) exit 1 ;;
+  *"restart na-crowdsec-scope.service"*) exec nft -f "$T/conf/na-crowdsec-scope.nft" ;;
+esac
+exit 0
+SC
+printf '#!/bin/sh\nexit 0\n' > "$T/bin/sleep"
 chmod +x "$T/bin"/*
 # секция protect.sh как есть; юнит — в песочницу. `nft list set` после «старта bouncer'а»
 # найдёт набор, который создал наш же файл: стаб systemctl отвечает «active».

@@ -176,16 +176,35 @@ nft_set_elems() {
 }
 
 # nft_set_replace <семейство таблицы> <таблица> <набор> — заменить содержимое набора целиком, список
-# со stdin по элементу в строке. Одной транзакцией: набор не бывает пустым ни мгновения. Но nft 0.9.3
-# (Ubuntu 20.04) сверяет новые элементы с прежними, не замечая flush в той же транзакции, и отвергает
-# список, в котором осталась хоть одна прежняя сеть («interval overlaps») — блок-листы там не
-# обновлялись ни разу после первой загрузки. Для него — в два шага. Ошибка nft — в stderr.
+# со stdin по элементу в строке. Одной транзакцией: набор не бывает пустым ни мгновения. Два исключения,
+# оба — на Ubuntu 20.04, там замена идёт в два шага:
+#   ядро 5.4 — flush интервального набора через раз молча не делает ничего: зависит от чётности поколения
+#     правил, повтор не помогает, а сдвиг поколения пустой транзакцией — помогает. Одной транзакцией замена
+#     рапортует успех, а прежние записи остаются: нода, убранная из панели, сохраняла бы обход файрвола
+#     (с 5.10 — не воспроизводится);
+#   nft 0.9.3 — сверяет новые элементы с прежними, не замечая flush в той же транзакции, и отвергает
+#     список, в котором осталась хоть одна прежняя сеть («interval overlaps»).
+# Ошибка nft — в stderr.
 nft_set_replace() {
-    local list out
+    local list old="" out="" i
     list="$(paste -sd, -)"
-    out="$({ echo "flush set $1 $2 $3"; [[ -z "$list" ]] || echo "add element $1 $2 $3 { $list }"; } | nft -f - 2>&1)" && return 0
-    if [[ "$out" == *"interval overlaps"* ]] && nft flush set "$1" "$2" "$3" 2>/dev/null; then
+    if [[ ! "$(uname -r)" =~ ^([0-4]|5\.[0-9])\. ]]; then
+        out="$({ echo "flush set $1 $2 $3"; [[ -z "$list" ]] || echo "add element $1 $2 $3 { $list }"; } | nft -f - 2>&1)" && return 0
+        [[ "$out" == *"interval overlaps"* ]] || { head -n 1 <<<"$out" | cut -c 1-200 >&2; return 1; }
+    fi
+    old="$(nft list set "$1" "$2" "$3" 2>/dev/null | tr '\n\t' '  ' | sed -nE 's/.*elements = \{([^}]*)\}.*/\1/p')"
+    for i in 1 2 3 4; do
+        out="$(nft flush set "$1" "$2" "$3" 2>&1)" || break
+        out="набор $3 не очищается"
+        [[ "$(nft list set "$1" "$2" "$3" 2>/dev/null)" == *"elements = {"* ]] || { out=""; break; }
+        if (( i % 2 )); then nft add table inet na_gen; else nft delete table inet na_gen; fi 2>/dev/null || true
+    done
+    nft delete table inet na_gen 2>/dev/null || true
+    if [[ -z "$out" ]]; then
+        [[ -n "$list" ]] || return 0
         out="$(echo "add element $1 $2 $3 { $list }" | nft -f - 2>&1)" && return 0
+        # новое не принято — вернуть прежнее, а не оставить набор пустым
+        [[ -z "$old" ]] || echo "add element $1 $2 $3 { $old }" | nft -f - >/dev/null 2>&1 || true
     fi
     head -n 1 <<<"$out" | cut -c 1-200 >&2
     return 1
