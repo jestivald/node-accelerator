@@ -13,7 +13,11 @@
 #      это клиент только для входящих, а для исходящих — сама нода, и на relay они
 #      преобладают. Иначе нода банит себя и сносит стейт всех проксируемых сессий;
 #   3. приватные диапазоны (docker-бриджи, туннельные плечи) тоже не кандидаты;
-#   4. настоящий фантом-холдер по-прежнему эвиктится.
+#   4. настоящий фантом-холдер по-прежнему эвиктится;
+#   5. (v4.4) сборщик не ответил (ss, ip, conntrack) — тик пропущен: пустой ss читался как «живых
+#      сокетов нет ни у кого», и эвиктился каждый крупный клиент;
+#   6. (v4.4) удаляются только TCP-записи источника — по ним решали; UDP (Hysteria) не трогаем;
+#   7. (v4.4) в observe блокировки, оставшиеся от ENFORCE, сняты, а не доживают свой срок.
 #
 # Не требует root/сети/systemd. Запуск: bash tests/ctguard-unit.sh
 set -euo pipefail
@@ -42,6 +46,7 @@ export REC="$T/rec"
 # ss: established-пиры приходят v4-mapped (сервис слушает на `*:443`) — как на живой ноде
 cat > "$T/bin/ss" <<SS
 #!/bin/sh
+[ -f "$REC/fail.ss" ] && exit 1
 case "\$*" in
   *-tnH*) i=0; while [ \$i -lt 40 ]; do
             echo "0 0 [::ffff:$SELF_IP]:443 [::ffff:$LEGIT]:\$((40000+i))"; i=\$((i+1)); done ;;
@@ -56,6 +61,7 @@ printf '%s\n' "\$*" >> "$REC/conntrack.argv"
 case "\$*" in
   *-D*) exit 0 ;;
 esac
+[ -f "$REC/fail.conntrack" ] && exit 1
 i=0; while [ \$i -lt 5000 ]; do
   echo "ipv4 2 tcp 6 431999 ESTABLISHED src=$SELF_IP dst=1.1.1.1 sport=\$((30000+i)) dport=443"
   i=\$((i+1)); done
@@ -76,6 +82,7 @@ CT
 
 cat > "$T/bin/ip" <<IP
 #!/bin/sh
+[ -f "$REC/fail.ip" ] && exit 1
 echo "2: eth0    inet $SELF_IP/24 scope global eth0\\       valid_lft forever"
 IP
 
@@ -86,6 +93,8 @@ printf '%s\n' "\$*" >> "$REC/nft.argv"
 case "\$*" in
   *"get element"*) exit 1 ;;
   *"list table"*)  exit 0 ;;
+  *"list set"*)    [ -f "$REC/phantoms" ] && echo "elements = { 192.0.2.99 timeout 15m expires 9m }"; exit 0 ;;
+  "flush set"*)    rm -f "$REC/phantoms" ;;
 esac
 exit 0
 NFT
@@ -148,6 +157,25 @@ chk "клиент с живыми сокетами пощажён (live-lookup �
     "! grep -q 'evict $LEGIT' <<<\"\$LOGTXT\""
 chk "live у клиента с сокетами прочитан НЕ как 0 (ровно баг #22)" \
     "! grep -qE '${LEGIT}[^0-9].*live=0' <<<\"\$LOGTXT\""
+
+chk "удалены только TCP-записи источника (v4.4)" "grep -qx -- '-D -p tcp -s $PHANTOM' <<<\"\$CTARGV\""
+
+echo "== v4.4: сборщик не ответил, переход в observe =="
+for c in ss ip conntrack; do
+    rm -f "$REC"/logger.txt "$REC"/nft.argv "$REC"/conntrack.argv "$REC"/fail.*
+    : > "$REC/fail.$c"
+    bash "$T/na-ctguard" >/dev/null 2>&1 || true
+    chk "$c не ответил → никого не блокируем и не удаляем" \
+        "! grep -q 'add element' '$REC/nft.argv' 2>/dev/null && ! grep -q -- '-D' '$REC/conntrack.argv' 2>/dev/null"
+    chk "…и тик назван пропущенным" "grep -q 'тик пропущен: $c' '$REC/logger.txt'"
+done
+rm -f "$REC"/fail.* "$REC"/nft.argv "$REC"/logger.txt
+sed -i.bak 's/^NA_CTG_ENFORCE=1$/NA_CTG_ENFORCE=0/' "$T/conf/ctguard.conf"
+: > "$REC/phantoms"
+bash "$T/na-ctguard" >/dev/null 2>&1 || true
+chk "observe: блокировки, оставшиеся от ENFORCE, сняты сразу" "grep -q '^flush set inet na_ctguard phantom_v4' '$REC/nft.argv'"
+chk "observe: новых блокировок нет" "! grep -q 'add element' '$REC/nft.argv'"
+chk "observe: кандидат назван в журнале" "grep -q 'phantom-кандидат $PHANTOM' '$REC/logger.txt'"
 
 if [[ "$FAILED" -eq 0 ]]; then
     echo "CTGUARD-UNIT: OK (::ffff: нормализуется, свои и приватные адреса не кандидаты, фантом эвиктится)"
