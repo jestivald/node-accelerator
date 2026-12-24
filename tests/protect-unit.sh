@@ -740,6 +740,27 @@ else
     check "lost_rules: свои порты, адреса, протокол и цепочка — названы, остальное нет" \
           "input:ip saddr 198.51.100.68 tcp dport { 21117, 21118 } counter accept comment \"a\"|input:ip protocol gre accept|input:jump mine|chain:mine|mine:ip6 saddr 2001:db8:9::1 drop" \
           "$(lost_rules "$T/hand.nft" "$REPO_ROOT/tests/fixtures/na_filter-new.nft" | tr '\t' ':' | paste -sd'|' -)"
+    # настройку выключили: свои правила — в виде файла и живой таблицы (nft 0.9.3, 1.0.9, 1.1.x) — не ручные
+    grep -v 'c_udp_amp drop' "$REPO_ROOT/tests/fixtures/na_filter-new.nft" > "$T/off.nft"
+    cat > "$T/own.nft" <<'OWN'
+table inet na_filter {
+ chain input {
+  udp sport { 17, 19, 53, 123, 389, 1900, 11211 } udp dport { 443, 8443 } ct state new counter name c_udp_amp drop
+  udp sport { 17, 19, 53, 123, 389, 1900, 11211 } udp dport 443 ct state new counter name "c_udp_amp" drop
+  meta l4proto tcp ct state new meter occ4 { ip saddr ct count over 2048 } drop
+  meta l4proto tcp ct state new meter occ6 size 65535 { ip6 saddr ct count over 2048 } drop
+  meta l4proto tcp ct state new add @occ4 { ip saddr ct count over 2048 } drop
+  meta l4proto tcp ct state new update @osyn4 { ip saddr limit rate over 200/second burst 400 packets } jump synflood_drop
+  meta l4proto udp update @oudp6 { ip6 saddr limit rate over 200/second burst 400 packets } counter name "c_udpflood" drop
+  ip protocol 1 icmp type echo-request accept
+ }
+}
+OWN
+    check "lost_rules: UDP_PORTS=none, UDP_AMP_DROP=0, open → strict — свои правила не ручные (#51)" "" "$(lost_rules "$T/own.nft" "$T/off.nft")"
+    printf 'table inet na_filter {\n chain input {\n  udp dport 53 accept\n  meta l4proto tcp accept\n  ip protocol 47 accept\n  udp sport { 53, 5353 } udp dport 443 ct state new counter name c_udp_amp drop\n  ip saddr 198.51.100.9 meta l4proto udp update @oudp4 { ip saddr limit rate over 9/second } drop\n }\n}\n' > "$T/hand3.nft"
+    check "lost_rules: …а DNS-порт, «весь tcp», GRE номером, лишний порт и адрес в своих правилах — ручные" \
+          "input:udp dport 53 accept|input:meta l4proto tcp accept|input:ip protocol 47 accept|input:udp sport { 53, 5353 } udp dport 443 ct state new counter name c_udp_amp drop|input:ip saddr 198.51.100.9 meta l4proto udp update @oudp4 { ip saddr limit rate over 9/second } drop" \
+          "$(lost_rules "$T/hand3.nft" "$T/off.nft" | tr '\t' ':' | paste -sd'|' -)"
 fi
 
 echo
