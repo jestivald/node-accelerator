@@ -43,7 +43,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
+trap 'rm -rf "${T:?}"' EXIT
 
 # diagnose и хелперам нужен bash ≥ 4.2 ([[ -v ]], пустые массивы под set -u) — на нодах и
 # в CI он есть всегда, системный bash macOS древний: берём первый подходящий.
@@ -154,7 +154,7 @@ MARK
 # ре-ран protect из другой сессии его выкинет (#38)
 cat > "$T/etc/node-accelerator/protect.conf" <<'CONF'
 : "${FW_MODE:=strict}"
-: "${WHITELIST:=203.0.113.5,192.0.2.0/24}"
+: "${WHITELIST:=203.0.113.5,192.0.2.0/24,2001:db8::1}"
 : "${CROWDSEC_STRICT:=0}"
 CONF
 cat > "$T/etc/node-accelerator/na_filter.nft" <<'NFTF'
@@ -164,6 +164,7 @@ table inet na_filter {
 		flags interval
 		elements = { 192.0.2.0/24, 198.51.100.7, 203.0.113.5 }
 	}
+	set whitelist_v6 { type ipv6_addr; elements = { 2001:db8::1 } }
 }
 NFTF
 
@@ -263,9 +264,10 @@ DOC
 cat > "$BIN/nft" <<'NFTS'
 #!/bin/sh
 case "$*" in
-  "-t list table inet na_filter") [ -f "$NFTD/terse" ] && cat "$NFTD/terse"; exit 0 ;;
-  "list table inet na_filter")   exit 0 ;;
-  "list table inet na_ctguard")  exit 1 ;;
+  "-t list table inet na_filter") [ "${NA_TEST_NO_TABLE:-0}" = 1 ] && exit 1; [ -f "$NFTD/terse" ] && cat "$NFTD/terse"; exit 0 ;;
+  "list table inet na_filter")   [ "${NA_TEST_NO_TABLE:-0}" != 1 ]; exit $? ;;
+  "list table inet na_ctguard")  [ "${NA_TEST_CTGUARD:-0}" = 1 ]; exit $? ;;
+  "list chain inet na_filter forward") [ -f "$NFTD/chain-forward" ] && cat "$NFTD/chain-forward"; exit $? ;;
   "list table ip crowdsec")      [ "${NA_TEST_CS_TABLE:-0}" = 1 ] && exit 0; exit 1 ;;
   # живые правила bouncer'а: all — дроп без порта (дефолт bouncer'а), ssh — только :22
   # (CROWDSEC_SCOPE=ssh или ручная настройка), none — set-only без правил
@@ -280,7 +282,7 @@ case "$*" in
   "-t list table ip6 crowdsec6") exit 1 ;;
   "list counters table inet na_filter") [ -f "$NFTD/counters" ] && cat "$NFTD/counters"; exit 0 ;;
   "-t list ruleset")             [ -f "$NFTD/ruleset" ] && cat "$NFTD/ruleset"; exit 0 ;;
-  "list chain inet na_filter input") cat "$NFTD/chain-input"; exit 0 ;;
+  "list chain inet na_filter input") [ "${NA_TEST_NO_TABLE:-0}" = 1 ] && exit 1; cat "$NFTD/chain-input"; exit $? ;;
   "list meter inet "*)
       all="$*"; s=${all##* }
       if [ -f "$NFTD/meter-$s" ]; then cat "$NFTD/meter-$s"; exit 0; fi
@@ -297,7 +299,9 @@ NFTS
 
 cat > "$BIN/ss" <<'SSS'
 #!/bin/sh
+[ -n "${NA_TEST_ORDER:-}" ] && printf 'ss %s\n' "$*" >> "$NA_TEST_ORDER"
 case "$*" in
+  "-tin")               if [ -f "$SSD/other-mss" ]; then cat "$SSD/other-mss"; else cat "$SSD/estab-mss"; fi ;;
   *"sport = :"*)        cat "$SSD/estab-ports" ;;
   "-tulnH")             cat "$SSD/listen-tu" ;;
   "-tlnH")              cat "$SSD/listen-t" ;;
@@ -330,6 +334,11 @@ case "$*" in
             j=$((j+1)); echo "$((2000+j)),lists,Ip:198.18.1.$j,firehol_level1,ban,,,0,24h,false,0"
         done
     fi ;;
+  "allowlists list -o json")
+    [ "${NA_TEST_CS_NATIVE:-0}" = 1 ] || exit 1
+    printf '[{"name":"fixture trusted","description":"value: unused"}]\n' ;;
+  "allowlists inspect fixture trusted -o json")
+    printf '{"name":"fixture trusted","items":[{"value":\n "2001:db8::1"}, {"value":"198.51.100.0/28"}]}\n' ;;
 esac
 exit 0
 CS
@@ -347,12 +356,23 @@ case "$*" in
       fi
       exit 0 ;;
   *short-unix*)      printf '%s.000000 node kernel: Linux version\n' "$JSTART"; exit 0 ;;
-  *"na portscan"*)   printf 'a\nb\nc\n'; exit 0 ;;
+  *"na portscan"*)
+      case "${NA_TEST_PSCAN:-ok}" in
+          empty) exit 1 ;;
+          denied) printf 'Permission denied\n' >&2; exit 1 ;;
+          partial) printf 'partial\n'; exit 2 ;;
+          timeout) exit 124 ;;
+          *) printf 'a\nb\nc\n'; exit 0 ;;
+      esac ;;
+  *"-k -b"*)
+      [ "${NA_TEST_FIRMWARE:-0}" = 1 ] && cat "$NA_TEST_PROC/firmware"; exit 0 ;;
   # все строки журнала за сутки (знаменатель доли лога анти-скана)
   *"-o cat"*)
       i=0; while [ "$i" -lt "${NA_TEST_JTOTAL:-0}" ]; do echo "line $i"; i=$((i+1)); done; exit 0 ;;
   # журнал ядра за сутки по всем загрузкам (OOM прошлой загрузки)
   *_TRANSPORT=kernel*)
+      [ "${NA_TEST_KERR:-0}" = 1 ] && exit 1
+      [ "${NA_TEST_TX:-0}" = 1 ] && cat "$NA_TEST_PROC/tx-log"
       [ "${NA_TEST_OOM:-0}" = 1 ] && echo "Oct 02 03:00:00 node kernel: Out of memory: Killed process 1234 (xray)"
       exit 0 ;;
 esac
@@ -368,7 +388,8 @@ case "$*" in
   "is-active --quiet crowdsec-firewall-bouncer")     exit 0 ;;
   "is-enabled --quiet na-firewall.service")          exit 0 ;;
   "show -p DefaultLimitNOFILE --value")              echo 524288; exit 0 ;;
-  "--failed --no-legend")                            exit 0 ;;
+  "--failed --no-legend")                            exit "${NA_TEST_SDERR:-0}" ;;
+  "is-active --quiet na-ctguard.timer")               [ "${NA_TEST_CTTIMER:-0}" = 1 ]; exit $? ;;
   "is-enabled --quiet nftables.service")             [ "${NA_TEST_NFTS:-0}" = 1 ] && exit 0; exit 1 ;;
 esac
 exit 1
@@ -412,7 +433,8 @@ case "$2" in
   net.core.netdev_max_backlog)                echo 250000 ;;
   net.core.netdev_budget)                     echo 600 ;;
   net.ipv4.tcp_max_syn_backlog)               echo 16384 ;;
-  fs.file-max|fs.nr_open)                     echo 2000000 ;;
+  fs.file-max)                               echo "${NA_TEST_FILEMAX:-2000000}" ;;
+  fs.nr_open)                                echo 2000000 ;;
   net.ipv4.tcp_syncookies)                    echo 1 ;;
   net.ipv4.tcp_fastopen)                      echo 3 ;;
   net.ipv4.conf.all.rp_filter)                echo 2 ;;
@@ -424,8 +446,9 @@ SY
 cat > "$BIN/ip" <<'IPS'
 #!/bin/sh
 case "$*" in
-  "-o -4 route show default") echo "default via 10.0.0.1 dev eth0 proto static metric 100" ;;
-  "-6 route show default")    : ;;
+  "-o -4 route show default") [ "${NA_TEST_V6_ONLY:-0}" = 1 ] || echo "default via 10.0.0.1 dev eth0 proto static metric 100" ;;
+  "-o -6 route show default"|"-6 route show default")
+      [ "${NA_TEST_V6_ONLY:-0}" = 1 ] && echo "default via fe80::1 dev eth0" ;;
   "-s link show dev eth0")    printf '2: eth0\n    RX: bytes packets errors dropped\n    100 10 0 0\n    TX: bytes packets errors dropped\n    200 20 0 0\n' ;;
 esac
 exit 0
@@ -476,6 +499,7 @@ DT
 # /proc/stat «после окна» (steal за окно считается из разницы двух чтений).
 cat > "$BIN/sleep" <<'SLP'
 #!/bin/sh
+[ -n "${NA_TEST_ORDER:-}" ] && printf 'sleep\n' >> "$NA_TEST_ORDER"
 [ -n "${NA_TEST_STAT_AFTER:-}" ] && cp "$NA_TEST_STAT_AFTER" "$NA_TEST_PROC/stat"
 exit 0
 SLP
@@ -519,7 +543,11 @@ SSHENV='SSH_CONNECTION=198.51.100.7 51234 10.0.0.5 22'
 jget() { # jget <файл> <поле> — без jq: он на ноде не обязателен, а в CI не гарантирован
     python3 - "$1" "$2" <<'PY'
 import json,sys
-d=json.load(open(sys.argv[1]))
+try:
+    d=json.load(open(sys.argv[1]))
+except ValueError:
+    print("<НЕВАЛИДНЫЙ JSON>")
+    sys.exit(0)
 v=d.get(sys.argv[2], "<НЕТ ПОЛЯ>")
 print("true" if v is True else "false" if v is False else v)
 PY
@@ -673,6 +701,7 @@ check "json: dynset_fill_max_set=syn4_443"  syn4_443 "$(jget "$T/out9.json" dyns
 check "json: dynset_no_timeout=1 (autoban и cc4 не в счёт)" 1 "$(jget "$T/out9.json" dynset_no_timeout)"
 env TERM=dumb "$WBASH" "$DIAG" > "$T/out9.txt" 2>/dev/null || true
 grep_ok "текст: ✘ legacy-набор почти полон"  "✘  наборы-лимитеры без timeout (правила ≤4.1.2) заполнены до 85%: syn4_443" "$T/out9.txt"
+grep_ok "лимитер: пожарная подсказка перезапускает юнит без ExecReload" "systemctl reload-or-restart na-firewall" "$T/out9.txt"
 # анти-скан на 100% — слепнет, но клиентов не режет: ▲, а не ✘
 sed -i.bak 's/set syn4_443 {/set ps4 {/' "$NFTD/terse"; rm -f "$NFTD/terse.bak"
 mk_set ps4 100 dynamic "" 100 set
@@ -837,7 +866,7 @@ env TERM=dumb "$WBASH" "$DIAG" > "$T/o12b.txt" 2>/dev/null || true
 grep_not "PSI: всплеск avg10=55 при avg60=2 — не ▲" "PSI cpu some avg10=55.00% — заметный" "$T/o12b.txt"
 grep_ok  "PSI: всплеск avg10 виден как info с avg60"  "PSI cpu some avg60=2.00% avg10=55.00%" "$T/o12b.txt"
 grep_ok  "PSI: устойчивое давление avg60=12.5 — ▲"     "PSI memory some avg60=12.50% (avg10=0.00%) — устойчивый" "$T/o12b.txt"
-rm -rf "$T/proc/pressure"
+rm -rf "${T:?}/proc/pressure"
 
 echo "== 13. ложные ▲: XanMod выключен осознанно, logrotate с капом, журнал (v4.2) =="
 printf ': "${ENABLE_XANMOD:=0}"\n' > "$T/etc/node-accelerator/optimize.conf"
@@ -859,7 +888,7 @@ mkdir -p "$T/run/log/journal"
 env TERM=dumb "$WBASH" "$DIAG" > "$T/o13d.txt" 2>/dev/null || true
 grep_ok  "журнал volatile — свой ▲"                 "▲  журнал volatile (только" "$T/o13d.txt"
 grep_not "volatile: «вмещает менее 48ч» не печатается" "журнал вмещает менее 48ч" "$T/o13d.txt"
-rm -rf "$T/run/log/journal"
+rm -rf "${T:?}/run/log/journal"
 # глубина ≈ аптайму (одна загрузка): info, PORTSCAN не советуем
 printf '36500.00 88888.00\n' > "$T/proc/uptime"
 env TERM=dumb "$WBASH" "$DIAG" > "$T/o13e.txt" 2>/dev/null || true
@@ -965,7 +994,7 @@ cp "$T/wl4.orig" "$NFTD/set-whitelist_v4"
 printf '    - "198.51.100.0/24"\n' >> "$S2/na-whitelist.yaml"
 env TERM=dumb "$WBASH" "$DIAG" --json > "$T/o16b.json" 2>/dev/null || true
 check "json: адрес прикрыт CIDR'ом allowlist → 0" 0 "$(jget "$T/o16b.json" whitelist_drift_crowdsec)"
-rm -rf "$T/etc/crowdsec"
+rm -rf "${T:?}/etc/crowdsec"
 
 echo "== 17. DNAT мимо na_filter, слушатели вне файрвола (v4.2) =="
 printf '0.0.0.0:80->80/tcp, [::]:80->80/tcp, 127.0.0.1:9000->9000/tcp\n\n' > "$NFTD/docker-ports"
@@ -980,13 +1009,28 @@ table ip nat {
 RS
 env TERM=dumb "$WBASH" "$DIAG" --json > "$T/o17.json" 2>/dev/null || true
 check "json: dnat_ports (docker + ручной relay, без loopback)" "80/tcp,8443/tcp" "$(jget "$T/o17.json" dnat_ports)"
-check "json: dnat_guard=-1 (маркер ≤4.1 без ключа)" -1 "$(jget "$T/o17.json" dnat_guard)"
+check "json: dnat_guard=0 (таблица есть, jump нет)" 0 "$(jget "$T/o17.json" dnat_guard)"
 env TERM=dumb "$WBASH" "$DIAG" > "$T/o17.txt" 2>/dev/null || true
 grep_ok "текст: ▲ DNAT мимо na_filter с перечнем" "опубликованы через DNAT мимо na_filter: 80/tcp,8443/tcp" "$T/o17.txt"
 printf 'dnat_guard=1\n' >> "$PROT"
 env TERM=dumb "$WBASH" "$DIAG" > "$T/o17b.txt" 2>/dev/null || true
-grep_ok  "dnat_guard=1 → info" "под защитой na_filter (dnat_guard=1)" "$T/o17b.txt"
-grep_not "dnat_guard=1 → ▲ нет" "мимо na_filter" "$T/o17b.txt"
+grep_ok "DNAT: маркер 1 без jump даёт ▲" "▲  опубликованы через DNAT мимо na_filter" "$T/o17b.txt"
+cat > "$NFTD/chain-forward" <<'FWD'
+table inet na_filter {
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        ct status dnat ct state new jump dnat_guard
+    }
+}
+FWD
+cp "$T/protect.installed.orig" "$PROT"
+env TERM=dumb "$WBASH" "$DIAG" > "$T/o17live.txt" 2>/dev/null || true
+grep_ok "DNAT: живой jump без маркера защищает" "под защитой na_filter (dnat_guard=1)" "$T/o17live.txt"
+env TERM=dumb "$WBASH" "$DIAG" --fast --json > "$T/o17live.json" 2>/dev/null || true
+check "DNAT: живой jump даёт JSON 1" 1 "$(jget "$T/o17live.json" dnat_guard)"
+rm -f "$NFTD/chain-forward"
+NA_TEST_NO_TABLE=1 TERM=dumb "$WBASH" "$DIAG" --fast --json > "$T/o17none.json"
+check "DNAT: таблицы нет, JSON -1" -1 "$(jget "$T/o17none.json" dnat_guard)"
 cp "$T/protect.installed.orig" "$PROT"
 rm -f "$NFTD/docker-ports" "$NFTD/ruleset"
 cat > "$SSD/listen-tp" <<'LTP'
@@ -1010,12 +1054,21 @@ grep_not "исходящий UDP-сокет xray — не «слушатель»
 grep_not "…и не «порт ноды без резерва»" "23456(rw-core)" "$T/o17c.txt"
 grep_ok  "разрешён, но никто не слушает — info"   "разрешены в файрволе, но никто не слушает: tcp/8445" "$T/o17c.txt"
 sed 's/^fw_mode=strict/fw_mode=open/' "$T/protect.installed.orig" > "$PROT"
+env TERM=dumb "$WBASH" "$DIAG" > "$T/o17mismatch.txt" 2>/dev/null || true
+grep_ok "input: живой drop имеет приоритет над маркером open" "policy drop на input" "$T/o17mismatch.txt"
+grep_ok "input: маркер open и живой drop расходятся" "▲  живая policy drop на input расходится с fw_mode=open" "$T/o17mismatch.txt"
+sed -i.bak 's/policy drop/policy accept/' "$NFTD/chain-input"; rm -f "$NFTD/chain-input.bak"
 env TERM=dumb "$WBASH" "$DIAG" > "$T/o17d.txt" 2>/dev/null || true
 grep_ok  "FW_MODE=open: вне перечисленных — по замыслу, info" "слушают вне перечисленных портов (FW_MODE=open — открыты по замыслу" "$T/o17d.txt"
 grep_not "FW_MODE=open: ▲ нет"                               "▲  слушают" "$T/o17d.txt"
+cp "$T/protect.installed.orig" "$PROT"
+env TERM=dumb "$WBASH" "$DIAG" > "$T/o17accept.txt" 2>/dev/null || true
+grep_ok "input: маркер strict и живая accept расходятся" "▲  живая policy accept на input расходится с fw_mode=strict" "$T/o17accept.txt"
+grep_not "input: при живой accept нет policy drop" "policy drop на input" "$T/o17accept.txt"
 sed 's/^fw_mode=strict/fw_mode=skip/' "$T/protect.installed.orig" > "$PROT"
-env TERM=dumb "$WBASH" "$DIAG" > "$T/o17f.txt" 2>/dev/null || true
-grep_ok  "FW_MODE=skip: слушатель вне портов открыт миру — ▲" "▲  слушают публично вне разрешённых портов и открыты миру (na_filter skip — правил нет): tcp/10050(monitor-agent)" "$T/o17f.txt"
+env TERM=dumb NA_TEST_NO_TABLE=1 "$WBASH" "$DIAG" > "$T/o17f.txt" 2>/dev/null || true
+grep_ok "FW_MODE=skip: слушатель вне портов открыт миру — ▲" "▲  слушают публично вне разрешённых портов и открыты миру" "$T/o17f.txt"
+cp "$T/chain.orig" "$NFTD/chain-input"
 cp "$T/protect.installed.orig" "$PROT"
 # порт xray в эфемерном диапазоне без резерва — ▲; зарезервирован — тишина
 grep_ok  "xray :10085 в эфемерном диапазоне без резерва → ▲" "без резерва: 10085(xray)" "$T/o17c.txt"
@@ -1117,19 +1170,23 @@ rm -f "$NFTD/docker-mounts"
 # NA_CERT_IGNORE — исключить совсем
 env TERM=dumb NA_CERT_IGNORE="$T/etc/letsencrypt/live/*" "$WBASH" "$DIAG" --json > "$T/o20i.json" 2>/dev/null || true
 check "json: NA_CERT_IGNORE — путь не смотрится" "60 0" "$(jget "$T/o20i.json" cert_min_days) $(jget "$T/o20i.json" cert_stale_count)"
-rm -rf "$T/etc/letsencrypt"
-# старая копия того же домена (CN как у живого) — молча мимо, даже без renewal
-mkdir -p "$T/opt/old/certs"; printf 'x\n' > "$T/opt/old/certs/fullchain-expired-dup.pem"
-NA_CERT_PATHS="$T/opt/old/certs/fullchain-expired-dup.pem"
-env TERM=dumb NA_CERT_PATHS="$NA_CERT_PATHS" "$WBASH" "$DIAG" --json > "$T/o20u.json" 2>/dev/null || true
-check "json: истёкшая копия при живом серте на тот же CN — не тревога" "60 0" "$(jget "$T/o20u.json" cert_min_days) $(jget "$T/o20u.json" cert_stale_count)"
-rm -rf "$T/opt/old"; unset NA_CERT_PATHS
+rm -rf "${T:?}/etc/letsencrypt"
+# Один и тот же CN не отменяет проверку явно заданного пути.
+mkdir -p "$T/opt/old/certs/fixture"
+OLD_CERT="$T/opt/old/certs/fixture/fullchain-expired-dup.pem"
+printf 'x\n' > "$OLD_CERT"
+env TERM=dumb NA_CERT_PATHS="$OLD_CERT" "$WBASH" "$DIAG" --json > "$T/o20u.json" 2>/dev/null || true
+check "явный просроченный сертификат с тем же CN виден" "-10 0" "$(jget "$T/o20u.json" cert_min_days) $(jget "$T/o20u.json" cert_stale_count)"
+mv "$OLD_CERT" "$T/opt/old/certs/fixture/fullchain.pem"
+env TERM=dumb "$WBASH" "$DIAG" --json > "$T/o20g.json" 2>/dev/null || true
+check "просроченная копия с тем же CN из глоба пропущена" "60 0" "$(jget "$T/o20g.json" cert_min_days) $(jget "$T/o20g.json" cert_stale_count)"
+rm -rf "${T:?}/opt/old"
 CADDY_D="$T/var/lib/docker/volumes/caddy_data/_data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/panel.example.test"
 mkdir -p "$CADDY_D"; printf 'x\n' > "$CADDY_D/panel.example.test.crt"
 # 15 дн — вне зоны тревоги: обслуживание не проверяется
 env TERM=dumb "$WBASH" "$DIAG" --json > "$T/o20b.json" 2>/dev/null || true
 check "json: серт Caddy в docker volume найден (15 дн)" 15 "$(jget "$T/o20b.json" cert_min_days)"
-rm -rf "$T/var/lib/docker/volumes"
+rm -rf "${T:?}/var/lib/docker/volumes"
 mkdir -p "$T/etc/nginx/sites-enabled" "$T/etc/nginx/sites-available" "$T/srv/tls" "$T/srv/old"
 printf 'x\n' > "$T/srv/tls/nginx-site.pem"
 printf 'server {\n    listen 443 ssl;\n    ssl_certificate %s;\n    ssl_certificate_key /srv/tls/k.pem;\n}\n' "$T/srv/tls/nginx-site.pem" > "$T/etc/nginx/sites-enabled/default"
@@ -1138,7 +1195,7 @@ printf 'server { ssl_certificate %s; }\n' "$T/srv/old/expired-old.pem" > "$T/etc
 env TERM=dumb "$WBASH" "$DIAG" --json > "$T/o20c.json" 2>/dev/null || true
 check "json: nginx ssl_certificate найден (20 дн)" 20 "$(jget "$T/o20c.json" cert_min_days)"
 check "json: sites-available (не включён) не считается" "$T/srv/tls/nginx-site.pem" "$(jget "$T/o20c.json" cert_min_file)"
-rm -rf "$T/etc/nginx" "$T/srv"
+rm -rf "${T:?}/etc/nginx" "${T:?}/srv"
 env TERM=dumb "$WBASH" "$DIAG" --json > "$T/o20d.json" 2>/dev/null || true
 check "json: снова только живой серт (60), cert_found=true" "60 true" "$(jget "$T/o20d.json" cert_min_days) $(jget "$T/o20d.json" cert_found)"
 
@@ -1150,7 +1207,7 @@ env TERM=dumb "$WBASH" "$DIAG" > "$T/o21b.txt" 2>/dev/null || true
 grep_ok  "RX-очередей (4) ≥ ядер (4) → info «не нужен»" "RPS выключен — и не нужен: RX-очередей (4) ≥ ядер (4)" "$T/o21b.txt"
 grep_not "…и не ▲ «RPS выключен»"                       "▲  RPS выключен" "$T/o21b.txt"
 grep_not "…и не ▲ «гонка на буте»"                      "na-rps.service active, но rps_cpus пуст" "$T/o21b.txt"
-rm -rf "$T/sys/class/net/eth0/queues/rx-1" "$T/sys/class/net/eth0/queues/rx-2" "$T/sys/class/net/eth0/queues/rx-3"
+rm -rf "${T:?}/sys/class/net/eth0/queues/rx-1" "${T:?}/sys/class/net/eth0/queues/rx-2" "${T:?}/sys/class/net/eth0/queues/rx-3"
 
 echo "== 22. --json по-прежнему одна валидная строка, новые поля — строго в хвосте =="
 env TERM=dumb "$WBASH" "$DIAG" --json > "$T/o22.json" 2>/dev/null || true
@@ -1161,7 +1218,8 @@ d=json.load(open(sys.argv[1])); k=list(d)
 new=["udp_rcvbuf_errors_delta","softnet_drops_delta","time_squeeze_delta","listen_overflows_delta","delta_window_s",
      "cpu_steal_boot_pct","crowdsec_decisions_local","crowdsec_decisions_capi","crowdsec_scope",
      "whitelist_drift_crowdsec","dnat_ports","dnat_guard","xanmod_update","cert_found",
-     "portscan_log_lines_24h","portscan_log_share_pct","cert_stale_count","cert_stale_file"]
+     "portscan_log_lines_24h","portscan_log_share_pct","cert_stale_count","cert_stale_file",
+     "nic_driver","nic_tso","tx_timeouts_24h","qdisc_live","dpkg_broken"]
 i=k.index("dynset_no_timeout")
 print("ok" if k[i+1:]==new and k[0]=="kernel" else "keys after tail: %s" % k[i+1:])
 PYK
@@ -1203,7 +1261,7 @@ grep_ok  "текст: ближайший — живой серт"               
 # явно заданный путь (NA_CERT_PATHS) смотрится как есть — оператор сам попросил
 env TERM=dumb NA_CERT_PATHS="$CADDY_L/localhost.crt" "$WBASH" "$DIAG" --json > "$T/o24x.json" 2>/dev/null || true
 check "json: NA_CERT_PATHS на серт встроенного CA — учитывается (0 дн)" 0 "$(jget "$T/o24x.json" cert_min_days)"
-rm -rf "$T/var/lib/docker/volumes" "$T/var/lib/caddy" "$NFTD/docker-mounts"
+rm -rf "${T:?}/var/lib/docker/volumes" "${T:?}/var/lib/caddy" "${NFTD:?}/docker-mounts"
 
 echo "== 25. whitelist: живой набор с auto-merge сверяется покрытием, а не текстом (v4.3) =="
 # whitelist_v4/v6 объявлены с auto-merge: ядро склеивает соседние и вложенные элементы, и nft
@@ -1217,7 +1275,7 @@ cp "$T/etc/node-accelerator/protect.conf" "$T/p25.conf.orig"
 cp "$T/etc/node-accelerator/na_filter.nft" "$T/p25.nft.orig"
 cp "$NFTD/set-whitelist_v4" "$T/p25.wl4.orig"
 WL25="203.0.113.4,203.0.113.5,192.0.2.0/25,192.0.2.128/25,192.0.2.77,198.18.0.1,198.18.0.2,198.18.0.3"
-printf ': "${FW_MODE:=strict}"\n: "${WHITELIST:=%s}"\n' "$WL25" > "$T/etc/node-accelerator/protect.conf"
+printf ': "${FW_MODE:=strict}"\n: "${WHITELIST:=%s}"\n' "$WL25,2001:db8::1" > "$T/etc/node-accelerator/protect.conf"
 # файл автозагрузки — как его пишет protect: список из add_wl (+ SSH-IP прогона), без склейки
 printf 'table inet na_filter {\n    set whitelist_v4 { type ipv4_addr; flags interval; auto-merge; elements = { %s, 198.51.100.7 } }\n}\n' \
        "${WL25//,/, }" > "$T/etc/node-accelerator/na_filter.nft"
@@ -1240,7 +1298,7 @@ check "json: whitelist_drift_conf=1, whitelist_drift_crowdsec=0" "1 0" \
 cp "$T/p25.conf.orig" "$T/etc/node-accelerator/protect.conf"
 cp "$T/p25.nft.orig" "$T/etc/node-accelerator/na_filter.nft"
 cp "$T/p25.wl4.orig" "$NFTD/set-whitelist_v4"
-rm -rf "$T/etc/crowdsec"
+rm -rf "${T:?}/etc/crowdsec"
 
 echo "== 26. MSS-коллапс: только поле mss:, а не rcvmss:/advmss: (v4.3) =="
 # `ss -tin` печатает три поля с «mss:» — mss (send-MSS: его и ужимает коллапс), advmss и rcvmss
@@ -1315,6 +1373,244 @@ printf 'table inet na_filter {\n\tset whitelist_v6 {\n\t\ttype ipv6_addr\n\t\tel
 env "$SSHENV" TERM=dumb "$WBASH" "$DIAG" > "$T/o30.txt" 2>/dev/null || true
 grep_ok "три v6-адреса в одной строке — v6=3" "whitelist: v4=3 v6=3 адрес(ов)" "$T/o30.txt"
 cp "$T/wl6.saved" "$NFTD/set-whitelist_v6"
+
+echo "== 31. v4.4: десятичные метки и завершение JSON при сбое =="
+for marker in safety-fired fleet-sync blocklist; do printf '0000000008\n' > "$STATE/$marker.last"; done
+printf 'boot_id=boot-current\nepoch=08\nudp_err=0\n' > "$STATE/diag-counters.last"
+diag44() { TERM=dumb "$WBASH" "$DIAG" "$@"; }
+diag44 --fast --json > "$T/o31.json" 2>"$T/o31.err"
+check "прошлый epoch=08: снимок даёт интервал" yes \
+    "$(if [[ "$(jget "$T/o31.json" delta_window_s)" -gt 30 ]]; then echo yes; fi)"
+for field in safety_fired_age_s fleet_sync_age_s blocklist_age_s; do
+    check "$field: метка 0000000008 даёт возраст" yes \
+        "$(if [[ "$(jget "$T/o31.json" "$field")" -gt 0 ]]; then echo yes; fi)"
+done
+printf '99999999999999999999\n' > "$STATE/safety-fired.last"
+printf '999999999999999\n' > "$STATE/fleet-sync.last"
+: > "$STATE/blocklist.last"
+printf 'boot_id=boot-current\nepoch=999999999999999999999\n' > "$STATE/diag-counters.last"
+diag44 --fast --json > "$T/o31bad.json" 2>/dev/null
+check "пустая, будущая и переполненная метки: JSON -1" "-1 -1 -1 -1" \
+    "$(jget "$T/o31bad.json" safety_fired_age_s) $(jget "$T/o31bad.json" fleet_sync_age_s) $(jget "$T/o31bad.json" blocklist_age_s) $(jget "$T/o31bad.json" delta_window_s)"
+set_fixture na_fleet_v4 ''
+set_fixture blocklist_v4 ''
+diag44 > "$T/o31bad.txt" 2>/dev/null
+grep_ok "битая метка сейфти в тексте: не измерено" "время срабатывания сейфти: не измерено" "$T/o31bad.txt"
+grep_ok "будущая метка fleet-sync в тексте: не измерено" "последний fleet-sync: не измерено" "$T/o31bad.txt"
+grep_ok "пустая метка блоклистов в тексте: не измерено" "последнее обновление блоклистов: не измерено" "$T/o31bad.txt"
+rm -f "$STATE/"{safety-fired,fleet-sync,blocklist}.last "$NFTD/"set-{na_fleet_v4,blocklist_v4}
+# Принудительный сбой до первого printf воспроизводит особое поведение Bash
+# при арифметической ошибке в функции, вызванной из верхнеуровневого if.
+awk '{print} /^emit_json\(\) \{/ { print "    local broken=08; : \"$((broken + 0))\"" }' "$DIAG" > "$T/scripts/diag-broken.sh"
+rc=0
+TERM=dumb "$WBASH" "$T/scripts/diag-broken.sh" --fast --json > "$T/o31fail" 2>/dev/null || rc=$?
+check "сбой emit_json: ненулевой код и пустой stdout" "1 0" "$rc $(wc -c < "$T/o31fail" | tr -d ' ')"
+
+echo "== 32. v4.4: rc источников =="
+cat > "$BIN/conntrack" <<'CT'
+#!/bin/sh
+[ "$1" = -S ] || exit 1
+[ "${NA_TEST_CONNFAIL:-0}" = 1 ] && exit 1
+echo 'cpu=0 insert_failed=0 drop=0 early_drop=0'
+CT
+chmod +x "$BIN/conntrack"
+NA_TEST_PSCAN=denied NA_TEST_KERR=1 NA_TEST_SDERR=1 NA_TEST_CONNFAIL=1 diag44 > "$T/o32.txt" 2>/dev/null
+grep_ok "ядро: ошибка источника → не измерено" "kern-лог за 24ч: не измерено" "$T/o32.txt"
+grep_ok "systemd: ошибка источника → не измерено" "упавшие systemd-юниты: не измерено" "$T/o32.txt"
+grep_ok "conntrack: ошибка источника → не измерено" "дропы conntrack: не измерено" "$T/o32.txt"
+grep_not "ядро: отказ не даёт ✔" "kern-лог чист" "$T/o32.txt"
+grep_not "systemd: отказ не даёт ✔" "упавших systemd-юнитов нет" "$T/o32.txt"
+grep_not "conntrack: отказ не даёт ✔" "conntrack без дропов" "$T/o32.txt"
+diag44 > "$T/o32ok.txt" 2>/dev/null
+grep_ok "conntrack: успешно прочитанные нули дают ✔" "✔  conntrack без дропов" "$T/o32ok.txt"
+for sample in empty denied partial timeout; do
+    expected=-1; [[ "$sample" != empty ]] || expected=0
+    NA_TEST_PSCAN="$sample" diag44 --json > "$T/o32.json" 2>/dev/null
+    check "portscan rc: $sample → boot и 24h" "$expected $expected" \
+        "$(jget "$T/o32.json" portscan_log_lines_boot) $(jget "$T/o32.json" portscan_log_lines_24h)"
+done
+
+echo "== 33. v4.4: живые dport и IPv6 whitelist =="
+cp "$NFTD/chain-input" "$T/chain.44"
+[[ ! -f "$SSD/listen-tp" ]] || cp "$SSD/listen-tp" "$T/listen.44"
+printf 'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("rw-node",pid=10,fd=3))\n' > "$SSD/listen-tp"
+diag44 > "$T/o33missing.txt" 2>/dev/null
+grep_ok "node-agent: маркер верен, живого dport нет → ✘" "✘  node-agent слушает :2222, но этого dport нет" "$T/o33missing.txt"
+awk '{print} /iif "lo"/ {print "\t\ttcp dport { 443, 2220-2224 } accept"}' "$T/chain.44" > "$NFTD/chain-input"
+diag44 > "$T/o33operator.txt" 2>/dev/null
+grep_ok "node-agent: учитывается dport из фрагмента оператора" "✔  node-agent порт(ы) 2222 согласованы с живой цепочкой" "$T/o33operator.txt"
+cp "$T/chain.44" "$NFTD/chain-input"
+if [[ -f "$T/listen.44" ]]; then cp "$T/listen.44" "$SSD/listen-tp"; else rm -f "$SSD/listen-tp"; fi
+
+cp "$NFTD/set-whitelist_v6" "$T/wl6.44"
+set_fixture whitelist_v6 '2001:0db8:0:0:0:0:0:1, 2001:db8::8'
+diag44 --fast --json > "$T/o33.json" 2>/dev/null
+check "whitelist JSON: сумма v4 и v6, разные формы IPv6 совпадают" 2 "$(jget "$T/o33.json" whitelist_drift_conf)"
+diag44 > "$T/o33.txt" 2>/dev/null
+grep_ok "whitelist_v6: живой адрес пропадёт после ребута" "в живом whitelist_v6 на 1 адрес(ов) больше" "$T/o33.txt"
+grep_ok "whitelist_v6: не переживёт ре-ран" "нет 1 адрес(ов) — 2001:0db8:0000:0000:0000:0000:0000:0008" "$T/o33.txt"
+set_fixture whitelist_v6 '2001:db8::4-2001:db8::8'
+diag44 > "$T/o33range.txt" 2>/dev/null
+grep_ok "whitelist_v6: диапазон авто-merge не сверяется с conf" "whitelist_v6 и protect.conf: не сверено" "$T/o33range.txt"
+grep_not "whitelist_v6: диапазон не считается дрейфом" "в живом whitelist_v6 на" "$T/o33range.txt"
+diag44 --fast --json > "$T/o33range.json" 2>/dev/null
+check "whitelist JSON: диапазон не увеличивает v4-дрейф" 1 "$(jget "$T/o33range.json" whitelist_drift_conf)"
+set_fixture whitelist_v6 '2001:db8::4-2001:db8::8, 2001:db8::9'
+diag44 --fast --json > "$T/o33mix.json" 2>/dev/null
+check "whitelist JSON: отдельный IPv6-дрейф рядом с диапазоном виден" 2 "$(jget "$T/o33mix.json" whitelist_drift_conf)"
+cp "$T/wl6.44" "$NFTD/set-whitelist_v6"
+
+echo "== 34. v4.4: максимум на порт и интервальные исключения =="
+cp "$NFTD/chain-input" "$T/chain.44"
+cp "$SSD/estab-ports" "$T/ports.44"
+cp "$NFTD/set-whitelist_v4" "$T/wl4.44"
+awk '{print} /meter cc4_443/ {print "\t\ttcp dport 8445 ct state new meter cc4_8445 { ip saddr ct count over 8192 } drop"}' "$T/chain.44" > "$NFTD/chain-input"
+set_fixture whitelist_v4 '198.51.100.3-198.51.100.9'
+set_fixture whitelist_v6 '2001:db8:2::/64'
+set_fixture na_fleet_v4 '203.0.113.0/28'
+set_fixture na_fleet_v6 '2001:db8:3::/48'
+set_fixture na_nodeport_wl_v4 '198.51.100.77'
+{
+    awk 'BEGIN{for(i=1;i<=5;i++){print "0 0 10.0.0.5:443 198.51.100.77:" 50000+i; print "0 0 10.0.0.5:8445 198.51.100.77:" 51000+i}}'
+    awk 'BEGIN{split("198.51.100.6 203.0.113.5 [2001:db8:2::5] [2001:db8:3:8::14]",a," "); for(k in a) for(i=1;i<=20;i++) print "0 0 10.0.0.5:443 " a[k] ":" 52000+i}'
+} > "$SSD/estab-ports"
+diag44 --fast --json > "$T/o34.json" 2>/dev/null
+check "conn_per_ip: максимум 5, порт отдельно; whitelist и fleet исключены" 5 "$(jget "$T/o34.json" max_conn_per_ip)"
+# Ровно этих 4000 пиров должен прикрыть /16. Запас оставляем даже медленному CI.
+set_fixture whitelist_v4 '198.18.0.0/16'
+awk 'BEGIN{for(i=1;i<=4000;i++) printf "0 0 10.0.0.5:443 198.18.%d.%d:%d\n",int(i/256),i%256,40000+i}' > "$SSD/estab-ports"
+rc=0
+TIMEFORMAT='  4000 пиров, полное время --fast --json: %3R с'
+{ time TERM=dumb timeout 4 "$WBASH" "$DIAG" --fast --json > "$T/o34perf.json" 2>"$T/o34perf.err"; } || rc=$?
+check "conn_per_ip: 4000 пиров под /16 за <4 с" "0 0" "$rc $(jget "$T/o34perf.json" max_conn_per_ip)"
+cp "$T/chain.44" "$NFTD/chain-input"; cp "$T/ports.44" "$SSD/estab-ports"
+cp "$T/wl4.44" "$NFTD/set-whitelist_v4"; cp "$T/wl6.44" "$NFTD/set-whitelist_v6"
+rm -f "$NFTD/"set-{na_fleet_v4,na_fleet_v6,na_nodeport_wl_v4}
+
+echo "== 35. v4.4: лимитеры, ctguard и сейфти =="
+for name in spsyn4 spsyn6 sshs4 sshs6 ssh4; do
+    printf 'table inet na_filter {\n\tset %s {\n\t\tsize 2\n\t\tflags dynamic,timeout\n\t}\n}\n' "$name" > "$NFTD/terse"
+    case "$name" in
+      ssh4) set_fixture "$name" ''; expected="0 $name" ;;
+      *6) set_fixture "$name" '2001:db8::1, 2001:db8::2'; expected="100 $name" ;;
+      *) set_fixture "$name" '198.51.100.1, 198.51.100.2'; expected="100 $name" ;;
+    esac
+    diag44 --fast --json > "$T/o35.json" 2>/dev/null
+    check "лимитер $name: измерен" "$expected" "$(jget "$T/o35.json" dynset_fill_max_pct) $(jget "$T/o35.json" dynset_fill_max_set)"
+done
+rm -f "$NFTD/"set-{spsyn4,spsyn6,sshs4,sshs6,ssh4} "$NFTD/terse"
+set_fixture phantom_v6 '2001:db8::6'
+NA_TEST_CTGUARD=1 diag44 > "$T/o35ct.txt" 2>/dev/null
+grep_ok "ctguard: таблица есть, таймер остановлен" "▲  na-ctguard.timer не active — фантомы не снимаются" "$T/o35ct.txt"
+grep_ok "ctguard: в observe остались фантомы v6" "▲  ctguard в observe-режиме, но остались действующие блокировки: v4=0 v6=1" "$T/o35ct.txt"
+rm -f "$NFTD/set-phantom_v6"
+cat > "$BIN/ps" <<'PS'
+#!/bin/sh
+case "$*" in
+  "-o args= -p "*) [ "${NA_TEST_VALID_PID:-0}" = 1 ] && echo 'bash na-fw-safety-revert'; exit 0 ;;
+esac
+exec /usr/bin/ps "$@"
+PS
+chmod +x "$BIN/ps"
+for pid in 0 "$$"; do
+    printf '%s\n' "$pid" > "$STATE/na-fw-safety.pid"
+    diag44 --fast --json > "$T/o35pid.json" 2>/dev/null
+    check "сейфти: ноль или чужой PID не взводит JSON ($pid)" false "$(jget "$T/o35pid.json" safety_armed)"
+done
+NA_TEST_VALID_PID=1 diag44 --fast --json > "$T/o35pid.json" 2>/dev/null
+check "сейфти: живой запасной таймер в JSON" true "$(jget "$T/o35pid.json" safety_armed)"
+NA_TEST_VALID_PID=1 diag44 > "$T/o35pid.txt" 2>/dev/null
+grep_ok "сейфти: тот же живой таймер виден в тексте" "ВЗВЕДЁН сейфти-таймер" "$T/o35pid.txt"
+rm -f "$STATE/na-fw-safety.pid"
+printf '%s\n' "$$" > "$T/na-fw-safety.pid"
+NA_TEST_VALID_PID=1 diag44 > "$T/o35legacy.txt" 2>/dev/null
+grep_not "сейфти: устаревший PID-файл игнорируется в тексте" "ВЗВЕДЁН сейфти-таймер" "$T/o35legacy.txt"
+rm -f "$T/na-fw-safety.pid" "$BIN/ps"
+
+echo "== 36. v4.4: NIC, qdisc, dpkg и кадр retrans =="
+cat > "$BIN/ethtool" <<'ETH'
+#!/bin/sh
+case "$1" in
+    -i) echo 'driver: r8169' ;;
+    -k) printf 'tcp-segmentation-offload: on\ngeneric-receive-offload: on\n' ;;
+    -S) printf 'eth\n' >> "${NA_TEST_ORDER:-/dev/null}"; echo '     tx_drops: 0' ;;
+esac
+ETH
+cat > "$BIN/tc" <<'TC'
+#!/bin/sh
+case "$*" in
+    "qdisc show dev eth0")
+        printf 'qdisc mq 0: root\nqdisc %s 0: parent :1 limit 1000p\nqdisc %s 0: parent :2 limit 1000p\nqdisc ingress ffff: parent ffff:fff1\n' "${NA_TEST_QD:-fq_codel}" "${NA_TEST_QD:-fq_codel}" ;;
+    "-s qdisc show dev eth0")
+        printf 'tc\n' >> "${NA_TEST_ORDER:-/dev/null}"; echo '(dropped 0, overlimits 0 requeues 0)' ;;
+esac
+TC
+cat > "$BIN/dpkg" <<'DPKG'
+#!/bin/sh
+[ "$1" = --audit ] || exit 1
+[ "${NA_TEST_DPKG:-0}" = 1 ] || exit 0
+printf 'The following packages are only half configured:\n crowdsec-firewall-bouncer-nftables Bouncer\n example:amd64 Example\n\nThe following packages are missing control files:\n example:amd64 Example\n'
+DPKG
+chmod +x "$BIN/ethtool" "$BIN/tc" "$BIN/dpkg"
+cat > "$T/proc/tx-log" <<'TX'
+host kernel: NETDEV WATCHDOG: eth0 (r8169): transmit queue 0 timed out
+host kernel: eth0: transmit queue 1 timed out
+TX
+cat > "$T/proc/firmware" <<'FW'
+host kernel: r8169: firmware: failed to load rtl_nic/rtl8168h-2.fw (-2)
+host kernel: ice: Direct firmware load for intel/ice/ddp/ice.pkg failed with error -2
+host kernel: amdgpu: Unable to load firmware amdgpu/fixture.bin
+FW
+NA_TEST_V6_ONLY=1 NA_TEST_TX=1 NA_TEST_DPKG=1 diag44 --json > "$T/o36.json" 2>/dev/null
+check "NIC JSON: v6-only default определяет WAN" eth0 "$(jget "$T/o36.json" wan_iface)"
+check "NIC JSON: драйвер, TSO, два таймаута" 'r8169 on 2' \
+    "$(jget "$T/o36.json" nic_driver) $(jget "$T/o36.json" nic_tso) $(jget "$T/o36.json" tx_timeouts_24h)"
+check "qdisc JSON: у mq проверены leaf-очереди" fq_codel "$(jget "$T/o36.json" qdisc_live)"
+check "dpkg JSON: два уникальных пакета" 2 "$(jget "$T/o36.json" dpkg_broken)"
+NA_TEST_TX=1 diag44 --fast --json > "$T/o36fast.json" 2>/dev/null
+check "NIC JSON: fast не измеряет TX timeout" -1 "$(jget "$T/o36fast.json" tx_timeouts_24h)"
+NA_TEST_V6_ONLY=1 NA_TEST_TX=1 NA_TEST_FIRMWARE=1 NA_TEST_DPKG=1 NA_TEST_FILEMAX=9223372036854775807 diag44 > "$T/o36.txt" 2>/dev/null
+grep_ok "NIC текст: секция живёт на v6-only" "NIC: eth0   driver: r8169" "$T/o36.txt"
+grep_ok "TX: watchdog и timeout дают ✘" "✘  сетевая карта зависает на передаче (2 строк за 24ч) — ethtool -K eth0 tso off" "$T/o36.txt"
+grep_ok "TX: подсказка optimize NA_TSO=off" "NA_TSO=off" "$T/o36.txt"
+grep_ok "r8169 и TSO: ▲" "▲  Realtek r8169 с включённым TSO" "$T/o36.txt"
+grep_ok "firmware: файл rtl_nic и пакет названы" "rtl_nic/rtl8168h-2.fw (Debian: пакет firmware-realtek, компонент non-free-firmware)" "$T/o36.txt"
+grep_ok "firmware: сохранён полный путь файла ice" "не загружена сетевая прошивка intel/ice/ddp/ice.pkg" "$T/o36.txt"
+grep_not "firmware: ошибка видеокарты исключена" "amdgpu/fixture.bin" "$T/o36.txt"
+grep_ok "qdisc: живой не совпал с default" "default_qdisc = fq, а на eth0 сейчас fq_codel" "$T/o36.txt"
+grep_ok "dpkg: предупреждение содержит имена и команду" "▲  пакеты в сломанном состоянии: crowdsec-firewall-bouncer-nftables example:amd64 — TERM=xterm dpkg --configure -a" "$T/o36.txt"
+grep_ok "fs.file-max: максимальный signed-64 sysctl проходит" "✔  fs.file-max = 9223372036854775807" "$T/o36.txt"
+NA_TEST_QD=fq NA_TEST_FILEMAX=18446744073709551615 diag44 > "$T/o36same.txt" 2>/dev/null
+grep_ok "qdisc: совпадение подтверждено на устройстве" "✔  default_qdisc = fq (на eth0 сейчас fq)" "$T/o36same.txt"
+grep_ok "fs.file-max: unsigned-64 не переполняет сравнение" "✔  fs.file-max = 18446744073709551615" "$T/o36same.txt"
+printf 'FIN-WAIT-1 0 0 10.0.0.5:443 192.0.2.9:50000\n\t cubic mss:120\n' > "$SSD/other-mss"
+NA_TEST_ORDER="$T/order" diag44 --retrans --window 5 > "$T/o36ret.txt" 2>/dev/null
+check "retrans: после sleep все 3 tc и ethtool до первого ss" 'tc tc tc eth' \
+    "$(awk '/^sleep$/{after=1; next} /^ss /{exit} after{printf "%s%s", (n++?" ":""), $0}' "$T/order")"
+check "retrans: снимок established берётся один раз" 1 "$(awk '/^ss -tin state established$/{n++} END{print n+0}' "$T/order")"
+grep_ok "retrans: FIN-WAIT с малым MSS не считается" "collapsed_sockets=0" "$T/o36ret.txt"
+rm -f "$SSD/other-mss"
+
+echo "== 37. v4.4: CrowdSec parser и native allowlists =="
+S2="$T/etc/crowdsec/parsers/s02-enrich"; mkdir -p "$S2"
+cat > "$S2/parser.yaml" <<'YAML'
+name: fixture/trusted
+whitelist:
+  ip: ["203.0.113.5", "198.51.100.7"]
+  cidr:
+    - "192.0.2.0/24"
+YAML
+NA_TEST_CS_NATIVE=1 NA_TEST_CS_TABLE=1 diag44 --json > "$T/o37.json" 2>/dev/null
+check "CS allowlist: парсеры ∪ native, включая IPv6" 0 "$(jget "$T/o37.json" whitelist_drift_crowdsec)"
+NA_TEST_CS_NATIVE=1 NA_TEST_CS_TABLE=1 diag44 > "$T/o37.txt" 2>/dev/null
+grep_ok "CS allowlist: parser-only адреса не защищены от CAPI при scope all" \
+    "whitelist прикрыт только парсером CrowdSec: 192.0.2.0/24 203.0.113.5 — решения CAPI действуют на все порты" "$T/o37.txt"
+NA_TEST_CS_NATIVE=1 NA_TEST_CS_TABLE=1 NA_TEST_CS_RULES=ssh diag44 > "$T/o37ssh.txt" 2>/dev/null
+grep_not "CS allowlist: при scope SSH подсказка CAPI не нужна" "whitelist прикрыт только парсером CrowdSec:" "$T/o37ssh.txt"
+NA_TEST_CS_TABLE=1 diag44 --json > "$T/o37old.json" 2>/dev/null
+check "CS allowlist: старый cscli, остаётся сверка с парсером" 1 "$(jget "$T/o37old.json" whitelist_drift_crowdsec)"
+rm -rf "${T:?}/etc/crowdsec"
+
 
 echo
 echo "  прогон: $PASS ok, $FAIL fail"

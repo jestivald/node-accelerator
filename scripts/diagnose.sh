@@ -41,78 +41,71 @@ NA_NODE_CONTAINER="${NA_NODE_CONTAINER:-remnanode}"
 # просто зовём команду как есть.
 _to() { if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi; }
 
-# IPv4 → 32-битное целое; rc=1, если это не IPv4 (маска отрезается).
-_ip4_int() {
-    local o a b c d
-    IFS=. read -r a b c d <<<"${1%%/*}"
-    for o in "$a" "$b" "$c" "$d"; do
-        [[ "$o" =~ ^[0-9]{1,3}$ ]] && (( 10#$o <= 255 )) || return 1
-    done
-    echo $(( (10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d ))
-}
-# ip4_in_cidr <ip> <cidr|ip> — вхождение адреса в сеть, целочисленно. Без ipcalc/python:
-# на голой ноде их может не быть, а датчик обязан работать везде.
-ip4_in_cidr() {
-    local ip="$1" net="${2%%/*}" pfx=32 ipi neti mask
-    [[ "$2" == */* ]] && pfx="${2##*/}"
-    [[ "$pfx" =~ ^[0-9]{1,2}$ ]] && (( pfx <= 32 )) || return 1
-    ipi="$(_ip4_int "$ip")" || return 1
-    neti="$(_ip4_int "$net")" || return 1
-    (( pfx == 0 )) && return 0
-    mask=$(( (0xFFFFFFFF << (32 - pfx)) & 0xFFFFFFFF ))
-    (( (ipi & mask) == (neti & mask) ))
-}
-
-# Живой whitelist (обе семьи) — нужен и датчику CONN_LIMIT (#31), и сверке дрейфа (#38).
-# Читаем ОДИН раз: nft-вызов не бесплатен. Наборы na_fleet_* / na_nodeport_wl_* сюда
-# НЕ подмешиваем — это отдельные списки с другой судьбой при ре-ране.
-NA_WL4=""; NA_WL6=""; NA_WL_READ=0
-wl_live_load() {
-    [[ "$NA_WL_READ" == "1" ]] && return 0
-    NA_WL_READ=1
-    NA_WL4="$(nft_set_elems inet na_filter whitelist_v4 2>/dev/null)"
-    NA_WL6="$(nft_set_elems inet na_filter whitelist_v6 2>/dev/null)"
-    return 0
-}
-# in_whitelist <ip> — адрес покрыт живым whitelist'ом? v4 — с учётом CIDR, v6 — точное
-# совпадение (интервальных v6-вайтлистов на флоте нет, а разбор /64 стоил бы bigint).
-in_whitelist() {
-    local ip="$1" e
-    wl_live_load
-    if [[ "$ip" == *:* ]]; then
-        for e in $NA_WL6; do [[ "${e%%/*}" == "$ip" ]] && return 0; done
-        return 1
-    fi
-    for e in $NA_WL4; do
-        if [[ "$e" == */* ]]; then ip4_in_cidr "$ip" "$e" && return 0
-        elif [[ "$e" == "$ip" ]]; then return 0; fi
-    done
-    return 1
-}
-
-# conn_per_ip_max <csv-портов> — макс. число ВХОДЯЩИХ established с одного пира по тому
-# же срезу, что режет правило `ct count`. v4.0 считал ВЕСЬ `ss -tnH state established`:
-# туда попадали loopback-пары nginx↔xray (каждая учитывалась дважды), исходящие плечи и
-# вайтлист — а до `ct count` ни один из них не доходит (в цепочке выше два accept и
-# `iif lo accept`). Отсюда вечное «6790 из 8192» на здоровой ноде (issue #31).
-# echo: число (0 = внешних пиров нет); rc=1 = мерить не по чему (портов не задано).
+# Числовые границы нужны и сверке слоёв, и подсчёту соединений: разбор диапазона
+# по двум отдельным адресам не прикрывал пиры посередине после auto-merge.
+WL_AWK_IPV4='
+        function ip4(s,  o, i) {
+            if (split(s, o, ".") != 4) return -1
+            for (i = 1; i <= 4; i++) if (o[i] !~ /^[0-9]+$/ || o[i] + 0 > 255) return -1
+            return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4]
+        }
+        # rng(e): 1 — e это IPv4 (адрес, CIDR или диапазон a-b), границы — в L/H
+        function rng(e,  b, p, m) {
+            if (index(e, "-")) { if (split(e, b, "-") != 2) return 0; L = ip4(b[1]); H = ip4(b[2]); return L >= 0 && H >= L }
+            p = 32
+            if (index(e, "/")) { split(e, b, "/"); e = b[1]; if (b[2] !~ /^[0-9]+$/ || b[2] + 0 > 32) return 0; p = b[2] + 0 }
+            L = ip4(e); if (L < 0) return 0
+            m = 2 ^ (32 - p); L = int(L / m) * m; H = L + m - 1; return 1
+        }
+'
+# Группировка по одному пиру складывала коннекты разных портов, хотя лимиты отдельные.
+# Whitelist и fleet обходят лимитеры: сверяем покрытия разом, без процессов на каждый пир.
 conn_per_ip_max() {
-    local ports="${1:-}" p filt="" cnt peer
+    local ports="${1:-}" p filt="" sockets
     for p in ${ports//,/ }; do
         [[ "$p" =~ ^[0-9]+$ ]] || continue
         filt+="${filt:+ or }sport = :$p"
     done
     [[ -n "$filt" ]] || return 1
-    while read -r cnt peer; do
-        [[ "$cnt" =~ ^[0-9]+$ && -n "$peer" ]] || continue
-        [[ "$peer" == 127.* || "$peer" == "::1" ]] && continue
-        in_whitelist "$peer" && continue
-        echo "$cnt"; return 0
-    done < <(ss -tnH state established "( $filt )" 2>/dev/null \
-             | awk '{print $NF}' \
-             | sed -E 's/:[0-9]+$//; s/^\[//; s/\]$//; s/^::ffff:([0-9.]+)$/\1/' \
-             | sort | uniq -c | sort -rn)
-    echo 0
+    sockets="$(ss -tnH state established "( $filt )" 2>/dev/null)" || return 1
+    {
+        wl_live whitelist_v4; wl_live whitelist_v6
+        wl_live na_fleet_v4; wl_live na_fleet_v6
+        echo --
+        sed -nE 's/^.*[[:blank:]][^[:blank:]]*:([0-9]+)[[:blank:]]+([^[:blank:]]+):[0-9]+[[:blank:]]*$/\1 \2/p' <<<"$sockets" \
+            | sed -E 's/[][]//g; s/%.*$//; s/ ::[fF]{4}:([0-9.]+)$/ \1/; s/ /\n/'
+    } | v6_full_stream | awk -v ports="$ports" "$WL_AWK_IPV4"'
+        BEGIN { count=split(ports,a,","); for (i=1;i<=count;i++) wanted[a[i]]=1 }
+        $0 == "--" { sep=1; next }
+        !sep {
+            if (rng($0)) { lo[++n]=L; hi[n]=H; next }
+            if ($0 ~ /:/ && $0 !~ /-/) {
+                split($0, a, "/"); p=(index($0, "/") ? a[2]+0 : 128)
+                if (p>=0 && p<=128 && p%4==0) {
+                    gsub(/:/, "", a[1]); prefix[p, substr(a[1],1,p/4)]=1
+                    lengths[p]=1
+                }
+            }
+            next
+        }
+        !haveport { port=$0; haveport=1; next }
+        {
+            haveport=0; peer=$0
+            if (!(port in wanted) || peer ~ /^127\./ || peer == "0000:0000:0000:0000:0000:0000:0000:0001") next
+            if (!(peer in exempt)) {
+                covered=0; addr=ip4(peer)
+                if (addr>=0) {
+                    for (i=1;i<=n;i++) if (lo[i]<=addr && addr<=hi[i]) { covered=1; break }
+                } else {
+                    hex=peer; gsub(/:/, "", hex)
+                    for (p in lengths)
+                        if ((p, substr(hex,1,p/4)) in prefix) { covered=1; break }
+                }
+                exempt[peer]=covered
+            }
+            if (!exempt[peer] && ++cnt[port,peer]>max) max=cnt[port,peer]
+        }
+        END { print max+0 }'
 }
 
 # psi_state — on | off-by-default | absent | unknown. XanMod (и сток Debian) собран с
@@ -157,7 +150,6 @@ journal_span_h() {
 # лог анти-скана). echo: число; rc=1 = не измерено (нет journalctl / сборка без `-g` /
 # не уложились в таймаут — частичный счёт лучше не выдавать за точный).
 portscan_log_lines() {
-    local n rc
     command -v journalctl >/dev/null 2>&1 || return 1
     # `-g` (grep по журналу) есть не во всех сборках systemd — спрашиваем help, а не
     # пробный запуск: пустой результат пробы неотличим от «опция не поддержана».
@@ -168,10 +160,15 @@ portscan_log_lines() {
     local help
     help="$(_to 5 journalctl --help 2>/dev/null)"
     [[ "$help" == *--grep* ]] || return 1
-    n="$(_to 15 journalctl -b -k -g '\[na portscan\]' --no-pager -q 2>/dev/null | wc -l | tr -d ' ')"; rc=$?
-    # pipefail: timeout, убивший journalctl, отдаёт 124 — счёт неполный, врать не будем
-    [[ "$rc" -eq 124 ]] && return 1
-    [[ "$n" =~ ^[0-9]+$ ]] || return 1
+    portscan_journal 15 -b -k
+}
+
+# journalctl -q -g возвращает 1 без строк, когда совпадений нет. Ошибка с диагностикой
+# или обрыв после частичного вывода также могут вернуть 1: это уже не ноль событий.
+portscan_journal() {
+    local n rc t="$1"; shift
+    n="$(_to "$t" journalctl -q --no-pager "$@" -g '\[na portscan\]' 2>&1 | awk 'END {print NR+0}')"; rc=$?
+    [[ "$rc" == 0 || ( "$rc" == 1 && "$n" == 0 ) ]] || return 1
     echo "$n"
 }
 
@@ -212,13 +209,15 @@ tls_listening() {
 # (`meter NAME size N {`), содержимое отдаёт `nft list meter`.
 # stdout: «имя<TAB>элементов<TAB>size<TAB>timeout(1|0)»; набор, который не уложился в
 # таймаут (флуд — десятки тысяч записей), пропускается. rc=1 — таблицы нет.
-NA_LIMITER_RE='^((syn|udp|osyn|oudp)[46](_[0-9]+)?|ssh[46]|icmp[46]|na[46]|psc?[46])$'
+NA_LIMITER_RE='^((syn|udp|osyn|oudp)[46](_[0-9]+)?|(ssh|sshs|spsyn)[46]|icmp[46]|na[46]|psc?[46])$'
 _dyn_count() {   # _dyn_count set|meter <имя> → число записей; rc≠0 — не измерено
     local out
     out="$(_to 5 nft list "$1" inet na_filter "$2" 2>/dev/null)" || return 1
+    # grep без совпадений возвращает 1, хотя чтение пустого набора удалось.
+    # Отказ nft уже проверен выше, поэтому пустой набор даёт измеренные 0%.
     printf '%s\n' "$out" | sed -n '/elements = {/,/^[[:space:]]*}/p' \
-        | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]+)?|[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}(/[0-9]+)?' \
-        | sort -u | wc -l | tr -d ' '
+        | { grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]+)?|[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}(/[0-9]+)?' || [[ $? == 1 ]]; } \
+        | sort -u | awk 'END {print NR+0}'
 }
 dynset_fill() {
     local terse kind name size to n
@@ -259,6 +258,18 @@ mark_val() {
         "${2:-$STATE_DIR/protect.installed}" 2>/dev/null
 }
 # csv_norm <список> — порты через запятую: только числа, по возрастанию, без повторов
+# Метки синка и сейфти переживают сбои и ручные правки. Битая или будущая
+# метка не даёт возраста, а нули слева не должны ломать арифметику Bash.
+mark_age() {
+    local stamp
+    stamp="$(na_int_file "$STATE_DIR/$1.last")"
+    [[ -n "$stamp" ]] && (( stamp <= $2 )) || return 1
+    echo "$(( $2 - stamp ))"
+}
+safety_armed() {
+    systemctl is-active --quiet na-fw-safety.timer 2>/dev/null \
+        || na_safety_pid "$STATE_DIR/na-fw-safety.pid" >/dev/null
+}
 csv_norm() { tr ', ' '\n\n' <<<"$1" | grep -E '^[0-9]+$' | sort -un | paste -sd, -; }
 # окно дельт по-человечески: «45 с» / «12 мин» (а не «за 0 мин» при коротком окне)
 # cs_live_scope — где РЕАЛЬНО действуют блок-листы CrowdSec, по живым правилам таблиц
@@ -283,8 +294,50 @@ NA_CHAIN=""; NA_CHAIN_READ=0
 chain_load() {
     [[ "$NA_CHAIN_READ" == 1 ]] && return 0
     NA_CHAIN_READ=1
-    NA_CHAIN="$(_to 10 nft list chain inet na_filter input 2>/dev/null)"
+    NA_CHAIN="$(_to 10 nft list chain inet na_filter input 2>/dev/null)" || NA_CHAIN=""
     return 0
+}
+# Маркер отражает последний запуск protect. После правок nft он мог сообщать drop
+# при живой accept, а старый node_port скрывал отсутствие порта в цепочке.
+input_policy() {
+    chain_load
+    awk '$1=="type" && $3=="hook" && $4=="input" {
+        for (i=1; i<NF; i++) if ($i=="policy" && $(i+1) ~ /^(drop|accept);?$/) {
+            sub(/;$/, "", $(i+1)); print $(i+1); exit
+        }
+    }' <<<"$NA_CHAIN"
+}
+input_has_dport() {
+    local port="$1" expr set
+    while read -r expr; do
+        case "$expr" in
+            @*)
+                set="${expr#@}"
+                nft get element inet na_filter "$set" "{ $port }" >/dev/null 2>&1 && return 0 ;;
+            *) awk -v p="$port" '
+                { gsub(/[{},]/, " "); for (i=1;i<=NF;i++) {
+                    if ($i ~ /^[0-9]+$/ && $i+0==p) found=1
+                    if ($i ~ /^[0-9]+-[0-9]+$/ && split($i,a,"-")==2 && a[1]+0<=p && p<=a[2]+0) found=1
+                } }
+                END { exit !found }' <<<"$expr" && return 0 ;;
+        esac
+    done < <(sed 's/ comment ".*//' <<<"$NA_CHAIN" \
+        | grep -oE '(^|[[:space:]])dport[[:space:]]+(\{[^}]*\}|@[[:alnum:]_.-]+|[0-9]+(-[0-9]+)?)' \
+        | sed -E 's/^[[:space:]]*dport[[:space:]]+//')
+    return 1
+}
+# Пересобранная вручную таблица могла потерять переход, хотя маркер остался.
+# Наличие самой dnat_guard без jump в forward ничего не говорит о фильтрации DNAT.
+dnat_guard_live() {
+    local forward
+    if forward="$(_to 10 nft list chain inet na_filter forward 2>/dev/null)"; then
+        awk '{ sub(/ comment ".*/, ""); for (i=1;i<NF;i++) if ($i=="jump" && $(i+1) ~ /^dnat_guard;?$/) found=1 }
+            END {print found+0}' <<<"$forward"
+    elif _to 10 nft -t list table inet na_filter >/dev/null 2>&1; then
+        echo 0
+    else
+        echo -1
+    fi
 }
 # fw_live_ports tcp|udp — сервисные порты из ЖИВЫХ правил (то, что действует сейчас):
 # per-port наборы cc4_<порт> (TCP: `meter cc4_443` на nft 1.0.6, `@cc4_443` на 1.1) и
@@ -366,6 +419,8 @@ delta_load() {
     [[ "$NA_DELTA_DONE" == 1 ]] && return 0
     NA_DELTA_DONE=1
     local now k v w keep=0
+    # Старый снимок мог содержать epoch с ведущим нулём или переполнением.
+    # При неверной метке интервала ещё нет, готовим новый снимок.
     local -A cur=() prev=()
     now="$(counters_now)"
     while IFS='=' read -r k v; do [[ -n "$k" ]] && cur[$k]="$v"; done <<<"$now"
@@ -375,8 +430,8 @@ delta_load() {
     C_UDPERR="${cur[udp_err]:-0}"; C_UDPIN="${cur[udp_in]:-0}"; C_SNDROP="${cur[sn_drop]:-0}"
     C_SQZ="${cur[sn_squeeze]:-0}"; C_LOVF="${cur[listen_ovf]:-0}"; C_LDROP="${cur[listen_drops]:-0}"
     if [[ -n "${cur[boot_id]:-}" && "${prev[boot_id]:-}" == "${cur[boot_id]}" \
-          && "${prev[epoch]:-}" =~ ^[0-9]+$ && "${cur[epoch]:-}" =~ ^[0-9]+$ ]]; then
-        w=$(( cur[epoch] - prev[epoch] ))
+          && "${prev[epoch]:-}" =~ ^[0-9]{1,15}$ && "${cur[epoch]:-}" =~ ^[0-9]{1,15}$ ]]; then
+        w=$(( 10#${cur[epoch]} - 10#${prev[epoch]} ))
         if (( w >= NA_DELTA_MIN_S )); then
             DW="$w"
             _dl() { local a="${cur[$1]:-}" b="${prev[$1]:-}"; [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] && (( a >= b )) && echo $(( a - b )) || echo -1; }
@@ -502,7 +557,7 @@ cs_acquis() {
 # s02-enrich с секцией whitelist (наш na-whitelist.yaml, хабовый whitelists, ручные
 # файлы операторов). Сверять только наш файл — значит не видеть, что адрес прикрыт
 # соседним, или считать прикрытым то, что из нашего файла выпало.
-cs_allowlist() {
+cs_parser_allowlist() {
     local f
     for f in /etc/crowdsec/parsers/s02-enrich/*.yaml /etc/crowdsec/parsers/s02-enrich/*.yml; do
         [[ -f "$f" ]] || continue
@@ -516,42 +571,86 @@ cs_allowlist() {
             /^[[:space:]]+[A-Za-z_]+:/ { mode = 0; next }
             mode && /^[[:space:]]*-[[:space:]]*/ { v = $0; sub(/^[[:space:]]*-[[:space:]]*/, "", v); gsub(/["'\'']/, "", v); sub(/[[:space:]]*#.*/, "", v); if (v != "") print v }
         ' "$f"
-    done | sed -E 's#/32$##; s#/128$##' | sort -u
+    done | sort -u
 }
-# wl_set_elems <набор> — элементы живого whitelist (inet na_filter) так, как их печатает nft.
-# Наборы объявлены с auto-merge: соседние элементы ядро склеивает, и склейку, не выровненную в
-# префикс (три соседних адреса), nft показывает диапазоном a-b — он остаётся одним элементом
-# (nft_set_elems отдал бы только концы, и середина диапазона выпала бы из сверки).
-wl_set_elems() {
-    nft list set inet na_filter "$1" 2>/dev/null | sed -n '/elements = {/,/^[[:space:]]*}/p' \
-      | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]+|-([0-9]{1,3}\.){3}[0-9]{1,3})?|[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}(/[0-9]+)?' \
-      | sort -u
+# Нативные allowlists появились после парсеров s02-enrich. Берём строки полей JSON
+# независимо от переноса строк, без обязательного jq на узле с одним CrowdSec.
+cs_allowlist_field() {
+    awk -v key="\"$1\"" '
+        {
+            while (match($0, /"([^"\\]|\\.)*"|[^[:space:]]/)) {
+                token=substr($0,RSTART,RLENGTH); $0=substr($0,RSTART+RLENGTH)
+                if (field && colon && token ~ /^"[^"\\]+"$/) print substr(token,2,length(token)-2)
+                if (field && token==":") colon=1
+                else { field=(token==key); colon=0 }
+            }
+        }'
 }
-# wl_uncovered <проверяемые> <эталон> (оба — по элементу в строке) — элементы первого списка,
-# НЕ покрытые ОБЪЕДИНЕНИЕМ второго: v4 — интервалами (адрес, CIDR, диапазон a-b), v6 — точным
-# совпадением (интервальных v6-вайтлистов на флоте нет). Слои whitelist сверяются так, а не
-# текстом: живой набор склеен auto-merge'ем (203.0.113.4 + .5 → 203.0.113.4/31, две /25 → /24,
-# адрес внутри CIDR пропадает), а в na_filter.nft, protect.conf и allowlist CrowdSec те же адреса
-# записаны как задал оператор. До v4.3 comm объявлял склейку дрейфом: ▲ «пропадут при ребуте»,
-# «НЕ переживёт ре-ран», «не прикрыт в CrowdSec» на здоровой ноде.
-wl_uncovered() {
-    { printf '%s\n' "$2"; echo '--'; printf '%s\n' "$1"; } | awk '
-        function ip4(s,  o, i) {
-            if (split(s, o, ".") != 4) return -1
-            for (i = 1; i <= 4; i++) if (o[i] !~ /^[0-9]+$/ || o[i] + 0 > 255) return -1
-            return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4]
+cs_native_allowlist() {
+    local lists name out
+    command -v cscli >/dev/null 2>&1 || return 0
+    lists="$(_to 10 cscli allowlists list -o json 2>/dev/null)" || return 0
+    while IFS= read -r name; do
+        [[ -n "$name" && "$name" != -* ]] || continue
+        out="$(_to 10 cscli allowlists inspect "$name" -o json 2>/dev/null)" || continue
+        cs_allowlist_field value <<<"$out"
+    done < <(cs_allowlist_field name <<<"$lists" | sort -u)
+}
+# После auto-merge nft может показать a-b: если выделять отдельные адреса,
+# середина выпадает из сверки, а IPv6-диапазон выглядит как два чужих адреса.
+wl_elements() {
+    awk '
+        /elements[[:space:]]*=/ { inside=1; sub(/^.*elements[[:space:]]*=[[:space:]]*\{/, "") }
+        inside {
+            if (index($0,"}")) { sub(/}.*/, ""); inside=0 }
+            gsub(/,/, " ")
+            for (i=1;i<=NF;i++) if ($i ~ /[:.]/) print $i
+        }' | sort -u
+}
+wl_live() {
+    _to 10 nft list set inet na_filter "$1" 2>/dev/null | wl_elements
+}
+wl_file() {
+    awk -v name="$1" '
+        $1=="set" && $2==name { inside=1 }
+        inside {
+            print
+            depth+=gsub(/\{/,"{")-gsub(/\}/,"}")
+            if (depth<=0) exit
         }
-        # rng(e): 1 — e это IPv4 (адрес, CIDR или диапазон a-b), границы — в L/H
-        function rng(e,  b, p, m) {
-            if (index(e, "-")) { if (split(e, b, "-") != 2) return 0; L = ip4(b[1]); H = ip4(b[2]); return L >= 0 && H >= L }
-            p = 32
-            if (index(e, "/")) { split(e, b, "/"); e = b[1]; if (b[2] !~ /^[0-9]+$/ || b[2] + 0 > 32) return 0; p = b[2] + 0 }
-            L = ip4(e); if (L < 0) return 0
-            m = 2 ^ (32 - p); L = int(L / m) * m; H = L + m - 1; return 1
+    ' "$2" | wl_elements
+}
+wl_config() {
+    conf_val "$CONF_DIR/protect.conf" WHITELIST | tr ',[:space:]' '\n' \
+        | awk -v fam="$1" '(fam==6 && /:/) || (fam==4 && !/:/ && /\./)' | sort -u
+}
+# Живой набор склеен auto-merge, а в конфиге и allowlist остаются исходные записи.
+# Для IPv4 сверяем интервалы, для IPv6 — нормализованные адреса и префиксы.
+# Если nft вернул диапазон IPv6, сравнение этой семьи могло дать ложный дрейф.
+wl_uncovered() {
+    { printf '%s\n' "$2"; echo '--'; printf '%s\n' "$1"; } | sed -E '/:/{s#/128$##; b;}; s#/32$##' | v6_full_stream | awk "$WL_AWK_IPV4"'
+        function hexlen(e, a) {
+            split(e,a,"/"); hex=a[1]; gsub(/:/,"",hex)
+            if (length(hex)!=32 || hex ~ /[^0-9a-f]/) return -1
+            return (index(e,"/") ? a[2]+0 : 128)
+        }
+        function prefix(h,p,  i,n,base) {
+            i=int(p/4)
+            if (!(p%4)) return substr(h,1,i)
+            n=index("0123456789abcdef",substr(h,i+1,1))-1
+            base=2^(4-p%4)
+            return substr(h,1,i) ":" int(n/base)
         }
         $0 == "--" { sep = 1; next }
         $0 == ""   { next }
-        !sep { if (rng($0)) { n++; lo[n] = L; hi[n] = H } else exact[$0] = 1; next }
+        /:/ && /-/ { if (!sep) skip6=1; next }
+        !sep {
+            if (rng($0)) { n++; lo[n]=L; hi[n]=H }
+            else if ($0 ~ /:/ && (p=hexlen($0))>=0 && p<=128) {
+                v6[p,prefix(hex,p)]=1; lengths[p]=1
+            } else exact[$0]=1
+            next
+        }
         { chk[++c] = $0 }
         END {
             # эталон: сортировка вставками (элементов — десятки) и склейка пересекающихся/соседних
@@ -566,8 +665,11 @@ wl_uncovered() {
                 else { k++; ml[k] = lo[i]; mh[k] = hi[i] }
             }
             for (i = 1; i <= c; i++) {
-                e = chk[i]; f = (e in exact)
+                e = chk[i]; if (skip6 && e ~ /:/) continue
+                f = (e in exact)
                 if (!f && rng(e)) for (j = 1; j <= k; j++) if (ml[j] <= L && H <= mh[j]) { f = 1; break }
+                if (!f && e ~ /:/ && (p=hexlen(e))>=0)
+                    for (bits in lengths) if (bits+0<=p && ((bits,prefix(hex,bits)) in v6)) { f=1; break }
                 if (!f) print e
             }
         }'
@@ -704,7 +806,7 @@ cert_scan() {
             [[ "$cf" == $ig ]] && { skip=1; break; }
         done
         [[ "$skip" == 1 ]] && continue
-        cert_retired "$cf" && continue
+        [[ "$src" == g ]] && cert_retired "$cf" && continue
         # certificates/local/ в хранилище Caddy — серты ВСТРОЕННОГО CA (`tls internal`, сайты
         # на localhost/IP): живут 12 ч и перевыпускаются самим Caddy за треть срока, то есть
         # ВСЕГДА «истекают в ближайшие сутки». На панели с catch-all `tls internal` это был
@@ -723,8 +825,9 @@ cert_scan() {
     for i in "${!P[@]}"; do
         d="${D[$i]}"; cf="${P[$i]}"
         if (( d < 14 )); then
-            # старая копия: на тот же CN есть живой серт — в работе он, а не эта
-            [[ -n "${C[$i]}" && -n "${OKCN[${C[$i]}]:-}" ]] && continue
+            # Совпадение CN помогает отсеять копии из глоба. Для явно заданного пути
+            # живой сертификат с тем же CN не доказывает, что сервис его загрузил.
+            [[ "${S[$i]}" == g && -n "${C[$i]}" && -n "${OKCN[${C[$i]}]:-}" ]] && continue
             if [[ "${S[$i]}" == g ]] && ! cert_served "$cf"; then
                 if [[ "$CERT_STALE" == 0 ]] || (( d < CERT_STALE_D )); then CERT_STALE_D="$d"; CERT_STALE_F="$cf"; fi
                 CERT_STALE=$(( CERT_STALE + 1 ))
@@ -750,13 +853,11 @@ docker_nocap() {
 # всего = −1, если не уложились в таймаут. rc=1 — не измерено.
 portscan_24h() {
     command -v journalctl >/dev/null 2>&1 || return 1
-    local help n tot rc
+    local help n tot
     help="$(_to 5 journalctl --help 2>/dev/null)"
     [[ "$help" == *--grep* ]] || return 1
-    n="$(_to 10 journalctl -q --no-pager --since -24h _TRANSPORT=kernel -g '\[na portscan\]' 2>/dev/null | wc -l | tr -d ' ')"; rc=$?
-    [[ "$rc" -eq 124 || ! "$n" =~ ^[0-9]+$ ]] && return 1
-    tot="$(_to 10 journalctl -q --no-pager --since -24h -o cat 2>/dev/null | wc -l | tr -d ' ')"; rc=$?
-    [[ "$rc" -eq 124 || ! "$tot" =~ ^[0-9]+$ ]] && tot=-1
+    n="$(portscan_journal 10 --since -24h _TRANSPORT=kernel)" || return 1
+    tot="$(_to 10 journalctl -q --no-pager --since -24h -o cat 2>/dev/null | awk 'END {print NR+0}')" || tot=-1
     echo "$n $tot"
 }
 # journal_volatile — журнал только в RAM (/run/log/journal, нет /var/log/journal)
@@ -801,12 +902,76 @@ node_eph_unreserved() {
 
 # ─── JSON-режим (для флот-мониторинга: Zabbix/Prometheus/SSH-поллинг) ─────────
 # `diagnose.sh --json` печатает один машинно-читаемый объект и выходит. Read-only.
+# Sysctl показывает настройку по умолчанию. После смены её значения интерфейс
+# может ещё жить со старым qdisc, а у mq планировщик виден на очередях.
+qdisc_live() {
+    [[ -n "$1" ]] && command -v tc >/dev/null 2>&1 || return 0
+    local out
+    out="$(tc qdisc show dev "$1" 2>/dev/null)" || return 0
+    awk '
+        $1=="qdisc" && $4=="root" { root=$2; parent=$3; next }
+        $1=="qdisc" && $4=="parent" && !seen[$2,$5]++ { child[++n]=$2; link[n]=$5 }
+        END {
+            if (root=="mq") {
+                if (parent=="0:") parent=":"
+                for (i=1;i<=n;i++)
+                    if (index(link[i],parent)==1 && !used[child[i]]++) list=list (list ? "," : "") child[i]
+            }
+            print (list ? list : root)
+        }' <<<"$out"
+}
+nic_driver() {
+    [[ -n "$1" ]] || return 0
+    local out
+    if out="$(ethtool -i "$1" 2>/dev/null)"; then
+        awk '/^driver:/{print $2}' <<<"$out"
+    elif out="$(readlink "/sys/class/net/$1/device/driver" 2>/dev/null)"; then
+        printf '%s\n' "${out##*/}"
+    fi
+}
+nic_offloads() {
+    [[ -n "$1" ]] || return 0
+    ethtool -k "$1" 2>/dev/null | awk '$1 ~ /^(generic-receive-offload|tcp-segmentation-offload|generic-segmentation-offload):$/ { print $1$2 }'
+}
+nic_tso() {
+    awk -F: '$1=="tcp-segmentation-offload" && $2 ~ /^(on|off)$/ {print $2}'
+}
+
+# После ребута исчезают и TX-зависания, и OOM из выборки текущей загрузки.
+# Фильтр транспорта читает ядро всех загрузок, как и для прежнего датчика OOM.
+kernel_events_24h() {
+    _to 15 journalctl -q --no-pager --since '-24h' _TRANSPORT=kernel 2>/dev/null | awk -v fast="$NA_FAST" '
+        { line=tolower($0) }
+        line ~ /out of memory|oom-killer|soft lockup|hung task/ { oom++ }
+        !fast && line ~ /netdev watchdog|transmit queue .* timed out/ { tx++ }
+        END {print oom+0, (fast ? -1 : tx+0)}'
+}
+nic_firmware_missing() {
+    local out
+    out="$(_to 10 journalctl -q --no-pager -k -b 2>/dev/null)" || return 0
+    awk '
+        tolower($0) ~ /firmware: failed to load|unable to load firmware|direct firmware load for .* failed/ &&
+        match($0, /[[:alnum:]_.\/-]*(rtl_nic|bnx2x?|tg3|ice|qed)[\/_][[:alnum:]_.\/-]+/) {
+            print substr($0,RSTART,RLENGTH)
+        }' <<<"$out" | sort -u
+}
+
+# После прерванного postinst пакет может числиться установленным, хотя настройка
+# не завершилась. В выводе аудита один пакет бывает в нескольких разделах.
+dpkg_audit_packages() {
+    local out
+    command -v dpkg >/dev/null 2>&1 || return 1
+    out="$(LC_ALL=C dpkg --audit 2>/dev/null)" || return 1
+    awk '/^[[:space:]]/ && $1 ~ /^[a-z0-9][a-z0-9+.-]+(:[a-z0-9-]+)?$/ && !seen[$1]++ {print $1}' <<<"$out"
+}
+
 emit_json() {
     local kern xanmod virt cc qd ctmax ctcnt ctpct uln minsnd mtuprobe collapsed
     local fw fwm ab4 ab6 susp bl4 bl6 fl4 fl6 crowd ctg syndeg safety rebootn
     local steal out rtx rtxpct
     local nav host up load1 mempct wi wanrx wantx ip6def udperr
-    local rnst rnrc rnse fsa bla certd certf nowsec cf npd npfw
+    local driver tso qlive tx24 dpkg_broken
+    local rnst rnrc rnse fsa bla certd certf nowsec npd npfw
     local mcpi jsp psl psist wdc csd tcpp wl_live wl_conf tmpv
     local dsf dsfn dsnt _dn _dc _ds _dt
     local stealb csl csc wdcs wl_all csal dnp dng xmu cfound ps24 pst psh csscope
@@ -854,9 +1019,7 @@ emit_json() {
         [[ "${enf:-0}" == 1 ]] && ctg=enforce || ctg=observe
     else ctg=off; fi
     [[ -f "$STATE_DIR/.synproxy-degraded" ]] && syndeg=true || syndeg=false
-    { systemctl is-active --quiet na-fw-safety.timer 2>/dev/null \
-      || { [[ -f "$STATE_DIR/na-fw-safety.pid" ]] && kill -0 "$(cat "$STATE_DIR/na-fw-safety.pid" 2>/dev/null)" 2>/dev/null; }; } \
-      && safety=true || safety=false
+    safety_armed && safety=true || safety=false
     rebootn=false; reboot_pending && rebootn=true
 
     # ── na-panel extras: identity, нагрузка, WAN-счётчики, стек ноды, свежесть, серты ──
@@ -867,6 +1030,12 @@ emit_json() {
     load1="$(awk '{print $1+0}' /proc/loadavg 2>/dev/null)"; load1="${load1:-0}"
     mempct="$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if(t>0)printf "%d",(t-a)*100/t; else print 0}' /proc/meminfo 2>/dev/null)"; mempct="${mempct:-0}"
     wi="$(default_iface)"; wi="${wi:-}"
+    driver="$(nic_driver "$wi")"
+    tso="$(nic_offloads "$wi" | nic_tso)"
+    qlive="$(qdisc_live "$wi")"
+    tx24=-1
+    if [[ "$NA_FAST" != 1 ]] && tmpv="$(kernel_events_24h)"; then tx24="${tmpv##* }"; fi
+    dpkg_broken="$(dpkg_audit_packages | awk 'END {print NR+0}')" || dpkg_broken=-1
     wanrx=0; wantx=0
     if [[ -n "$wi" ]]; then
         wanrx="$(cat "/sys/class/net/$wi/statistics/rx_bytes" 2>/dev/null || echo 0)"
@@ -897,15 +1066,13 @@ emit_json() {
     npfw="$(awk -F= '/^node_port=/{print $2}' "$STATE_DIR/protect.installed" 2>/dev/null)"; npfw="${npfw:-}"
     # сейфти УЖЕ срабатывал (−1 = не срабатывал): значение ≥0 = таблица снята и
     # автозагрузка выключена, т.е. защиты СЕЙЧАС нет до повторного прогона protect
-    sfa=-1
-    [[ -f "$STATE_DIR/safety-fired.last" ]] && { cf="$(cat "$STATE_DIR/safety-fired.last" 2>/dev/null)"; [[ "$cf" =~ ^[0-9]+$ ]] && sfa=$(( nowsec - cf )); }
+    sfa="$(mark_age safety-fired "$nowsec")" || sfa=-1
     # переживут ли правила ребут (na-firewall.service в автозагрузке)
     fwboot=0
     systemctl is-enabled --quiet na-firewall.service 2>/dev/null && fwboot=1
     # свежесть последнего УСПЕШНОГО синка (−1 = штампа нет / модуль не активен)
-    fsa=-1; bla=-1
-    [[ -f "$STATE_DIR/fleet-sync.last" ]] && { cf="$(cat "$STATE_DIR/fleet-sync.last" 2>/dev/null)"; [[ "$cf" =~ ^[0-9]+$ ]] && fsa=$(( nowsec - cf )); }
-    [[ -f "$STATE_DIR/blocklist.last" ]] && { cf="$(cat "$STATE_DIR/blocklist.last" 2>/dev/null)"; [[ "$cf" =~ ^[0-9]+$ ]] && bla=$(( nowsec - cf )); }
+    fsa="$(mark_age fleet-sync "$nowsec")" || fsa=-1
+    bla="$(mark_age blocklist "$nowsec")" || bla=-1
     # ближайший к истечению серт. cert_min_days = −1 и cert_found=false — не нашли/нет
     # openssl; при cert_found=true значение может быть ≤0 (истёк). NA_CERT_PATHS — доп.
     # пути через пробел; используются только в [ -f ] и openssl (без eval).
@@ -936,11 +1103,10 @@ emit_json() {
     # protect.conf — они не переживут ре-ран protect (−1 = conf нет, сверять не с чем)
     wdc=-1
     if [[ -f "$CONF_DIR/protect.conf" ]]; then
-        wl_live="$(wl_set_elems whitelist_v4 | sed -E 's#/32$##' | sort -u)"
-        wl_conf="$(conf_val "$CONF_DIR/protect.conf" WHITELIST \
-                   | tr ',' '\n' | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]+)?' | sed -E 's#/32$##' | sort -u)"
+        wl_live="$(wl_live whitelist_v4; wl_live whitelist_v6)"
+        wl_conf="$(wl_config 4; wl_config 6)"
         # покрытием, а не текстом: живой набор склеен auto-merge (см. wl_uncovered)
-        wdc="$(wl_uncovered "$wl_live" "$wl_conf" | grep -c .)"
+        wdc="$(wl_uncovered "$wl_live" "$wl_conf" | awk 'NF { n++ } END {print n+0}')"
         [[ "$wdc" =~ ^[0-9]+$ ]] || wdc=-1
     fi
     # сохранённый conf пиннит дефолты той версии, при которой ноду настраивали
@@ -967,7 +1133,6 @@ emit_json() {
     dsf=-1; dsfn=""; dsnt=0
     while IFS=$'\t' read -r _dn _dc _ds _dt; do
         [[ -n "$_dn" ]] || continue
-        [[ "$dsf" -lt 0 ]] && dsf=0
         (( _dc * 100 / _ds > dsf )) && { dsf=$(( _dc * 100 / _ds )); dsfn="$_dn"; }
         [[ "$_dt" == "0" ]] && dsnt=$((dsnt+1))
     done < <(dynset_fill 2>/dev/null)
@@ -983,14 +1148,13 @@ emit_json() {
     wdcs=-1
     if [[ "$fw" == true ]] && { command -v cscli >/dev/null 2>&1 || [[ -d /etc/crowdsec ]]; }; then
         wdcs=0
-        wl_all="$( { wl_set_elems whitelist_v4; wl_set_elems whitelist_v6; } \
-                   | sed -E 's#/32$##; s#/128$##' | sort -u)"
-        csal="$(cs_allowlist)"
-        wdcs="$(wl_uncovered "$wl_all" "$csal" | grep -c .)"; [[ "$wdcs" =~ ^[0-9]+$ ]] || wdcs=0
+        wl_all="$(wl_live whitelist_v4; wl_live whitelist_v6)"
+        csal="$(cs_parser_allowlist; cs_native_allowlist)"
+        wdcs="$(wl_uncovered "$wl_all" "$csal" | awk 'NF { n++ } END {print n+0}')"
     fi
-    # опубликованные через DNAT порты и защищает ли их na_filter (dnat_guard: −1 = нет ключа)
+    # опубликованные через DNAT порты и защищает ли их na_filter (dnat_guard: −1 = таблица недоступна)
     dnp="$(dnat_ports)"
-    dng="$(mark_val dnat_guard)"; [[ "$dng" =~ ^[01]$ ]] || dng=-1
+    dng="$(dnat_guard_live)"
     # доступное обновление XanMod (по кэшу apt; пусто = нет/не знаем)
     xmu=""; [[ "$NA_FAST" == 1 ]] || { tmpv="$(xanmod_update)" && xmu="${tmpv#* }"; }
 
@@ -1040,8 +1204,10 @@ emit_json() {
         "$stealb" "$csl" "$csc" "$csscope"
     printf '"whitelist_drift_crowdsec":%s,"dnat_ports":"%s","dnat_guard":%s,"xanmod_update":"%s","cert_found":%s,' \
         "$wdcs" "$dnp" "$dng" "$xmu" "$cfound"
-    printf '"portscan_log_lines_24h":%s,"portscan_log_share_pct":%s,"cert_stale_count":%s,"cert_stale_file":"%s"}\n' \
+    printf '"portscan_log_lines_24h":%s,"portscan_log_share_pct":%s,"cert_stale_count":%s,"cert_stale_file":"%s",' \
         "$ps24" "$psh" "$CERT_STALE" "$(json_escape "$CERT_STALE_F")"
+    printf '"nic_driver":"%s","nic_tso":"%s","tx_timeouts_24h":%s,"qdisc_live":"%s","dpkg_broken":%s}\n' \
+        "$(json_escape "$driver")" "$tso" "$tx24" "$(json_escape "$qlive")" "$dpkg_broken"
 }
 # --json --fast (или NA_DIAG_FAST=1) — для частого опроса мониторингом: без проходов по
 # журналу, без `cscli -a` (десятки тысяч решений), без apt-cache, steal окном 1 с. Поля
@@ -1054,7 +1220,12 @@ NA_FAST=0; NA_JSON=0
 for _a in "$@"; do case "$_a" in --json) NA_JSON=1 ;; --fast) NA_FAST=1 ;; esac; done
 unset _a
 [[ "${NA_DIAG_FAST:-0}" == 1 ]] && NA_FAST=1
-if [[ "$NA_JSON" == 1 ]]; then emit_json; exit 0; fi
+# Ошибка арифметики внутри emit_json может прервать весь внешний if в Bash.
+# Дочерняя оболочка отдаёт её код, и текстовая ветка уже не подменит документ.
+if [[ "$NA_JSON" == 1 ]]; then
+    ( emit_json )
+    exit "$?"
+fi
 
 # ─── Глубокий разбор retrans (`--retrans [--window N]`) ───────────────────────
 # Панель/`--json` показывают tcp_retrans_pct и mss_collapsed — это инструмент
@@ -1089,9 +1260,16 @@ retrans_deep() {
 
     sleep "$win"
 
-    # ── AFTER + дельты
-    local out1 rtx1 in1 dout drtx din rate ratio
+    # Снимки после окна берём до тяжёлого ss. Иначе дельта очередей включала
+    # секунды сортировки сокетов поверх заявленного интервала.
+    local out1 rtx1 in1 dout drtx din rate ratio qd1 qo1 qr1 rx1 tx1 eth1s="" sockets=""
+    declare -A E1
     out1="$(_snmp OutSegs)"; rtx1="$(_snmp RetransSegs)"; in1="$(_snmp InSegs)"
+    for k in $exts; do v="$(_tcpext "$k")"; E1[$k]="${v:-0}"; done
+    qd1="$(_tcq "$IFACE" dropped)"; qo1="$(_tcq "$IFACE" overlimits)"; qr1="$(_tcq "$IFACE" requeues)"
+    rx1="$(_softirq NET_RX)"; tx1="$(_softirq NET_TX)"
+    command -v ethtool >/dev/null 2>&1 && eth1s="$(ethtool -S "$IFACE" 2>/dev/null)"
+    sockets="$(ss -tin state established 2>/dev/null)" || sockets=""
     dout=$(( ${out1:-0} - ${out0:-0} )); drtx=$(( ${rtx1:-0} - ${rtx0:-0} )); din=$(( ${in1:-0} - ${in0:-0} ))
 
     title "1) Retrans rate (за ${win}s)"
@@ -1106,7 +1284,7 @@ retrans_deep() {
 
     title "2) Тип retrans (Δ за ${win}s — что доминирует)"
     for k in $exts; do
-        v="$(_tcpext "$k")"; v="${v:-0}"; d=$(( v - ${E0[$k]:-0} ))
+        d=$(( E1[$k] - E0[$k] ))
         [[ "$d" -gt 0 ]] && printf "   %-28s +%d\n" "$k" "$d"
     done
     cat <<'I'
@@ -1119,10 +1297,10 @@ I
 
     title "3) Хвост по сокетам (top retrans)"
     if command -v ss >/dev/null 2>&1; then
-        ss -tin state established 2>/dev/null \
+        printf '%s\n' "$sockets" \
           | awk '/retrans:/{ if(match($0,/retrans:[0-9]+\/[0-9]+/)){ s=substr($0,RSTART,RLENGTH); split(s,p,"/"); if(p[2]+0>0) print p[2] } }' \
           | sort -rn | head -8 | awk '{printf "   retrans=%s\n",$1}'
-        ss -tin state established 2>/dev/null | grep -oE 'retrans:[0-9]+/[0-9]+' | awk -F/ '{print $2}' \
+        printf '%s\n' "$sockets" | grep -oE 'retrans:[0-9]+/[0-9]+' | awk -F/ '{print $2}' \
           | awk '{t++; if($1==0)b["0"]++; else if($1<5)b["1-4"]++; else if($1<20)b["5-19"]++; else if($1<100)b["20-99"]++; else b["100+"]++}
                  END{ if(t){printf "   распределение по %d сокетам → ",t; for(x in b) printf "%s:%d  ",x,b[x]; print ""} }'
     else warn "ss недоступен"; fi
@@ -1130,23 +1308,19 @@ I
     title "4) Congestion control на проводе"
     info "настройка: cc=$(val net.ipv4.tcp_congestion_control)  qdisc=$(val net.core.default_qdisc)"
     if command -v ss >/dev/null 2>&1; then
-        local ccdist; ccdist="$(ss -tin state established 2>/dev/null | grep -oE ' (bbr|cubic|reno|htcp|vegas|dctcp) ' | sort | uniq -c | sort -rn | awk '{printf "%s:%s  ",$2,$1}')"
+        local ccdist; ccdist="$(printf '%s\n' "$sockets" | grep -oE ' (bbr|cubic|reno|htcp|vegas|dctcp) ' | sort | uniq -c | sort -rn | awk '{printf "%s:%s  ",$2,$1}')"
         [[ -n "$ccdist" ]] && info "на сокетах: $ccdist" || info "на сокетах: (нет ESTAB или старый ss)"
         # счёт, а не grep -q: на тысячах сокетов grep -q закрывал пайп раньше ss → SIGPIPE →
         # под pipefail условие было ложным ВСЕГДА, и предупреждение не срабатывало никогда
-        if [[ "$(ss -tin state established 2>/dev/null | grep -cE ' cubic ')" -gt 0 ]] && [[ "$(val net.ipv4.tcp_congestion_control)" == "bbr" ]]; then
+        if [[ "$(printf '%s\n' "$sockets" | grep -cE ' cubic ')" -gt 0 ]] && [[ "$(val net.ipv4.tcp_congestion_control)" == "bbr" ]]; then
             warn "часть сокетов на cubic при cc=bbr — это коннекты ДО смены CC (или приложение задаёт своё)"
         fi
     fi
 
     title "5) Дропы TX-тракта (Δ за ${win}s)"
-    local qd1 qo1 qr1 rx1 tx1
-    qd1="$(_tcq "$IFACE" dropped)"; qo1="$(_tcq "$IFACE" overlimits)"; qr1="$(_tcq "$IFACE" requeues)"
     printf "   qdisc: dropped +%s  overlimits +%s  requeues +%s\n" "$(( ${qd1:-0}-${qd0:-0} ))" "$(( ${qo1:-0}-${qo0:-0} ))" "$(( ${qr1:-0}-${qr0:-0} ))"
-    rx1="$(_softirq NET_RX)"; tx1="$(_softirq NET_TX)"
     printf "   softirq: NET_RX +%s  NET_TX +%s\n" "$(( ${rx1:-0}-${rx0:-0} ))" "$(( ${tx1:-0}-${tx0:-0} ))"
     if [[ -n "$eth0s" ]]; then
-        local eth1s; eth1s="$(ethtool -S "$IFACE" 2>/dev/null)"
         awk 'NR==FNR{a[$1]=$2;next}{if($2+0>a[$1]+0 && (($1) in a)) printf "   nic: %-30s +%d\n",$1,$2-a[$1]}' \
             <(printf '%s\n' "$eth0s") <(printf '%s\n' "$eth1s") \
           | grep -iE 'drop|err|miss|fifo|nobuf|over' | head -8
@@ -1161,7 +1335,7 @@ I
     info "sack=$(val net.ipv4.tcp_sack) dsack=$(val net.ipv4.tcp_dsack) ts=$(val net.ipv4.tcp_timestamps) frto=$(val net.ipv4.tcp_frto) recovery=$(val net.ipv4.tcp_recovery)"
     local msnd mtup collapsed
     msnd="$(val net.ipv4.tcp_min_snd_mss)"; mtup="$(val net.ipv4.tcp_mtu_probing)"
-    collapsed="$(ss -tin 2>/dev/null | grep -oE '[[:space:]]mss:[0-9]+' | awk -F: '$2>0 && $2<256{c++}END{print c+0}')"
+    collapsed="$(printf '%s\n' "$sockets" | grep -oE '[[:space:]]mss:[0-9]+' | awk -F: '$2>0 && $2<256{c++}END{print c+0}')"
     info "min_snd_mss=${msnd:-?} mtu_probing=${mtup:-?} collapsed_sockets=${collapsed:-0}"
 
     title "Вердикт"
@@ -1245,9 +1419,16 @@ CC="$(val net.ipv4.tcp_congestion_control)"
 AVAIL="$(val net.ipv4.tcp_available_congestion_control)"
 [[ "$CC" == "bbr" ]] && pass "congestion_control = bbr$([[ "${KREL,,}" == *xanmod* ]] && echo ' (BBRv3)')" \
                      || wrn "congestion_control = ${CC:-?} (ожидалось bbr). Доступно: ${AVAIL:-?}"
+NIC="$(default_iface)"
 QD="$(val net.core.default_qdisc)"
-[[ "$QD" == "fq" || "$QD" == "fq_codel" || "$QD" == "cake" ]] && pass "default_qdisc = $QD" \
-                     || wrn "default_qdisc = ${QD:-?} (для BBR-пейсинга лучше fq)"
+QD_LIVE="$(qdisc_live "$NIC")"
+if [[ -n "$QD_LIVE" && "$QD_LIVE" != "$QD" && -n "$QD" ]]; then
+    wrn "default_qdisc = $QD, а на $NIC сейчас $QD_LIVE — встанет после ребута или ре-рана optimize"
+elif [[ "$QD" == fq || "$QD" == fq_codel || "$QD" == cake ]]; then
+    pass "default_qdisc = $QD${QD_LIVE:+ (на $NIC сейчас $QD_LIVE)}"
+else
+    wrn "default_qdisc = ${QD:-?} (для BBR-пейсинга лучше fq)${QD_LIVE:+, на $NIC сейчас $QD_LIVE}"
+fi
 if [[ "$(arch)" == "x86_64" ]]; then
     LVL="$(cpu_psabi_level)"
     info "CPU psABI: поддерживает до x86-64-v${LVL} (выбор сборки XanMod)"
@@ -1264,6 +1445,9 @@ if RR="$(reboot_required_pkgs)"; then
     else
         wrn "система ждёт перезагрузки (/run/reboot-required${RR_PK:+: $RR_PK})"
     fi
+fi
+if DPKG_BROKEN="$(dpkg_audit_packages)" && [[ -n "$DPKG_BROKEN" ]]; then
+    wrn "пакеты в сломанном состоянии: $(awk 'NR<=5' <<<"$DPKG_BROKEN" | paste -sd' ' -) — TERM=xterm dpkg --configure -a"
 fi
 # Реальность поверх sysctl: сколько живых TCP-сокетов реально на BBR + доля ретрансмитов.
 BBRN="$(ss -tin 2>/dev/null | grep -c bbr || true)"
@@ -1283,7 +1467,13 @@ title "Sysctl"
 chk() { # chk key min "human"
     local k="$1" want="$2" cur; cur="$(val "$k")"
     if [[ -z "$cur" ]]; then wrn "$k не задан"; return; fi
-    if [[ "$cur" -ge "$want" ]] 2>/dev/null; then pass "$k = $cur"; else wrn "$k = $cur (рекоменд. ≥ $want)"; fi
+    # Большой file-max упирается в границу signed long, а sysctl может вернуть и
+    # unsigned максимум. Пороги здесь малы, для сравнения хватает чисел awk.
+    if awk -v want="$want" '/^-?[0-9]+$/ && $0+0>=want { ok=1 } END { exit !ok }' <<<"$cur"; then
+        pass "$k = $cur"
+    else
+        wrn "$k = $cur (рекоменд. ≥ $want)"
+    fi
 }
 # Порог буферов — от RAM-tier, как ставит optimize: tier1 (≤1.2G) получает 16M, и
 # фиксированный порог 32M давал ложный ▲ на каждой маленькой ноде. rmem_default — буфер
@@ -1336,14 +1526,22 @@ fi
 # Разбивка дропов (если есть conntrack-tools): early_drop=давление по памяти,
 # insert_failed=хеш-коллизии, drop=таблица переполнена. Decimal — mawk-safe.
 if command -v conntrack >/dev/null 2>&1; then
-    read -r CT_IF CT_DR CT_ED < <(conntrack -S 2>/dev/null | awk '
+    # awk выводит нули даже после отказа conntrack. Проверяем код всего пайпа,
+    # иначе аудит без прав ошибочно объявлял, что дропов нет.
+    if CT_STATS="$(conntrack -S 2>/dev/null | awk '
         {for(i=1;i<=NF;i++){split($i,kv,"="); if(kv[1]=="insert_failed")f+=kv[2]; else if(kv[1]=="drop")d+=kv[2]; else if(kv[1]=="early_drop")e+=kv[2]}}
-        END{printf "%d %d %d", f+0, d+0, e+0}')
-    if [[ "$(( ${CT_IF:-0} + ${CT_DR:-0} + ${CT_ED:-0} ))" -gt 0 ]]; then
-        wrn "conntrack дропы: insert_failed=${CT_IF:-0} drop=${CT_DR:-0} early_drop=${CT_ED:-0} (early_drop=память, insert_failed=хеш, drop=таблица полна)"
+        END{printf "%d %d %d", f+0, d+0, e+0}')"; then
+        read -r CT_IF CT_DR CT_ED <<<"$CT_STATS"
+        if (( CT_IF + CT_DR + CT_ED > 0 )); then
+            wrn "conntrack дропы: insert_failed=$CT_IF drop=$CT_DR early_drop=$CT_ED (early_drop=память, insert_failed=хеш, drop=таблица полна)"
+        else
+            pass "conntrack без дропов (insert_failed/drop/early_drop = 0)"
+        fi
     else
-        pass "conntrack без дропов (insert_failed/drop/early_drop = 0)"
+        info "дропы conntrack: не измерено"
     fi
+else
+    info "дропы conntrack: не измерено"
 fi
 
 # ─── MSS (анти-коллапс) ──────────────────────────────────────────────────────
@@ -1379,9 +1577,8 @@ fi
 
 # ─── NIC / RPS ───────────────────────────────────────────────────────────────
 title "Сетевая карта"
-NIC="$(default_iface || true)"
 if [[ -n "$NIC" ]]; then
-    DRV="$(ethtool -i "$NIC" 2>/dev/null | awk '/^driver:/{print $2}')"
+    DRV="$(nic_driver "$NIC")"
     info "NIC: $NIC   driver: ${DRV:-?}   txqueuelen: $(cat /sys/class/net/$NIC/tx_queue_len 2>/dev/null || echo '?')"
     RXQ=$(ls -d /sys/class/net/"$NIC"/queues/rx-* 2>/dev/null | wc -l | tr -d " ")
     RPS_ON=0
@@ -1400,9 +1597,12 @@ if [[ -n "$NIC" ]]; then
     else
         [[ "$CORES" -gt 1 ]] && wrn "RPS выключен — на $CORES ядрах приём может висеть на cpu0" || info "1 ядро — RPS не нужен"
     fi
-    if command -v ethtool >/dev/null; then
-        OFF="$(ethtool -k "$NIC" 2>/dev/null | awk '/generic-receive-offload:|tcp-segmentation-offload:|generic-segmentation-offload:/{print $1$2}' | tr '\n' ' ')"
-        [[ -n "$OFF" ]] && info "offloads: $OFF"
+    OFF="$(nic_offloads "$NIC")"
+    [[ -z "$OFF" ]] || info "offloads: $(paste -sd' ' <<<"$OFF")"
+    # На r8169 включение TSO приводило к зависаниям TX после optimize.
+    # Видимый флаг важен и тогда, когда watchdog ещё не успел сработать.
+    if [[ "$DRV" == r8169 && "$(nic_tso <<<"$OFF")" == on ]]; then
+        wrn "Realtek r8169 с включённым TSO — известная причина зависаний; ре-ран optimize (v4.4) выключит"
     fi
     # RX/TX drops/errors (накопительно с загрузки) — индикатор качества линка/ring-буфера
     read -r RXE RXD TXE TXD < <(ip -s link show dev "$NIC" 2>/dev/null | awk '
@@ -1432,6 +1632,13 @@ if [[ -n "$NIC" ]]; then
 else
     wrn "Основной интерфейс не определён"
 fi
+while IFS= read -r FW_MISSING; do
+    [[ -n "$FW_MISSING" ]] || continue
+    case "$FW_MISSING" in
+        *rtl_nic/*) info "не загружена прошивка $FW_MISSING (Debian: пакет firmware-realtek, компонент non-free-firmware)" ;;
+        *) info "не загружена сетевая прошивка $FW_MISSING" ;;
+    esac
+done < <(nic_firmware_missing)
 # softnet: dropped — пакет не влез в backlog (netdev_max_backlog), time_squeeze — softirq
 # исчерпал бюджет и отложил приём. Оба с загрузки — смотрим прирост к прошлому запуску.
 if [[ -r /proc/net/softnet_stat ]]; then
@@ -1483,12 +1690,18 @@ systemctl is-active --quiet irqbalance 2>/dev/null && pass "irqbalance акти�
 # ─── Firewall / защита ───────────────────────────────────────────────────────
 title "Firewall и защита"
 FW_MODE_INST="$(awk -F= '/^fw_mode=/{print $2}' "$STATE_DIR/protect.installed" 2>/dev/null)"
+chain_load
+FW_POLICY_NOW="$(input_policy)"
 if nft -t list table inet na_filter >/dev/null 2>&1; then
-    if [[ "$FW_MODE_INST" == "open" ]]; then
-        pass "nftables na_filter активна (FW_MODE=open: лимиты/баны есть, не перечисленные порты открыты)"
-    else
-        pass "nftables na_filter активна (policy drop на input)"
-    fi
+    case "$FW_POLICY_NOW" in
+        drop)   pass "nftables na_filter активна (policy drop на input)" ;;
+        accept) pass "nftables na_filter активна (policy accept на input)" ;;
+        *)      info "nftables na_filter активна, политика input: не измерено" ;;
+    esac
+    case "$FW_MODE_INST:$FW_POLICY_NOW" in
+        strict:accept|open:drop|skip:accept|skip:drop)
+            wrn "живая policy $FW_POLICY_NOW на input расходится с fw_mode=$FW_MODE_INST в protect.installed" ;;
+    esac
     # Считаем АДРЕСА, а не строки вывода nft: `flags dynamic,timeout` в заголовке
     # матчился всегда (пустой набор = «1»), а на непустом `timeout\|expires` давал +2 к
     # элементу. Вечная фантомная единица приучала считать строку шумом — и настоящий
@@ -1523,55 +1736,75 @@ if nft -t list table inet na_filter >/dev/null 2>&1; then
     # Наборы na_fleet_* / na_nodeport_wl_* здесь ни при чём — у них свой жизненный цикл.
     NFT_FILE="$CONF_DIR/na_filter.nft"
     # сверки — покрытием, а не текстом: живой набор склеен auto-merge (см. wl_uncovered)
-    LIVE_WL="$(wl_set_elems whitelist_v4 | sed -E 's#/32$##' | sort -u)"
-    if [[ -r "$NFT_FILE" ]]; then
-        FILE_WL="$(awk '/set whitelist_v4/,/}/' "$NFT_FILE" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?' | sed -E 's#/32$##' | sort -u)"
-        DRIFT_L="$(wl_uncovered "$LIVE_WL" "$FILE_WL")"
-        DRIFT="$(printf '%s\n' "$DRIFT_L" | grep -c .)"; [[ "$DRIFT" =~ ^[0-9]+$ ]] || DRIFT=0
-        if [[ "$DRIFT" -gt 0 ]]; then
-            wrn "в живом whitelist_v4 на $DRIFT адрес(ов) больше, чем в $NFT_FILE — они пропадут при ребуте: $(printf '%s\n' "$DRIFT_L" | paste -sd' ' -)"
-        else
-            pass "whitelist в файле и в памяти совпадают (переживёт ребут)"
+    for _fam in 4 6; do
+        _set="whitelist_v$_fam"
+        LIVE_WL="$(wl_live "$_set")"
+        if [[ -r "$NFT_FILE" ]]; then
+            FILE_WL="$(wl_file "$_set" "$NFT_FILE")"
+            DRIFT_L="$(wl_uncovered "$LIVE_WL" "$FILE_WL")"
+            DRIFT="$(awk 'NF { n++ } END {print n+0}' <<<"$DRIFT_L")"
+            FBACK="$(wl_uncovered "$FILE_WL" "$LIVE_WL" | paste -sd' ' -)"
+            WL_RANGE=0
+            if [[ "$_fam" == 6 && "$LIVE_WL$FILE_WL" == *-* ]]; then
+                WL_RANGE=1
+                info "whitelist_v6 и $NFT_FILE: не сверено (диапазон IPv6 после auto-merge)"
+            fi
+            if [[ "$DRIFT" -gt 0 ]]; then
+                wrn "в живом $_set на $DRIFT адрес(ов) больше, чем в $NFT_FILE — они пропадут при ребуте: $(printf '%s\n' "$DRIFT_L" | paste -sd' ' -)"
+            elif [[ "$WL_RANGE" == 0 && -n "$LIVE_WL$FILE_WL" && -z "$FBACK" ]]; then
+                pass "whitelist в файле и в памяти совпадают (переживёт ребут)"
+            fi
+            # обратная сторона: в файле есть, в памяти нет — удалён руками на ходу; вернётся
+            # после ребута или перезапуска na-firewall (расхождение, а не авария)
+            [[ -n "$FBACK" ]] && info "в $NFT_FILE, но не в живом $_set: $FBACK (вернутся после ребута или systemctl reload-or-restart na-firewall)"
         fi
-        # обратная сторона: в файле есть, в памяти нет — удалён руками на ходу; вернётся
-        # после ребута или reload na-firewall (расхождение, а не авария)
-        FBACK="$(wl_uncovered "$FILE_WL" "$LIVE_WL" | paste -sd' ' -)"
-        [[ -n "$FBACK" ]] && info "в $NFT_FILE, но не в живом whitelist_v4: $FBACK (вернутся после ребута/reload na-firewall)"
-    fi
-    if [[ -f "$CONF_DIR/protect.conf" ]]; then
-        # conf пишется идиомой `: "${WHITELIST:=…}"` — наивный `^WHITELIST=` не матчит
-        CONF_WL="$(conf_val "$CONF_DIR/protect.conf" WHITELIST \
-                   | tr ',' '\n' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?' | sed -E 's#/32$##' | sort -u)"
-        CDRIFT_L="$(wl_uncovered "$LIVE_WL" "$CONF_WL")"
-        CDRIFT="$(printf '%s\n' "$CDRIFT_L" | grep -c .)"; [[ "$CDRIFT" =~ ^[0-9]+$ ]] || CDRIFT=0
-        if [[ "$CDRIFT" -gt 0 ]]; then
-            SSH_IP_NOW="$(ssh_client_ip || true)"
-            CD_NOTE=""
-            [[ -n "$SSH_IP_NOW" ]] && printf '%s\n' "$CDRIFT_L" | grep -qxF "$SSH_IP_NOW" \
-                && CD_NOTE=" (среди них $SSH_IP_NOW — это IP текущей сессии)"
-            wrn "whitelist НЕ переживёт ре-ран protect: в WHITELIST= из protect.conf нет $CDRIFT адрес(ов) — $(printf '%s\n' "$CDRIFT_L" | paste -sd' ' -)$CD_NOTE. Добавлены транзитно (SSH-IP при прогоне protect) или руками; при ре-ране из другой сессии исчезнут. Закрепить: WHITELIST=…,$(printf '%s\n' "$CDRIFT_L" | head -1) ре-ран protect"
-        else
-            pass "whitelist ⊆ WHITELIST= в protect.conf (переживёт ре-ран protect)"
+        if [[ -f "$CONF_DIR/protect.conf" ]]; then
+            # conf пишется идиомой `: "${WHITELIST:=…}"` — наивный `^WHITELIST=` не матчит
+            CONF_WL="$(wl_config "$_fam")"
+            CDRIFT_L="$(wl_uncovered "$LIVE_WL" "$CONF_WL")"
+            CDRIFT="$(awk 'NF { n++ } END {print n+0}' <<<"$CDRIFT_L")"
+            WL_RANGE=0
+            if [[ "$_fam" == 6 && "$LIVE_WL$CONF_WL" == *-* ]]; then
+                WL_RANGE=1
+                info "whitelist_v6 и protect.conf: не сверено (диапазон IPv6 после auto-merge)"
+            fi
+            if [[ "$CDRIFT" -gt 0 ]]; then
+                SSH_IP_NOW="$(ssh_client_ip || true)"
+                _ssh_norm="$(v6_full "$SSH_IP_NOW")"
+                CD_NOTE=""
+                [[ -n "$SSH_IP_NOW" ]] && printf '%s\n' "$CDRIFT_L" | grep -qxF "$_ssh_norm" \
+                    && CD_NOTE=" (среди них $SSH_IP_NOW — это IP текущей сессии)"
+                wrn "whitelist НЕ переживёт ре-ран protect: в WHITELIST= из protect.conf нет $CDRIFT адрес(ов) — $(printf '%s\n' "$CDRIFT_L" | paste -sd' ' -)$CD_NOTE. Добавлены транзитно (SSH-IP при прогоне protect) или руками; при ре-ране из другой сессии исчезнут. Закрепить: WHITELIST=…,$(printf '%s\n' "$CDRIFT_L" | head -1) ре-ран protect"
+            elif [[ "$WL_RANGE" == 0 && -n "$LIVE_WL$CONF_WL" ]]; then
+                pass "whitelist ⊆ WHITELIST= в protect.conf (переживёт ре-ран protect)"
+            fi
+            # обратная сторона: в conf есть, в памяти нет — кто-то удалил элемент руками,
+            # ре-ран protect вернёт его (не авария, но расхождение стоит знать)
+            CBACK="$(wl_uncovered "$CONF_WL" "$LIVE_WL" | paste -sd' ' -)"
+            [[ -n "$CBACK" ]] && info "в WHITELIST= из protect.conf, но не в живом $_set: $CBACK (вернутся ре-раном protect)"
         fi
-        # обратная сторона: в conf есть, в памяти нет — кто-то удалил элемент руками,
-        # ре-ран protect вернёт его (не авария, но расхождение стоит знать)
-        CBACK="$(wl_uncovered "$CONF_WL" "$LIVE_WL" | paste -sd' ' -)"
-        [[ -n "$CBACK" ]] && info "в WHITELIST= из protect.conf, но не в живом whitelist_v4: $CBACK (вернутся ре-раном protect)"
-    fi
-    # 4-й слой — ЭФФЕКТИВНЫЙ allowlist CrowdSec (все s02-enrich/*.yaml с whitelist:).
-    # Bouncer CrowdSec стоит РАНЬШЕ na_filter (priority -10): адрес из whitelist na_filter,
-    # которого нет в allowlist CrowdSec, всё равно может быть забанен (аудит флота: адрес
-    # hub'а управления был в whitelist, но не в allowlist CrowdSec).
+    done
+    unset _fam _set _ssh_norm
+    # Bouncer CrowdSec стоит раньше na_filter (priority -10). Собственный whitelist
+    # na_filter не спасает адрес, который уже попал под решение CrowdSec.
     if command -v cscli >/dev/null 2>&1 || [[ -d /etc/crowdsec/parsers ]]; then
-        CS_AL="$(cs_allowlist)"
-        WL_ALL="$( { wl_set_elems whitelist_v4; wl_set_elems whitelist_v6; } \
-                   | sed -E 's#/32$##; s#/128$##' | sort -u)"
+        CS_PARSER="$(cs_parser_allowlist)"; CS_NATIVE="$(cs_native_allowlist)"
+        CS_AL="$CS_PARSER"$'\n'"$CS_NATIVE"
+        WL_ALL="$(wl_live whitelist_v4; wl_live whitelist_v6)"
         CS_MISS="$(wl_uncovered "$WL_ALL" "$CS_AL" | paste -sd' ' -)"
+        # Парсер исключает события при локальном анализе, но CAPI приносит готовые
+        # решения. При scope all это различие затрагивает и сервисные порты.
+        if [[ "$(cs_live_scope || mark_val crowdsec_scope)" == all && -n "$CS_PARSER" ]]; then
+            CS_NO_NATIVE="$(wl_uncovered "$WL_ALL" "$CS_NATIVE")"
+            CS_PARSER_ONLY="$(comm -23 <(sort -u <<<"$CS_NO_NATIVE" | awk 'NF') \
+                <(wl_uncovered "$CS_NO_NATIVE" "$CS_PARSER" | sort -u) | paste -sd' ' -)"
+            [[ -z "$CS_PARSER_ONLY" ]] || info "whitelist прикрыт только парсером CrowdSec: $CS_PARSER_ONLY — решения CAPI действуют на все порты"
+        fi
         CS_EXTRA=""
         while IFS= read -r _w; do
             [[ -n "$_w" ]] || continue
             # хабовый whitelists.yaml прикрывает приватные сети — это не дрейф
-            case "$_w" in 127.*|::1|10.0.0.0/8|172.16.0.0/12|192.168.0.0/16|fe80::/10|fc00::/7) continue;; esac
+            case "$_w" in 127.*|0000:0000:0000:0000:0000:0000:0000:0001|10.0.0.0/8|172.16.0.0/12|192.168.0.0/16|fe80:0000:0000:0000:0000:0000:0000:0000/10|fc00:0000:0000:0000:0000:0000:0000:0000/7) continue;; esac
             CS_EXTRA+="${CS_EXTRA:+ }$_w"
         done < <(wl_uncovered "$CS_AL" "$WL_ALL")
         unset _w
@@ -1580,10 +1813,12 @@ if nft -t list table inet na_filter >/dev/null 2>&1; then
         elif [[ -n "$CS_MISS" ]]; then
             # без bouncer'а решения CrowdSec ничего не режут — расхождение, но не угроза
             info "whitelist na_filter не прикрыт в CrowdSec: $CS_MISS (bouncer'а nft нет — сейчас это не режет)"
+        elif awk '/:/ && /-/ {f=1} END{exit !f}' <<<"$WL_ALL"; then
+            info "whitelist_v6 и allowlist CrowdSec: не сверено (диапазон IPv6 после auto-merge)"
         elif [[ -n "$WL_ALL" ]]; then
             pass "whitelist na_filter целиком прикрыт allowlist CrowdSec"
         fi
-        [[ -n "$CS_EXTRA" ]] && info "в allowlist CrowdSec, но не в whitelist na_filter: $CS_EXTRA (CrowdSec их не тронет, а autoban na_filter — может)"
+        [[ -n "$CS_EXTRA" ]] && info "в allowlist CrowdSec, но не в whitelist na_filter: $CS_EXTRA (они могут попасть под autoban na_filter)"
     fi
     # Датчик per-IP потолка. Считаем ТОТ ЖЕ срез, что режет правило `ct count`: только
     # входящие established на порты из tcp_ports=, без loopback и вайтлиста. v4.0 брал
@@ -1599,8 +1834,9 @@ if nft -t list table inet na_filter >/dev/null 2>&1; then
         if [[ -z "${TCPP_INST:-}" ]]; then
             info "per-IP лимит $CLIM есть, но список портов правила неизвестен (ни в правилах, ни в protect.conf/маркере) — датчик пропущен"
         else
-            MAXIP="$(conn_per_ip_max "$TCPP_INST")"; [[ "$MAXIP" =~ ^[0-9]+$ ]] || MAXIP=0
-            if [[ "$MAXIP" -ge $((CLIM*80/100)) ]]; then
+            if ! MAXIP="$(conn_per_ip_max "$TCPP_INST")"; then
+                info "макс. входящих конн. с одного IP: не измерено"
+            elif [[ "$MAXIP" -ge $((CLIM*80/100)) ]]; then
                 wrn "макс. входящих конн. с одного IP = $MAXIP при CONN_LIMIT=$CLIM (≥80%, порты $TCPP_INST) — за CGNAT возможны дропы, подними CONN_LIMIT"
             else
                 pass "макс. входящих конн. с одного IP = $MAXIP / CONN_LIMIT $CLIM (порты $TCPP_INST, без loopback и вайтлиста — запас есть)"
@@ -1631,7 +1867,7 @@ if nft -t list table inet na_filter >/dev/null 2>&1; then
     done < <(dynset_fill 2>/dev/null)
     if [[ "$DS_N" -gt 0 ]]; then
         if [[ "$DS_CMAX" -ge 80 ]]; then
-            bad "наборы-лимитеры без timeout (правила ≤4.1.2) заполнены до ${DS_CMAX}%: $DS_CMAXN — на 100% новые клиенты на порт отсекаются. Ре-ран protect (4.1.3+); пожарно: systemctl reload na-firewall (сбросит и баны)"
+            bad "наборы-лимитеры без timeout (правила ≤4.1.2) заполнены до ${DS_CMAX}%: $DS_CMAXN — на 100% новые клиенты на порт отсекаются. Ре-ран protect (4.1.3+); пожарно: systemctl reload-or-restart na-firewall (сбросит и баны)"
         fi
         if [[ "$DS_PMAX" -ge 80 ]]; then
             wrn "анти-скан без timeout (правила ≤4.1.2) заполнен до ${DS_PMAX}%: $DS_PMAXN — на 100% новые сканеры не попадают ни в suspect, ни в бан (клиентов не режет). Ре-ран protect (4.1.3+)"
@@ -1686,8 +1922,11 @@ if nft -t list table inet na_filter >/dev/null 2>&1; then
         [[ "$BL4" -gt 0 ]] && pass "threat-блоклисты: v4=$BL4 записей (na-blocklist-update)" \
             || wrn "blocklist_v4 пуст — фиды не подтянулись? journalctl -t na-blocklist"
         if [[ -f "$STATE_DIR/blocklist.last" ]]; then
-            _bls="$(cat "$STATE_DIR/blocklist.last" 2>/dev/null)"
-            [[ "$_bls" =~ ^[0-9]+$ ]] && info "последнее обновление блоклистов: $(( ($(date +%s) - _bls)/3600 ))ч назад"
+            if _bls="$(mark_age blocklist "$(date +%s)")"; then
+                info "последнее обновление блоклистов: $(( _bls/3600 ))ч назад"
+            else
+                info "последнее обновление блоклистов: не измерено"
+            fi
         fi
     fi
     if nft list set inet na_filter na_fleet_v4 >/dev/null 2>&1; then
@@ -1697,9 +1936,7 @@ if nft -t list table inet na_filter >/dev/null 2>&1; then
         # свежесть: fail-safe last-known-good нем — протухший токен/сменившийся API
         # панели молча заморозил бы сет. Ругаемся, если синка не было > 3× интервала.
         if [[ -f "$STATE_DIR/fleet-sync.last" ]]; then
-            _fls="$(cat "$STATE_DIR/fleet-sync.last" 2>/dev/null)"
-            if [[ "$_fls" =~ ^[0-9]+$ ]]; then
-                _age=$(( $(date +%s) - _fls ))
+            if _age="$(mark_age fleet-sync "$(date +%s)")"; then
                 # интервал: сперва из самого таймера (ground truth), затем из protect.conf.
                 # ВАЖНО: conf пишется идиомой `: "${KEY:=value}"`, поэтому наивный
                 # парс `^FLEET_SYNC_INTERVAL=` не матчил НИКОГДА — интервал молча
@@ -1712,6 +1949,8 @@ if nft -t list table inet na_filter >/dev/null 2>&1; then
                 else
                     info "последний fleet-sync: $((_age/60)) мин назад (свежо)"
                 fi
+            else
+                info "последний fleet-sync: не измерено"
             fi
         else
             info "штампа fleet-sync ещё нет (первый синк не завершился успешно)"
@@ -1726,8 +1965,17 @@ fi
 if nft list table inet na_ctguard >/dev/null 2>&1; then
     ENF=$(awk -F= '/^NA_CTG_ENFORCE/{print $2}' /etc/node-accelerator/ctguard.conf 2>/dev/null)
     PH4="$(nft_set_count inet na_ctguard phantom_v4)"; [[ "$PH4" =~ ^[0-9]+$ ]] || PH4=0
-    [[ "${ENF:-0}" == 1 ]] && pass "ctguard ENFORCE активен (фантомов в блоке: $PH4)" \
-        || info "ctguard в observe-режиме (только лог; NA_CTG_ENFORCE=1 для эвикта)"
+    PH6="$(nft_set_count inet na_ctguard phantom_v6)"; [[ "$PH6" =~ ^[0-9]+$ ]] || PH6=0
+    # Правила переживают остановку таймера и переключение режима. Старый бан
+    # продолжает действовать даже в observe, пока набор не очищен.
+    systemctl is-active --quiet na-ctguard.timer 2>/dev/null || wrn "na-ctguard.timer не active — фантомы не снимаются"
+    if [[ "${ENF:-0}" == 1 ]]; then
+        pass "ctguard ENFORCE активен (фантомов в блоке: $(( PH4 + PH6 )))"
+    elif (( PH4 + PH6 > 0 )); then
+        wrn "ctguard в observe-режиме, но остались действующие блокировки: v4=$PH4 v6=$PH6"
+    else
+        info "ctguard в observe-режиме (только лог; NA_CTG_ENFORCE=1 для эвикта)"
+    fi
 fi
 # synproxy degraded-маркер
 if [[ -f "$STATE_DIR/.synproxy-degraded" ]]; then
@@ -1735,19 +1983,16 @@ if [[ -f "$STATE_DIR/.synproxy-degraded" ]]; then
 fi
 # Взведённый сейфти-таймер: protect в неинтерактиве оставляет na-fw-safety активным.
 # Если не снять — na_filter САМОУДАЛИТСЯ через SAFETY_DELAY. Ловим это громко.
-if systemctl is-active --quiet na-fw-safety.timer 2>/dev/null \
-   || { [[ -f "$STATE_DIR/na-fw-safety.pid" ]] && kill -0 "$(cat "$STATE_DIR/na-fw-safety.pid" 2>/dev/null)" 2>/dev/null; } \
-   || { [[ -f /tmp/na-fw-safety.pid ]] && kill -0 "$(cat /tmp/na-fw-safety.pid 2>/dev/null)" 2>/dev/null; }; then
+if safety_armed; then
     bad "ВЗВЕДЁН сейфти-таймер na-fw-safety — na_filter СКОРО САМОУДАЛИТСЯ! Сними после проверки доступа: systemctl stop na-fw-safety.timer"
 fi
 # Сейфти УЖЕ сработал: таблица снята И автозагрузка правил выключена (иначе локаут-руллсет
 # вернулся бы после ребута уже без подстраховки). Значит защиты сейчас нет — это не шум.
 if [[ -f "$STATE_DIR/safety-fired.last" ]]; then
-    _sfd="$(cat "$STATE_DIR/safety-fired.last" 2>/dev/null)"
-    if [[ "$_sfd" =~ ^[0-9]+$ ]]; then
-        bad "СЕЙФТИ СРАБАТЫВАЛ $(( ($(date +%s) - _sfd)/60 )) мин назад: na_filter снята, автозагрузка выключена — защиты НЕТ. Проверь SSH_PORT/WHITELIST и прогони protect заново."
+    if _sfd="$(mark_age safety-fired "$(date +%s)")"; then
+        bad "СЕЙФТИ СРАБАТЫВАЛ $(( _sfd/60 )) мин назад: na_filter снята, автозагрузка выключена — защиты НЕТ. Проверь SSH_PORT/WHITELIST и прогони protect заново."
     else
-        bad "СЕЙФТИ СРАБАТЫВАЛ: защиты нет до повторного прогона protect"
+        info "время срабатывания сейфти: не измерено"
     fi
 fi
 # Таблица есть, а автозагрузки нет → после ребута нода останется без правил.
@@ -1768,22 +2013,24 @@ if [[ -n "$NFTS_ST" ]] && grep -qE '^[[:space:]]*flush[[:space:]]+ruleset' /etc/
 fi
 # Порты, опубликованные через DNAT (Docker -p, ручные relay), идут хуком forward мимо
 # input-цепочки na_filter: strict их не закрывает, autoban/блоклисты/лимиты не действуют.
-# protect v4.2 умеет их стеречь (dnat_guard=1 в маркере).
+# protect v4.2 умеет их стеречь, если в живом forward остался переход в dnat_guard.
 DNAT_P="$(dnat_ports)"
 if [[ -n "$DNAT_P" ]]; then
-    if [[ "$(mark_val dnat_guard)" == 1 ]]; then
+    if [[ "$(dnat_guard_live)" == 1 ]]; then
         info "опубликованы через DNAT: $DNAT_P — под защитой na_filter (dnat_guard=1)"
-    elif nft -t list table inet na_filter >/dev/null 2>&1; then
-        wrn "опубликованы через DNAT мимо na_filter: $DNAT_P — трафик идёт хуком forward: strict их не закрывает, autoban/блоклисты/лимиты не действуют (protect v4.2 — dnat_guard)"
     else
-        info "опубликованы через DNAT: $DNAT_P"
+        wrn "опубликованы через DNAT мимо na_filter: $DNAT_P — переход в dnat_guard в живом forward не найден (protect v4.2 — dnat_guard)"
     fi
 fi
 # Публичные слушатели вне разрешённых портов и разрешённые порты без слушателя. При strict
 # первые отрезаны (сервис доступен только из whitelist/флота — на флоте так «молчал»
 # агент мониторинга, а его опросы копились в логе как скан); вне strict — открыты миру.
 FW_TCP_OK="$(fw_ports tcp)"; FW_UDP_OK="$(fw_ports udp)"
-FW_MODE_NOW="$FW_MODE_INST"; nft -t list table inet na_filter >/dev/null 2>&1 || FW_MODE_NOW=none
+case "$FW_POLICY_NOW" in
+    drop) FW_MODE_NOW=strict ;;
+    accept) FW_MODE_NOW=open ;;
+    *) FW_MODE_NOW=none ;;
+esac
 SSH_OK="$(csv_norm "$(mark_val ssh_port),$(detect_ssh_port 2>/dev/null)")"
 NODE_OK="$(csv_norm "$(mark_val node_port),$(detect_node_port 2>/dev/null)")"
 LST_OUT=""
@@ -1954,30 +2201,31 @@ if command -v docker >/dev/null 2>&1; then
 else
     info "docker не установлен — сенсор node-контейнера пропущен"
 fi
-# порт node-агента vs файрвол: рассинхрон (агент мигрировал 2222→3000, а strict-файрвол
-# в правилах держит старый порт) = панель молча теряет ноду. Сверяем ФАКТ (детект с ноды:
-# env контейнера → .env → ss) с тем, что заложено в правила (маркер protect).
+# Правила node-порта могут исчезнуть из работающей цепочки при сохранённом
+# маркере. Смотрим и локальные фрагменты: имя набора cc4_* для них необязательно.
 NP_DET="$(detect_node_port || true)"
-if [[ -n "$NP_DET" && -f "$STATE_DIR/protect.installed" ]]; then
-    NP_FW="$(awk -F= '/^node_port=/{print $2}' "$STATE_DIR/protect.installed" 2>/dev/null)"
-    NP_FWM="$(awk -F= '/^fw_mode=/{print $2}' "$STATE_DIR/protect.installed" 2>/dev/null)"
-    NP_TCPP="$(awk -F= '/^tcp_ports=/{print $2}' "$STATE_DIR/protect.installed" 2>/dev/null)"
-    if [[ "${NP_FWM:-strict}" == "strict" ]] && nft -t list table inet na_filter >/dev/null 2>&1; then
-        NP_MISS=""
+if [[ -n "$NP_DET" ]]; then
+    if [[ -n "$NA_CHAIN" ]]; then
+        NP_FW="$(mark_val node_port)"; NP_TCPP="$(mark_val tcp_ports)"
+        NP_MISS=""; NP_MARK_MISS=""
         for _np in ${NP_DET//,/ }; do
-            [[ ",${NP_FW:-},${NP_TCPP:-}," == *",$_np,"* ]] || NP_MISS+="${NP_MISS:+,}$_np"
+            input_has_dport "$_np" || NP_MISS+="${NP_MISS:+,}$_np"
+            if [[ -f "$STATE_DIR/protect.installed" && "$FW_POLICY_NOW" == drop &&
+                  ",$NP_FW,$NP_TCPP," != *",$_np,"* ]]; then
+                NP_MARK_MISS+="${NP_MARK_MISS:+,}$_np"
+            fi
         done
         if [[ -n "$NP_MISS" ]]; then
-            bad "node-agent слушает :$NP_MISS, а файрвол держит node-port :${NP_FW:-?} — панель, скорее всего, ОТРЕЗАНА. Пожарно: nft add element inet na_filter whitelist_v4 '{ <IP панели> }'; правильно: ре-ран protect (NODE_PORT=auto подхватит)"
+            bad "node-agent слушает :$NP_MISS, но этого dport нет в живой input-цепочке — проверь правила или прогони protect (NODE_PORT=auto)"
+        elif [[ -n "$NP_MARK_MISS" ]]; then
+            bad "node-agent слушает :$NP_MARK_MISS, а в маркере node_port=${NP_FW:-?} — проверь конфигурацию перед ре-раном protect"
         else
-            pass "node-agent порт(ы) $NP_DET согласованы с файрволом (node_port=${NP_FW:-?})"
+            pass "node-agent порт(ы) $NP_DET согласованы с живой цепочкой (node_port=${NP_FW:-?})"
         fi
         unset _np
     else
-        info "node-agent порт(ы): $NP_DET (fw_mode=${NP_FWM:-?} — сверка с файрволом делается в strict)"
+        info "node-agent порт(ы): $NP_DET (живая input-цепочка не прочитана)"
     fi
-elif [[ -n "$NP_DET" ]]; then
-    info "node-agent порт(ы): $NP_DET (protect ещё не гонялся — сверять не с чем)"
 fi
 # сертификаты: ближайший к истечению (LE / acme.sh / Caddy / nginx ssl_certificate /
 # NA_CERT_PATHS). «Найден» — отдельный флаг: −1 дней раньше значил «не найдено», и
@@ -2134,15 +2382,28 @@ if [[ "$PS_N" =~ ^[0-9]+$ ]]; then
         info "$PS_TXT"
     fi
 else
-    info "строк [na portscan] за 24ч: не измерено (journalctl без --grep или не уложился в таймаут)"
+    info "строк [na portscan] за 24ч: не измерено (journalctl не вернул результат)"
 fi
 # Инциденты ядра/сервисов — за сутки по ВСЕМ загрузкам: `-k` подразумевает `-b` (только
 # текущая загрузка), и OOM, из-за которого нода перезагрузилась, был не виден ровно тогда,
 # когда важнее всего. _TRANSPORT=kernel — тот же фильтр без неявного `-b`.
-OOM="$(journalctl -q --no-pager --since '-24h' _TRANSPORT=kernel 2>/dev/null | grep -ciE 'out of memory|oom-killer|soft lockup|hung task')"
-if [[ "${OOM:-0}" -gt 0 ]]; then wrn "kern-лог за 24ч: $OOM строк OOM/lockup/hung — память/перегруз"; else pass "kern-лог чист (OOM/lockup/hung за 24ч нет)"; fi
-FAILED="$(systemctl --failed --no-legend 2>/dev/null | grep -c .)"
-if [[ "${FAILED:-0}" -gt 0 ]]; then wrn "упавших systemd-юнитов: $FAILED (см. systemctl --failed)"; else pass "упавших systemd-юнитов нет"; fi
+if KERN_EVENTS="$(kernel_events_24h)"; then
+    read -r OOM TX_TIMEOUTS <<<"$KERN_EVENTS"
+    if (( OOM > 0 )); then wrn "kern-лог за 24ч: $OOM строк OOM/lockup/hung — память/перегруз"
+    else pass "kern-лог чист (OOM/lockup/hung за 24ч нет)"; fi
+    if (( TX_TIMEOUTS > 0 )); then
+        bad "сетевая карта зависает на передаче ($TX_TIMEOUTS строк за 24ч) — ethtool -K ${NIC:-<nic>} tso off, проверь прошивку; при ре-ране optimize задай NA_TSO=off"
+    fi
+else
+    info "kern-лог за 24ч: не измерено"
+fi
+# При отказе systemd пустой stdout раньше выглядел как здоровые юниты.
+if FAILED="$(systemctl --failed --no-legend 2>/dev/null | awk 'NF { n++ } END {print n+0}')"; then
+    if (( FAILED > 0 )); then wrn "упавших systemd-юнитов: $FAILED (см. systemctl --failed)"
+    else pass "упавших systemd-юнитов нет"; fi
+else
+    info "упавшие systemd-юниты: не измерено"
+fi
 
 # ─── Итог ────────────────────────────────────────────────────────────────────
 hr

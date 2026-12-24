@@ -15,7 +15,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
+trap 'rm -rf "${T:?}"' EXIT
 BIN="$T/bin"; mkdir -p "$BIN"
 export NA_T="$T"
 
@@ -48,7 +48,17 @@ NOW="$(date +%s)"
 
 cat > "$BIN/journalctl" <<'JC'
 #!/bin/sh
+printf '%s\n' "$*" >> "$NA_T/journal.calls"
+[ "${NA_TEST_REPORT_JFAIL:-0}" = 1 ] && exit 1
 case "$*" in
+  *"-u ssh "*|--since*)
+      [ "${NA_TEST_REPORT_SSH:-0}" = 1 ] || exit 0
+      cat <<'SSH'
+Aug 01 00:01:00 host sshd-session[5]: Invalid user guest from 192.0.2.6 port 45000
+Aug 01 00:01:01 host sshd-session[5]: Failed password for invalid user guest from 192.0.2.6 port 45000 ssh2
+Aug 01 00:01:02 host sshd-session[6]: Failed password for root from 2001:db8::1 port 45001 ssh2
+SSH
+      ;;
   *"-k -b all"*) cat "${NA_TEST_KLOG:-$NA_T/klog}" ;;
   *short-unix*)  printf '%s.000000 node kernel: Linux version\n' "$(( $(date +%s) - 72*3600 ))" ;;
 esac
@@ -75,7 +85,14 @@ case "$*" in
     echo '2,cscli,Ip:203.0.113.20,manual,ban,ZZ,,0,24h,false,2'
     if [ "$*" = "decisions list -a -o raw" ] || [ "$*" = "decisions list -a --limit 0 -o raw" ]; then
         i=0; while [ "$i" -lt 33 ]; do i=$((i+1)); echo "$((100+i)),CAPI,Ip:198.18.0.$i,crowdsecurity/http-probing,ban,,,0,160h,false,0"; done
-    fi ;;
+    fi
+    [ "${NA_TEST_REPORT_CFAIL:-0}" = 1 ] && exit 1
+    ;;
+  "alerts list "*)
+    echo 'id,source,ip,reason'
+    i=1
+    while [ "$i" -le 50 ]; do printf '%s,cs,198.51.100.1,fixture/%s\n' "$i" "$i"; i=$((i+1)); done
+    case "$*" in *"--limit 0"*) printf '51,cs,198.51.100.1,fixture/tail\n52,cs,198.51.100.1,fixture/tail\n' ;; esac ;;
   "decisions list -o json")
     i=0; while [ "$i" -lt 2 ]; do i=$((i+1)); printf '{"decisions":[{"value":"x","scope":"Ip"}],"source":{"value":"y"},"meta":[{"value":"z"}]}\n'; done ;;
 esac
@@ -102,6 +119,9 @@ for ip in $(printf '%s\n' "$in" | grep -E '^[0-9]+\.'); do
 done
 WH
 printf '#!/bin/sh\nexit 1\n' > "$BIN/dig"
+for tool in systemctl getent crontab docker find; do
+    printf '#!/bin/sh\nexit 1\n' > "$BIN/$tool"
+done
 chmod +x "$BIN"/*
 export PATH="$BIN:$PATH"
 
@@ -188,6 +208,130 @@ check "--hours 0 → rc 1"                     1 "$(argrc --hours 0)"
 check "--hours 721 → rc 1"                   1 "$(argrc --hours 721)"
 check "--hours 010 → окно 10 ч, не 8"        10 "$(NA_TEST_WHOIS=none TERM=dumb "$WBASH" "$R" --json --hours 010 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["window_hours"])')"
 check "неизвестный флаг → rc 1"              1 "$(argrc --bogus)"
+
+echo "== 6. v4.4: десятичные аргументы и режимы выборки =="
+zeros="$(printf '%080d' 0)"
+check "--hours: длинный нулевой префикс даёт целое JSON" 720 \
+    "$(NA_TEST_WHOIS=none argrc --hours "${zeros}720" --json >/dev/null; jget "$T/a.out" window_hours)"
+check "--top: 0000008 нормализуется" 0 "$(NA_TEST_WHOIS=none argrc --top "${zeros}8" --json)"
+for option in --hours --top --port; do
+    check "$option: переполнение не обходит диапазон" 1 "$(argrc "$option" 18446744073709551617)"
+done
+for pivot in '--ip 203.0.113.10' '--port 443'; do
+    read -r option value <<<"$pivot"
+    check "--json $option: код 1" 1 "$(argrc --json "$option" "$value")"
+    check "$option --json: код 1" 1 "$(argrc "$option" "$value" --json)"
+    check "$option --json: явная ошибка" 'не поддерживается' "$(grep -oF 'не поддерживается' "$T/a.err")"
+done
+
+echo "== 7. v4.4: ошибки источников и временного файла =="
+: > "$T/journal.calls"
+check "mktemp: отказ до сбора, код 1" 1 "$(TMPDIR="$T/missing" argrc --json)"
+check "mktemp: журнал не запрошен" 0 "$(awk 'END {print NR+0}' "$T/journal.calls")"
+check "mktemp: явная причина" 'не удалось создать временный файл' "$(grep -oF 'не удалось создать временный файл' "$T/a.err")"
+NA_TEST_REPORT_JFAIL=1 NA_TEST_REPORT_CFAIL=1 argrc --json >/dev/null
+check "CS: частичный CSV с ошибкой → crowdsec_decisions_all=-1" -1 "$(jget "$T/a.out" crowdsec_decisions_all)"
+check "журнал недоступен → journal_span_h=-1" -1 "$(jget "$T/a.out" journal_span_h)"
+NA_TEST_REPORT_JFAIL=1 NA_TEST_REPORT_CFAIL=1 argrc >/dev/null
+check "журнал: предупреждение в тексте" 'журнал не читается — пустой отчёт не значит, что атак нет' \
+    "$(grep -oF 'журнал не читается — пустой отчёт не значит, что атак нет' "$T/a.out")"
+check "CS: текст отмечает отказ LAPI" 'с CAPI/списками: не измерено' "$(grep -oF 'с CAPI/списками: не измерено' "$T/a.out")"
+
+echo "== 8. v4.4: пивоты по адресу и порту =="
+cat > "$BIN/conntrack" <<'CT'
+#!/bin/sh
+printf '%s\n' "$*" >> "$NA_T/conntrack.calls"
+cat <<'ROWS'
+tcp src=203.0.113.11 dst=203.0.113.1 src=203.0.113.1 dst=192.0.2.9
+tcp src=203.0.113.11 dst=192.0.2.9
+tcp src=2001:0DB8:0:0:0:0:0:5 dst=2001:db8::55 src=2001:db8::55 dst=2001:db8::5
+tcp src=2001:db8::55 dst=2001:db8::555
+ROWS
+CT
+cat > "$BIN/ss" <<'SS'
+#!/bin/sh
+case "$*" in
+  "-tulnpH") cat <<'ROWS'
+tcp LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:(("web",pid=10,fd=3))
+udp UNCONN 0 0 [::]:443 [::]:* users:(("quic",pid=20,fd=4))
+udp UNCONN 0 0 [::]:1443 [::]:* users:(("other",pid=30,fd=5))
+ROWS
+    ;;
+  "-tlnH") echo 'LISTEN 0 128 0.0.0.0:443 0.0.0.0:*' ;;
+  "-tlnHp") cat <<'ROWS'
+LISTEN 0 128 127.0.0.2:443 0.0.0.0:* users:(("internal",pid=10,fd=3))
+LISTEN 0 128 [::1]:443 [::]:* users:(("internal",pid=10,fd=3))
+LISTEN 0 128 203.0.113.5:443 0.0.0.0:* users:(("web",pid=10,fd=3))
+LISTEN 0 128 [2001:db8::8]:443 [::]:* users:(("web",pid=10,fd=3))
+ROWS
+    ;;
+esac
+SS
+chmod +x "$BIN/conntrack" "$BIN/ss"
+for target in 203.0.113.1 2001:db8::5; do
+    NA_TEST_WHOIS=none argrc --ip "$target" >/dev/null
+    check "conntrack: ровно одна сессия для $target" 'активных conntrack-сессий: 1' \
+        "$(grep -oE 'активных conntrack-сессий: [0-9]+' "$T/a.out")"
+done
+check "conntrack: при IPv6 запрошено семейство ipv6" '-L -f ipv6' "$(tail -1 "$T/conntrack.calls")"
+cp "$T/klog" "$T/klog-port"
+printf '%s.000001 node kernel: [na portscan] SRC=192.0.2.9 DPT=443 ACK
+' "$NOW" >> "$T/klog-port"
+printf '%s.000001 node kernel: [na portscan] SRC=192.0.2.9 XDPT=443 DPT=1443 ACK
+' "$NOW" >> "$T/klog-port"
+NA_TEST_KLOG="$T/klog-port" argrc --port 00443 >/dev/null
+check "--port 00443: только целый DPT, в том числе в конце" 'drop-событий на DPT=443: 2' \
+    "$(grep -oE 'drop-событий на DPT=[0-9]+: [0-9]+' "$T/a.out")"
+check "--port: TCP с владельцем" 'pid=10' "$(grep -oF 'pid=10' "$T/a.out")"
+check "--port: UDP с владельцем" 'pid=20' "$(grep -oF 'pid=20' "$T/a.out")"
+check "--port: соседний UDP-порт исключён" '' "$(grep -oF 'pid=30' "$T/a.out")"
+argrc --port 443 >/dev/null
+check "DPT в конце записи считается" 'drop-событий на DPT=443: 1' \
+    "$(grep -oE 'drop-событий на DPT=[0-9]+: [0-9]+' "$T/a.out")"
+printf '%s.000001 node kernel: [na portscan] SRC=192.0.2.9 XDPT=443 DPT=1443 ACK\n' "$NOW" > "$T/klog-dpt-alias"
+NA_TEST_KLOG="$T/klog-dpt-alias" argrc --port 443 >/dev/null
+check "XDPT и соседний DPT не считаются" 'drop-событий на DPT=443: 0' \
+    "$(grep -oE 'drop-событий на DPT=[0-9]+: [0-9]+' "$T/a.out")"
+check "--port 0: код 1" 1 "$(argrc --port 0)"
+check "--port 65536: код 1" 1 "$(argrc --port 65536)"
+
+echo "== 9. v4.4: SSH и полное окно алертов =="
+printf '#!/bin/sh\nexit 0\n' > "$BIN/systemctl"; chmod +x "$BIN/systemctl"
+: > "$T/journal.calls"
+NA_TEST_REPORT_SSH=1 argrc >/dev/null
+check "SSH: sshd-session, дубль invalid user исключён" 'всего попыток: 2' "$(grep -oE 'всего попыток: [0-9]+' "$T/a.out")"
+check "SSH: один запрос с четырьмя фильтрами unit" 1 \
+    "$(awk '/-u ssh -u sshd -u ssh@\* -u sshd@\*/{n++} END{print n+0}' "$T/journal.calls")"
+check "SSH: нет полных выгрузок журнала для разбора SSH" 0 \
+    "$(awk '/^--since / && !/-u ssh /{n++} END{print n+0}' "$T/journal.calls")"
+check "CrowdSec: виден сценарий после 50-го алерта" 'fixture/tail' "$(grep -oF 'fixture/tail' "$T/a.out")"
+
+echo "== 10. v4.4: отчёт proxyware =="
+mkdir -p "$T/scripts/lib" "$T/unit-etc" "$T/unit-lib" "$T/unit-run"
+cp "$REPO_ROOT/scripts/lib/common.sh" "$T/scripts/lib/"
+sed -e "s#/etc/systemd/system#$T/unit-etc#g" -e "s#/lib/systemd/system#$T/unit-lib#g" \
+    -e "s#/run/systemd/system#$T/unit-run#g" -e "s#/proc/#$T/proc/#g" "$R" > "$T/scripts/na-report.sh"
+R="$T/scripts/na-report.sh"
+printf '[Service]\nExecStart=/opt/honeygain/agent\n' > "$T/unit-etc/bandwidth.service"
+cat > "$BIN/ps" <<'PS'
+#!/bin/sh
+case "$*" in
+  *comm=*) echo '123 agent /opt/honeygain/agent --token TEST_ONLY' ;;
+  *) echo '123 /opt/honeygain/agent --token TEST_ONLY' ;;
+esac
+PS
+chmod +x "$BIN/ps"
+argrc --proxyware --json >/dev/null
+cp "$T/a.out" "$T/proxy.json"
+argrc --proxyware >/dev/null
+check "proxyware: PID, имя исполняемого файла, сигнатура" "['123 agent honeygain']" "$(jget "$T/proxy.json" hits.processes)"
+check "proxyware: аргументы не попали в JSON и текст" '' "$(grep -hFo TEST_ONLY "$T/proxy.json" "$T/a.out")"
+check "proxyware: юнит с нейтральным именем найден по содержимому" "['$T/unit-etc/bandwidth.service']" \
+    "$(jget "$T/proxy.json" hits.services)"
+check "proxyware: внешний bind IPv4, IPv6 и исключение loopback" \
+    "['203.0.113.5:443  [web]', '[2001:db8::8]:443  [web]']" "$(jget "$T/proxy.json" external_listeners)"
+check "общий IPv6-хелпер: локального определения в na-report нет" '' "$(grep -E '^v6_full(_stream)?\(\)' "$R")"
+
 
 echo
 echo "  прогон: $PASS ok, $FAIL fail"
