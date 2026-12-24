@@ -88,6 +88,7 @@ STATE_DIR="$T/state"
 BACKUP="$T/backup"
 REBOOT_NEEDED=0
 REBOOT_WHY=""
+XANMOD_RISK="\${XANMOD_RISK:-}"
 . "$T/section.sh"
 { echo "PSI_MARK=\$PSI_MARK"; echo "REBOOT_NEEDED=\$REBOOT_NEEDED"; echo "REBOOT_WHY=\$REBOOT_WHY"; } > "$T/vars"
 WRAP
@@ -124,6 +125,15 @@ expect "секция отработала (rc=0)" test "$rc" -eq 0
 expect "grub не тронут" test "$(cmdline)" = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"'
 expect "update-grub не звался" test "$(ug_calls)" -eq 0
 expect "маркер psi=0" test "$(var PSI_MARK)" = "0"
+
+# негодное ядро, снять которое не вышло: меню, собранное заново, сделало бы его загрузочным —
+# рецензия v4.4 поймала ровно это: секция PSI звала update-grub после «НЕ ПЕРЕЗАГРУЖАЙСЯ»
+echo "== ENABLE_PSI=1 при негодном новом ядре =="
+reset_case; set_grub "quiet"
+XANMOD_RISK="нет initrd" ENABLE_PSI=1 run_opt
+expect "секция отработала (rc=0)" test "$rc" -eq 0
+expect "меню GRUB не пересобрано" test "$(ug_calls)" -eq 0
+expect "…и сказано почему" grep -q 'меню GRUB не пересобираю' "$T/out"
 
 echo "== ENABLE_PSI=0 при уже стоящем psi=1 оператора =="
 reset_case; set_grub "quiet psi=1"

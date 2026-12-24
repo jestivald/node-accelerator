@@ -48,8 +48,15 @@ if [[ "${NA_NO_LOCK:-0}" != "1" ]] && command -v flock >/dev/null 2>&1 && mkdir 
     flock -n 9 || { err "уже идёт другой прогон optimize.sh (лок $STATE_DIR/optimize.lock) — не мешаю"; exit 1; }
 fi
 
+NA_FLAVOR_ENV="${XANMOD_FLAVOR:-}"; NA_PKG_ENV="${XANMOD_PKG:-}"
 # Подхватываем сохранённый конфиг оптимизатора (ENV по-прежнему переопределяет).
 load_conf "$CONF_DIR/optimize.conf"
+# Флейвор задан сейчас, а точная сборка — когда-то раньше: она молча перевешивала, и
+# `XANMOD_FLAVOR=main` ставил прежнюю lts
+if [[ -n "$NA_FLAVOR_ENV" && -z "$NA_PKG_ENV" && -n "${XANMOD_PKG:-}" ]]; then
+    info "XANMOD_FLAVOR=$NA_FLAVOR_ENV задан сейчас — сохранённая сборка $XANMOD_PKG сброшена"
+    XANMOD_PKG=""
+fi
 
 # apt по умолчанию НЕ ждёт чужой dpkg-лок, а падает сразу. На свежем боксе первые минуты
 # лок держит unattended-upgrades, и без этого таймаута установка ядра обрывалась с
@@ -320,9 +327,10 @@ xanmod_postcheck() {
         # оборванный postinst (место, kill) — одна попытка собрать initrd заново. Затем меню
         # GRUB ещё раз: собранное без initrd, оно грузило бы ядро без него и дальше.
         if command -v update-initramfs >/dev/null 2>&1; then
-            rm -f "/boot/initrd.img-$v"
+            [[ ! -e "/boot/initrd.img-$v" ]] || mv -f "/boot/initrd.img-$v" "/boot/initrd.img-$v.na-old" 2>/dev/null || true
             update-initramfs -c -k "$v" >/dev/null 2>&1 || true
-            update-grub >/dev/null 2>&1 || true
+            if initrd_ok "$v"; then rm -f "/boot/initrd.img-$v.na-old"; update-grub >/dev/null 2>&1 || true
+            elif [[ -e "/boot/initrd.img-$v.na-old" ]]; then mv -f "/boot/initrd.img-$v.na-old" "/boot/initrd.img-$v" 2>/dev/null || true; fi
         fi
         initrd_ok "$v" || why+="нет годного /boot/initrd.img-$v; "
     fi
@@ -343,6 +351,24 @@ xanmod_postcheck() {
     [[ -z "$why" ]] && return 0
     printf '%s' "${why%; }"
     return 1
+}
+
+# xanmod_drop <метапакет> <версия|""> — снять ядро, с которым нода не поднимется (нет initrd, нет
+# драйвера карты, пакет недонастроен). GRUB уже выбрал его по умолчанию, и любая перезагрузка — обрыв
+# питания, паника, рестарт у хостера — увела бы ноду в него без оператора; до v4.4 мы только просили
+# «НЕ ПЕРЕЗАГРУЖАЙСЯ». Без версии — только недонастроенные пакеты. rc=1 — снять не вышло.
+xanmod_drop() {
+    local -a list=()
+    [[ "$(uname -r)" != *xanmod* ]] || return 1
+    mapfile -t list < <(dpkg-query -W -f='${Package} ${db:Status-Status}\n' 2>/dev/null | awk -v m="$1" -v kv="$2" '
+        $2 == "not-installed" || $2 == "config-files" { next }
+        $1 == m || (kv != "" && ($1 == "linux-image-" kv || $1 == "linux-headers-" kv)) \
+            || (kv == "" && $1 ~ /^linux-(image|headers)-.*xanmod/ && $2 != "installed") { print $1 }')
+    (( ${#list[@]} )) || return 1
+    na_apt purge -y -qq "${list[@]}" >/dev/null 2>&1 || return 1
+    update-grub >/dev/null 2>&1 || true
+    [[ -z "$2" || ! -e "/boot/vmlinuz-$2" ]] && [[ -z "$(dpkg --audit 2>/dev/null || true)" ]] || return 1
+    rm -f "$STATE_DIR/xanmod.pkg"
 }
 
 # ─── Что загрузит GRUB ───────────────────────────────────────────────────────
@@ -377,6 +403,10 @@ xanmod_grub_first() {
     fi
     was="$(grub_first_kernel)"
     [[ -n "$was" && "$was" != *xanmod* ]] || return 0
+    if [[ ! -f "$XANMOD_GRUB_CFG" && -n "$(grub_eff GRUB_TOP_LEVEL)" ]]; then
+        warn "GRUB_TOP_LEVEL уже задан оператором ($(grub_eff GRUB_TOP_LEVEL)) — первым грузится $was, а не XanMod; не трогаю"
+        return 0
+    fi
     mkdir -p "${XANMOD_GRUB_CFG%/*}"
     cat > "$XANMOD_GRUB_CFG" <<'GTL'
 # node-accelerator: XanMod — первым пунктом меню, даже если штатное ядро старше по номеру.
@@ -411,14 +441,18 @@ xanmod_pending_reboot() {
     [[ -n "$bid" && "$bid" == "$cur" ]] || return 0
     pkg="$(cat "$STATE_DIR/xanmod.pkg")"
     pkg_ok "$pkg" || return 0
-    REBOOT_NEEDED=1
-    REBOOT_WHY="${REBOOT_WHY:+$REBOOT_WHY; }новое ядро XanMod ($pkg, поставлено прошлым прогоном)"
     kv="$(xanmod_kver "$pkg" || true)"
     if [[ -z "$kv" ]]; then
         XANMOD_RISK="версия ядра пакета $pkg не определена — initrd и драйвер NIC не проверены (ls /boot/initrd.img-*xanmod* /lib/modules)"
     elif ! why="$(xanmod_postcheck "$kv" "$(default_iface || true)")"; then
+        if xanmod_drop "$pkg" "$kv"; then
+            warn "XanMod $kv, поставленный прошлым прогоном, к загрузке не годен (${why}) — снят, нода грузится в прежнее ядро. Исправь причину и повтори optimize"
+            return 0
+        fi
         XANMOD_RISK="$why"
     fi
+    REBOOT_NEEDED=1
+    REBOOT_WHY="${REBOOT_WHY:+$REBOOT_WHY; }новое ядро XanMod ($pkg, поставлено прошлым прогоном)"
     warn "XanMod $pkg${kv:+ (ядро $kv)} поставлен прошлым прогоном и ждёт перезагрузки${XANMOD_RISK:+ — но к загрузке НЕ готов: $XANMOD_RISK}"
     return 0
 }
@@ -468,6 +502,10 @@ install_xanmod() {
         if [[ -n "$(dpkg --audit 2>/dev/null || true)" ]]; then
             na_dpkg_repair
             if pkg_ok "$p"; then pkg="$p"; break; fi
+            if xanmod_drop "$p" ""; then
+                warn "установка $p оборвалась (место в /boot? df -h /boot) — недоставленное ядро снято, нода грузится в прежнее"
+                return 1
+            fi
             XANMOD_RISK="установка $p оборвалась, пакеты ядра недонастроены (dpkg --audit; df -h /boot; затем dpkg --configure -a)"
             REBOOT_NEEDED=1; REBOOT_WHY="${REBOOT_WHY:+$REBOOT_WHY; }недоустановленное ядро XanMod ($p)"
             return 1
@@ -477,11 +515,6 @@ install_xanmod() {
     [[ -z "$pkg" ]] && { warn "Ни одна сборка XanMod не поставилась"; return 1; }
 
     mkdir -p "$STATE_DIR"; echo "$pkg" > "$STATE_DIR/xanmod.pkg"
-    if ! command -v update-grub >/dev/null 2>&1; then
-        warn "update-grub нет — загрузчик не GRUB? Проверь сам, что новое ядро станет загрузочным"
-    elif ! update-grub >/dev/null 2>&1; then
-        warn "update-grub завершился с ошибкой — нового ядра может не быть в меню загрузки (запусти руками и посмотри вывод)"
-    fi
     # «Нужна перезагрузка» обещаем, только убедившись, что новое ядро поднимет ноду:
     # GRUB уже выбрал его по умолчанию, и ошибку увидят только после ребута.
     local kv why
@@ -491,11 +524,22 @@ install_xanmod() {
         warn "XanMod установлен: $pkg, но $XANMOD_RISK"
     elif why="$(xanmod_postcheck "$kv" "$(default_iface || true)")"; then
         ok "XanMod установлен: $pkg (ядро $kv: initrd и драйвер NIC на месте; активируется ПОСЛЕ перезагрузки)"
+    elif xanmod_drop "$pkg" "$kv"; then
+        warn "XanMod $kv к загрузке не годен (${why}) — снят, нода грузится в прежнее ядро $(uname -r). Исправь причину и повтори optimize"
+        return 1
     else
         XANMOD_RISK="$why"
         warn "XanMod установлен: $pkg ($kv), но к загрузке НЕ готов: $why"
     fi
-    [[ -n "$XANMOD_RISK" ]] || xanmod_grub_first
+    # меню — только для ядра, которое поднимется: пересборка сделала бы негодное загрузочным
+    if [[ -z "$XANMOD_RISK" ]]; then
+        if ! command -v update-grub >/dev/null 2>&1; then
+            warn "update-grub нет — загрузчик не GRUB? Проверь сам, что новое ядро станет загрузочным"
+        elif ! update-grub >/dev/null 2>&1; then
+            warn "update-grub завершился с ошибкой — нового ядра может не быть в меню загрузки (запусти руками и посмотри вывод)"
+        fi
+        xanmod_grub_first
+    fi
     REBOOT_NEEDED=1
     REBOOT_WHY="${REBOOT_WHY:+$REBOOT_WHY; }новое ядро XanMod ($pkg)"
     return 0
@@ -561,11 +605,17 @@ psi_reboot() { [[ -r /proc/pressure/cpu ]] || { REBOOT_NEEDED=1; REBOOT_WHY="${R
 # «уже в GRUB» и просил ребут на каждом прогоне. Файл оператора при этом не трогаем вовсе, а
 # откат — удалить свой.
 PSI_CFG=/etc/default/grub.d/99-na-psi.cfg
+# psi_grub — пересобрать меню. Стоит негодное ядро, снять которое не вышло, — не пересобираем: меню,
+# собранное заново, поставило бы его первым.
+psi_grub() {
+    if [[ -n "$XANMOD_RISK" ]]; then warn "меню GRUB не пересобираю: новое ядро к загрузке не готово — psi=1 доедет со следующим update-grub"; return 0; fi
+    update-grub >/dev/null 2>&1
+}
 
 if [[ "$ENABLE_PSI" != "1" ]]; then
     # Осознанно НЕ снимаем уже стоящий psi=1: оператор мог включить его сам. Свой drop-in — снимаем.
     if [[ -f "$PSI_CFG" ]]; then
-        rm -f "$PSI_CFG"; update-grub >/dev/null 2>&1 || true
+        rm -f "$PSI_CFG"; psi_grub || true
         info "psi=1 снят из cmdline (ENABLE_PSI=0) — /proc/pressure исчезнет после reboot"
     else
         info "psi=1 не трогаю (ENABLE_PSI=1 — включить /proc/pressure, применится после reboot)"
@@ -586,7 +636,7 @@ else
         printf '%s\n' '# node-accelerator (ENABLE_PSI=1): учёт давления CPU/памяти/IO — /proc/pressure' \
             'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT psi=1"' > "$PSI_CFG" 2>/dev/null || true
         if has_psi; then
-            update-grub >/dev/null 2>&1 || warn "update-grub не отработал — psi=1 доедет только после ручного update-grub"
+            psi_grub || warn "update-grub не отработал — psi=1 доедет только после ручного update-grub"
             ok "psi=1 добавлен в cmdline GRUB ($PSI_CFG; /proc/pressure — после reboot)"
             psi_reboot
         else
@@ -657,13 +707,17 @@ sysctl_keys() {
 # sysctl_known <ключ> — все известные значения ключа помимо наших файлов: снимок первого
 # применения, чужие файлы sysctl.d, текущее значение ядра.
 sysctl_known() {
+    awk -F'\t' -v k="$1" '$1 == k { print $2 }' "$SYSCTL_ORIG" 2>/dev/null || true
+    sysctl_foreign "$1"
+    sysctl -n "$1" 2>/dev/null || true
+}
+# sysctl_foreign <ключ> — значения из чужих файлов sysctl.d
+sysctl_foreign() {
     local k="$1" f
-    awk -F'\t' -v k="$k" '$1 == k { print $2 }' "$SYSCTL_ORIG" 2>/dev/null || true
     for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf; do
         [[ -f "$f" && "$f" != "$SYSCTL_FILE" && "$f" != "$SYSCTL_CT_FILE" ]] || continue
         sysctl_keys "$f" | awk -F'\t' -v k="$k" '$1 == k { print $2 }' || true
     done
-    sysctl -n "$k" 2>/dev/null || true
 }
 # sysctl_ceil <ключ> <наш минимум> → большее из минимума и известных значений
 sysctl_ceil() {
@@ -687,11 +741,14 @@ INOTIFY_WATCHES="$(sysctl_ceil fs.inotify.max_user_watches 524288)"
 INOTIFY_INST="$(sysctl_ceil fs.inotify.max_user_instances 8192)"
 # kernel.panic: 0 (дефолт ядра) — после паники висеть вечно. У ноды без консоли это простой до
 # тикета хостеру, поэтому перезагрузка через 10 с. Значение, уже заданное кем-то (sysctl.d,
-# `panic=15` в cmdline), не трогаем.
+# `panic=15` в cmdline), не трогаем — в том числе явный 0 в sysctl.d: висеть на паники просят
+# нарочно (kdump, разбор с консоли).
 KPANIC=10
 while IFS= read -r _v; do
     [[ "$_v" =~ ^-?[0-9]+$ && "$_v" != 0 ]] && { KPANIC="$_v"; break; }
 done < <(sysctl_known kernel.panic)
+_v="$(sysctl_foreign kernel.panic | tail -n1 || true)"
+[[ "$_v" =~ ^-?[0-9]+$ ]] && KPANIC="$_v"
 unset _v
 
 # ─── Порты ноды в эфемерном диапазоне ────────────────────────────────────────
@@ -927,12 +984,19 @@ CT_MAX=$(( _mem_kb * 1024 / 8 / 320 ))
 [[ "$CT_MAX" -lt 262144  ]] && CT_MAX=262144
 # Не ниже двойного текущего числа записей: потолок, поднятый руками под нагрузку (или расчёт
 # после уменьшения RAM), опустился бы на ходу — «table full» и дроп новых соединений.
+# Но не больше четверти RAM: под флудом каждый ре-ран удваивал бы таблицу до OOM (ниже уже занятого
+# с запасом в восьмую часть не опускаем и тогда).
 _ct_now="$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || true)"
-if [[ "$_ct_now" =~ ^[0-9]+$ ]] && (( _ct_now * 2 > CT_MAX )); then
-    warn "conntrack: занято $_ct_now записей — потолок по RAM ($CT_MAX) мал, ставлю $(( _ct_now * 2 )) (проверь, кто держит соединения: na-diagnose)"
-    CT_MAX=$(( _ct_now * 2 ))
+if [[ "$_ct_now" =~ ^[0-9]+$ ]]; then
+    _ct_want=$(( _ct_now * 2 )); _ct_cap=$(( _mem_kb * 1024 / 4 / 320 ))
+    (( _ct_cap < _ct_now + _ct_now / 8 )) && _ct_cap=$(( _ct_now + _ct_now / 8 ))
+    (( _ct_want > _ct_cap )) && _ct_want="$_ct_cap"
+    if (( _ct_want > CT_MAX )); then
+        warn "conntrack: занято $_ct_now записей — потолок по RAM ($CT_MAX) мал, ставлю $_ct_want (проверь, кто держит соединения: na-diagnose)"
+        CT_MAX="$_ct_want"
+    fi
 fi
-unset _ct_now
+unset _ct_now _ct_want _ct_cap
 # Хэш conntrack ядро выделяет целыми страницами (nf_ct_alloc_hashtable: roundup до
 # PAGE_SIZE/8 корзин — 512 на 4K) и nf_conntrack_buckets при чтении отдаёт уже
 # округлённый размер. Пишем сразу его: иначе сверка ниже почти на любой ноде ≥ 1 ГБ
@@ -1320,13 +1384,15 @@ cat > /usr/local/sbin/na-nic-setup <<'NICS'
 # optimize.sh, снимает rollback). Идемпотентно: уже настроенную карту не трогает — смена
 # размера колец на многих драйверах роняет линк на пару секунд.
 #
-# TSO/GSO/SG НЕ включаем: по умолчанию их уже включил драйвер — везде, где они работают. До
-# v4.4 тут стояло безусловное `ethtool -K … gso on tso on`, а драйвер r8169 (Realtek) держит
-# SG/TSO выключенными нарочно: на части карт с ними зависает передача («NETDEV WATCHDOG:
-# transmit queue timed out»). Боевой дедик ловил 20–45 таких сбросов в сутки, пока карта не
-# зависла совсем, — нода пропала из сети до жёсткой перезагрузки. На r8169 возвращаем то, что
-# ставит сам драйвер. NA_TSO=off|on — явный выбор оператора (off лечит «Detected Hardware
-# Unit Hang» у части Intel e1000e).
+# TSO/GSO/SG НЕ включаем: по умолчанию их уже включил драйвер — везде, где они работают (до v4.4
+# тут стояло безусловное `ethtool -K … gso on tso on`). Исключение — Realtek r8169: у части чипов
+# с SG/TSO зависает передача («NETDEV WATCHDOG: transmit queue timed out»), о чём сказано в самом
+# исходнике драйвера, — и всё же с ядра 6.13 он включает их сам на RTL8168h, RTL8125B и новее. Наш
+# XanMod — как раз такое ядро: боевой дедик ловил 20–45 сбросов передачи в сутки, пока карта не
+# зависла совсем и нода не пропала из сети до жёсткой перезагрузки. Поэтому на r8169 выключаем, и
+# на КАЖДОЙ карте машины: под мостом, бондом или VLAN основной интерфейс — виртуальный.
+# NA_TSO=off|on — явный выбор оператора для основного интерфейса (off лечит «Detected Hardware
+# Unit Hang» у части Intel e1000e; on на r8169 — на свой риск).
 set -u
 want="${1:-}"
 sysdir=/sys/class/net
@@ -1366,6 +1432,16 @@ set_feat() {
     ethtool -K "$1" "$2" "$4" >/dev/null 2>&1 || echo "na-nic: NIC=$1 $2 $4 — драйвер отказал" >&2
 }
 
+if [ "${NA_TSO:-}" != on ]; then
+    for p in "$sysdir"/*; do
+        drv="$(readlink "$p/device/driver" 2>/dev/null)"
+        [ "${drv##*/}" = r8169 ] || continue
+        set_feat "${p##*/}" tso tcp-segmentation-offload off
+        set_feat "${p##*/}" sg scatter-gather off
+        echo "na-nic: r8169 ${p##*/} tso=$(feat "${p##*/}" tcp-segmentation-offload) sg=$(feat "${p##*/}" scatter-gather)"
+    done
+fi
+
 RING=4096
 applied=0
 for NIC in $nics; do
@@ -1389,11 +1465,9 @@ for NIC in $nics; do
     set_feat "$NIC" gro generic-receive-offload on
     set_feat "$NIC" lro large-receive-offload off
     case "${NA_TSO:-}" in
-        on|off) set_feat "$NIC" tso tcp-segmentation-offload "$NA_TSO" ;;
-        *) if [ "$drv" = r8169 ]; then
-               set_feat "$NIC" tso tcp-segmentation-offload off
-               set_feat "$NIC" sg scatter-gather off
-           fi ;;
+        # без SG ядро молча оставляет TSO выключенным
+        on)  set_feat "$NIC" sg scatter-gather on; set_feat "$NIC" tso tcp-segmentation-offload on ;;
+        off) set_feat "$NIC" tso tcp-segmentation-offload off ;;
     esac
     [ "$(cat "$sysdir/$NIC/tx_queue_len" 2>/dev/null || echo 0)" = 10000 ] || ip link set dev "$NIC" txqueuelen 10000 2>/dev/null || true
     r=""
@@ -1408,6 +1482,34 @@ if [ "$applied" -ne 1 ]; then
 fi
 NICS
 chmod +x /usr/local/sbin/na-nic-setup
+
+# r8169: то же — правилом udev, с появления карты, а не после network-online. Правило не зависит от
+# наших юнитов и остаётся после отката, пока на ноде стоит XanMod (rollback.sh): иначе откат вернул
+# бы TSO, и карта снова зависла бы. Номер 95 — после 80-net-setup-link.rules: до него $name ещё
+# старое имя (eth0), и ethtool промахивался бы.
+R8169_RULE=/etc/udev/rules.d/95-na-r8169.rules
+_r8169=""
+for _d in /sys/class/net/*; do
+    _l="$(readlink "$_d/device/driver" 2>/dev/null || true)"
+    if [[ "${_l##*/}" == r8169 ]]; then _r8169+="${_r8169:+ }${_d##*/}"; fi
+done
+unset _d _l
+if [[ -n "$_r8169" && "$NA_TSO" != on ]]; then
+    mkdir -p "${R8169_RULE%/*}"
+    cat > "$R8169_RULE" <<'UDEV'
+# node-accelerator: Realtek r8169 — TSO и SG выключены: у части чипов с ними зависает передача
+# («NETDEV WATCHDOG: transmit queue timed out»), а с ядра 6.13 драйвер включает их сам.
+# Снять: ре-ран optimize с NA_TSO=on — или удалить этот файл и перезагрузиться.
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="r8169", RUN+="/usr/sbin/ethtool -K $name tso off sg off"
+UDEV
+else
+    rm -f "$R8169_RULE"
+fi
+# TSO, включённый прежней версией, живёт до ребута, а снимок «как решил драйвер» взять уже негде
+if [[ -z "$NA_TSO" && -n "${NIC:-}" ]] && grep -q 'tso on' /etc/systemd/system/na-nic-tune.service 2>/dev/null \
+   && [[ "$(nic_driver "$NIC" || true)" == e1000e ]]; then
+    info "$NIC (e1000e): TSO мог включить na-nic-tune прежней версии — до перезагрузки остаётся как есть, выключить сейчас: NA_TSO=off"
+fi
 
 if [[ -n "${NIC:-}" ]]; then
     cat > /etc/systemd/system/na-nic-tune.service <<EOF
@@ -1438,8 +1540,8 @@ EOF
         # второй прогон ничего не меняет — берём у него строку с фактами
         _nl="$(NA_TSO="$NA_TSO" /usr/local/sbin/na-nic-setup "$NIC" 2>/dev/null | tail -n1 || true)"
         ok "${_nl:-NIC=$NIC: настройка применена}"
-        [[ "$_nl" == *"driver=r8169"* && -z "$NA_TSO" ]] \
-            && info "Realtek r8169: TSO/SG выключены, как задумал драйвер, — с ними карта зависает (NETDEV WATCHDOG)"
+        [[ -n "$_r8169" && "$NA_TSO" != on ]] \
+            && info "Realtek r8169 ($_r8169): TSO/SG выключены — у части чипов с ними зависает передача (NETDEV WATCHDOG), а ядро 6.13+ включает их само; закреплено правилом $R8169_RULE"
         unset _nl
     else
         warn "na-nic-tune.service: карта не настроена — journalctl -u na-nic-tune.service"
@@ -1456,7 +1558,8 @@ fi
 nic_root_qdisc() {
     tc qdisc show dev "$1" 2>/dev/null | awk '
         $1 == "qdisc" && / root/       { k = $2; h = $3 }
-        $1 == "qdisc" && / parent [0-9a-f]*:/ && !s[$2]++ { c = c (c == "" ? "" : ",") $2 }
+        # ingress/clsact — точки для фильтров, а не очереди карты
+        $1 == "qdisc" && $2 != "ingress" && $2 != "clsact" && / parent [0-9a-f]*:/ && !s[$2]++ { c = c (c == "" ? "" : ",") $2 }
         END { if (k != "") print k, h, c }'
 }
 if [[ -n "${NIC:-}" ]] && command -v tc >/dev/null 2>&1; then
@@ -1549,6 +1652,8 @@ swap_size_mb() {   # "2G" / "512M" / "2048" → мегабайты (для dd-ф
 # сходила строка /swapfile.old — swap работал до первого ребута.
 fstab_swapfile() {
     awk '$1 == "/swapfile" && $3 == "swap" { f = 1 } END { exit !f }' /etc/fstab 2>/dev/null && return 0
+    # последняя строка без перевода: наша запись приклеилась бы к ней — обычно к строке корня
+    if [[ -s /etc/fstab && -n "$(tail -c1 /etc/fstab)" ]]; then echo >> /etc/fstab || true; fi
     echo '/swapfile none swap sw 0 0' >> /etc/fstab || warn "не записал /swapfile в /etc/fstab — после ребута swap не включится"
 }
 
@@ -1760,7 +1865,8 @@ if [[ "$ENABLE_LOGROTATE" != "1" ]]; then
     # для диагностики удалялся — она рапортовала о ротации, про которую сама уже не знала
     if [[ -f /etc/systemd/system/na-logrotate.timer || -f "$LR_CONF" ]]; then
         systemctl disable --now na-logrotate.timer >/dev/null 2>&1 || true
-        rm -f /etc/systemd/system/na-logrotate.timer /etc/systemd/system/na-logrotate.service "$LR_CONF"
+        rm -f /etc/systemd/system/na-logrotate.timer /etc/systemd/system/na-logrotate.service "$LR_CONF" \
+              /etc/systemd/system/logrotate.service.d/50-na-node-logs.conf
         systemctl daemon-reload >/dev/null 2>&1 || true
         ok "часовой таймер и станса $LR_CONF сняты"
     fi
@@ -1943,6 +2049,23 @@ EOF
         rm -f /etc/systemd/system/na-logrotate.service
         systemctl reset-failed na-logrotate.service >/dev/null 2>&1 || true
     fi
+    # У системного сервиса стоит ProtectSystem=full: /usr, /etc и /boot ему закрыты на запись, и логи
+    # вроде /usr/local/x-ui/*.log перестали бы ротироваться («Read-only file system»). Открываем
+    # каталоги своих масок — и только их.
+    LR_RW=/etc/systemd/system/logrotate.service.d/50-na-node-logs.conf
+    _rw=""
+    for _m in ${_want[@]+"${_want[@]}"}; do
+        case "$_m" in /usr/*|/etc/*|/boot/*|/efi/*) ;; *) continue ;; esac
+        _d="${_m%/*}"; while [[ "$_d" == *'*'* ]]; do _d="${_d%/*}"; done
+        [[ $'\n'"$_rw" == *$'\n'"ReadWritePaths=-$_d"$'\n'* ]] || _rw+="ReadWritePaths=-$_d"$'\n'
+    done
+    if [[ -n "$_rw" && "$LR_UNIT" == logrotate.service ]]; then
+        mkdir -p "${LR_RW%/*}"
+        printf '# node-accelerator: каталоги NA_LOG_PATHS вне /var — ProtectSystem=full закрывает их на запись\n[Service]\n%s' "$_rw" > "$LR_RW"
+    else
+        rm -f "$LR_RW"; rmdir "${LR_RW%/*}" 2>/dev/null || true
+    fi
+    unset _rw _d
     cat > /etc/systemd/system/na-logrotate.timer <<EOF
 [Unit]
 Description=node-accelerator log rotation timer

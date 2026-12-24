@@ -258,6 +258,9 @@ expect "ре-ран: наше 10 в снимок не попало" test "$(grep
 # операторское значение (panic=15 в cmdline или свой sysctl.d) сильнее нашего
 printf 'kernel.panic = 15\n' > "$T/etc/sysctl.d/20-ops.conf"; run_sysctl
 expect "чужой kernel.panic не перебиваем" test "$(sv kernel.panic)" = 15
+printf 'kernel.panic = 0\n' > "$T/etc/sysctl.d/20-ops.conf"; run_sysctl
+expect "…и явный 0 (kdump, разбор с консоли) — тоже" test "$(sv kernel.panic)" = 0
+printf 'kernel.panic = 15\n' > "$T/etc/sysctl.d/20-ops.conf"
 rm -f "$T/etc/sysctl.d/20-ops.conf"; cp "$T/state/sysctl.orig" "$T/orig.first"
 
 echo "== 1b2. ядро склеило наш порт с операторским в диапазон — наш не застревает =="
@@ -309,9 +312,18 @@ expect "без ENV — из protect.conf, TCP и UDP" grep -qE '^net.ipv4.ip_loc
 UDP_PORTS=36712 run_sysctl
 expect_not "ENV сильнее conf" grep -qE 'reserved_ports = .*15678' "$F"
 rm -f "$T/conf/protect.conf"; kset net.ipv4.ip_local_reserved_ports "10086,20000-20010"; echo 10086 > "$T/state/reserved-ports.na"
-kset net.netfilter.nf_conntrack_count 450000; run_sysctl
-expect "потолок conntrack не опущен ниже двойного занятого" test "$(awk '$1 == "net.netfilter.nf_conntrack_max" { print $3 }' "$T/etc/sysctl.d/99-node-accelerator-conntrack.conf")" = 900000
-expect "…и сказано почему" grep -q 'conntrack: занято 450000 записей' "$T/out"
+ctm() { awk '$1 == "net.netfilter.nf_conntrack_max" { print $3 }' "$T/etc/sysctl.d/99-node-accelerator-conntrack.conf"; }
+printf 'MemTotal:  8048000 kB\n' > "$T/proc/meminfo"
+kset net.netfilter.nf_conntrack_count 1200000; run_sysctl
+expect "потолок conntrack не опущен ниже двойного занятого" test "$(ctm)" = 2400000
+expect "…и сказано почему" grep -q 'conntrack: занято 1200000 записей' "$T/out"
+# под флудом каждый ре-ран удваивал таблицу — до OOM: не больше четверти RAM (2 ГБ → 1638400)…
+printf 'MemTotal:  2048000 kB\n' > "$T/proc/meminfo"
+kset net.netfilter.nf_conntrack_count 1200000; run_sysctl
+expect "флуд: потолок — четверть RAM, а не двойное занятое" test "$(ctm)" = 1638400
+# …но и не ниже уже занятого: иначе «table full» на ходу
+kset net.netfilter.nf_conntrack_count 1600000; run_sysctl
+expect "…и с запасом над занятым" test "$(ctm)" = 1800000
 rm -f "$T/proc/sys/net/netfilter/nf_conntrack_count"
 # наш последний порт ушёл, а оператор только что добавил свой резерв файлом
 cp "$T/ss-t" "$T/ss-t.keep"; : > "$T/ss-t"; kset net.ipv4.ip_local_reserved_ports 10086; echo 10086 > "$T/state/reserved-ports.na"
@@ -657,6 +669,8 @@ printf '#!/bin/sh\necho kvm\n' > "$BIN/systemd-detect-virt"
 printf '#!/bin/sh\necho "default via 10.0.0.1 dev ens18 proto static"\n' > "$BIN/ip"
 cat > "$BIN/dpkg-query" <<'DQ'
 #!/bin/sh
+# список пакетов (xanmod_drop) — из файла, если тест его положил
+case "$*" in *"{Package} "*) cat "$REC/pkgs" 2>/dev/null; exit 0 ;; esac
 case "$*" in *Status-Status*) printf '%s' "${NA_TEST_DPKG_STATUS:-installed}"; exit 0 ;; esac
 echo "linux-image-6.18.52-x64v3-xanmod1, linux-headers-6.18.52-x64v3-xanmod1"
 DQ
@@ -697,6 +711,28 @@ expect "репо недоступно (установка не прошла) —
 rm -f "$T/boot/initrd.img-$KV"
 ENABLE_XANMOD=0 pend
 expect "initrd нового ядра пропал — «НЕ ПЕРЕЗАГРУЖАЙСЯ» снова с причиной" grep -q "^XANMOD_RISK=нет годного $T/boot/initrd.img-$KV" "$T/out"
+# v4.4: GRUB уже выбрал это ядро — обрыв питания увёл бы ноду в него без оператора. Снимаем сразу.
+printf '%s\n' "linux-xanmod-x64v3 installed" "linux-image-$KV installed" "linux-headers-$KV installed" \
+    "linux-image-6.12.48+deb13-amd64 installed" "linux-image-6.18.40-x64v3-xanmod1 config-files" > "$REC/pkgs"
+cat > "$BIN/apt-get" <<'AGP'
+#!/bin/sh
+echo "apt-get $*" >> "$REC/calls"
+case "$*" in *purge*) [ "${NA_TEST_PURGE_FAIL:-0}" = 1 ] && exit 100; : > "$REC/pkgs"; rm -f "$NA_T"/boot/vmlinuz-*xanmod* ;; esac
+AGP
+printf '#!/bin/sh\nexit 0\n' > "$BIN/dpkg"; printf '#!/bin/sh\necho update-grub >> "$REC/calls"\n' > "$BIN/update-grub"
+chmod +x "$BIN/apt-get" "$BIN/dpkg" "$BIN/update-grub"
+cp "$REC/pkgs" "$REC/pkgs.full"; : > "$T/boot/vmlinuz-$KV"
+ENABLE_XANMOD=0 NA_TEST_PURGE_FAIL=1 pend
+expect "негодное ядро снять не вышло — «НЕ ПЕРЕЗАГРУЖАЙСЯ» остаётся" grep -q "^XANMOD_RISK=нет годного" "$T/out"
+expect "…метка пакета на месте" test -e "$T/state5c/xanmod.pkg"
+ENABLE_XANMOD=0 pend
+expect "негодное ядро снято: образ, заголовки и метапакет — и только они" \
+    grep -qE "purge -y -qq linux-xanmod-x64v3 linux-image-$KV linux-headers-$KV\$" "$REC/calls"
+expect "…ребут не нужен, риска нет" test "$(grep -cE '^(REBOOT_NEEDED=0|XANMOD_RISK=)$' "$T/out")" = 2
+expect "…причина названа" grep -q 'к загрузке не годен (нет годного' "$T/out"
+expect "…метка пакета убрана" test ! -e "$T/state5c/xanmod.pkg"
+echo linux-xanmod-x64v3 > "$T/state5c/xanmod.pkg"; cp "$REC/pkgs.full" "$REC/pkgs"
+rm -f "$BIN/apt-get" "$BIN/dpkg" "$BIN/update-grub"
 echo x > "$T/boot/initrd.img-$KV"
 NA_TEST_INSTALL=ok pend
 expect "установка в этом прогоне: причина не задвоена" test "$(grep -o 'XanMod' "$T/out" | wc -l | tr -d ' ')" -le 2
@@ -753,10 +789,14 @@ expect "XanMod и так старший (Debian 13) — ничего не пиш
 : > "$T/boot/vmlinuz-7.0.0-60-generic"; echo 'GRUB_DEFAULT=saved' > "$T/etc/default/grub.d/50-ops.cfg"; gr
 expect "GRUB_DEFAULT=saved (закреплён оператором) — не трогаем, но говорим" grep -q 'GRUB закреплён на своём пункте (GRUB_DEFAULT=saved)' "$T/out"
 expect "…drop-in не создан" test ! -e "$T/etc/default/grub.d/98-na-xanmod.cfg"
+echo "GRUB_TOP_LEVEL=$T/boot/vmlinuz-7.0.0-60-generic" > "$T/etc/default/grub.d/50-ops.cfg"; : > "$T/boot/vmlinuz-6.18.70-x64v3-xanmod1"; gr
+expect "свой GRUB_TOP_LEVEL оператора не перебиваем" grep -q 'GRUB_TOP_LEVEL уже задан оператором' "$T/out"
+expect "…drop-in не создан" test ! -e "$T/etc/default/grub.d/98-na-xanmod.cfg"
 rm -f "$T/boot"/vmlinuz-* "$T/etc/default/grub" "$T/etc/default/grub.d"/*.cfg "$T/boot/grub/grub.cfg"
 
 echo "== 5e. оборванная установка ядра: причина видна, следующую сборку поверх не ставим =="
-awk '/^install_xanmod\(\) \{/{f=1} f{print} f && /^}$/{exit}' "$OPT" > "$T/inst-sec.sh"
+awk '/^xanmod_drop\(\) \{/{f=1} f{print} f && /^}$/{exit}' "$OPT" | "$REAL_SED" "s#/boot/#$T/boot/#g" > "$T/inst-sec.sh"
+awk '/^install_xanmod\(\) \{/{f=1} f{print} f && /^}$/{exit}' "$OPT" >> "$T/inst-sec.sh"
 cat > "$BIN/apt-get" <<'AG'
 #!/bin/sh
 echo "apt-get $*" >> "$REC/calls"
@@ -764,11 +804,13 @@ case "$*" in *install*)
     echo "pmstatus:linux-image:50.2500:Unpacking"
     echo "update-initramfs: failed: No space left on device"
     echo "E: Sub-process /usr/bin/dpkg returned an error code (1)" >&2; exit 100 ;;
+  *purge*) : > "$REC/pkgs"; : > "$REC/clean" ;;
 esac
 AG
 printf '#!/bin/sh\nexit 0\n' > "$BIN/apt-cache"
-printf '#!/bin/sh\necho "dpkg $*" >> "$REC/calls"\n[ "$1" = --audit ] && [ "${NA_TEST_AUDIT:-1}" = 1 ] && echo "The following packages are only half configured"\nexit 0\n' > "$BIN/dpkg"
-chmod +x "$BIN/apt-get" "$BIN/apt-cache" "$BIN/dpkg"
+printf '#!/bin/sh\necho "dpkg $*" >> "$REC/calls"\n[ "$1" = --audit ] && [ ! -e "$REC/clean" ] && [ "${NA_TEST_AUDIT:-1}" = 1 ] && echo "The following packages are only half configured"\nexit 0\n' > "$BIN/dpkg"
+printf '#!/bin/sh\necho 6.12.48+deb13-amd64\n' > "$BIN/uname"   # тесты гоняют и на машинах с XanMod
+chmod +x "$BIN/apt-get" "$BIN/apt-cache" "$BIN/dpkg" "$BIN/uname"
 cat > "$T/wrap-inst.sh" <<WRAP
 set -euo pipefail
 . "$REPO_ROOT/scripts/lib/common.sh"
@@ -780,17 +822,25 @@ xanmod_kver() { echo 6.18.69; }; xanmod_postcheck() { :; }; xanmod_grub_first() 
 r=0; install_xanmod || r=\$?
 echo "RC=\$r RISK=\$XANMOD_RISK NEED=\$REBOOT_NEEDED"
 WRAP
-ins() { rc=0; : > "$REC/calls"; "$WBASH" "$T/wrap-inst.sh" > "$T/out" 2>&1 || rc=$?; return 0; }
+ins() { rc=0; rm -f "$REC/clean"; : > "$REC/calls"; "$WBASH" "$T/wrap-inst.sh" > "$T/out" 2>&1 || rc=$?; return 0; }
+: > "$REC/pkgs"
 ins
 expect "причина из stdout dpkg показана (No space left)" grep -q 'No space left on device' "$T/out"
 expect "вторую сборку поверх недонастроенной не ставим" test "$(grep -c 'install -y' "$REC/calls")" = 1
 expect "риск записан — меню скажет «НЕ перезагружайся»" grep -q 'RC=1 RISK=установка linux-xanmod-lts-x64v3 оборвалась' "$T/out"
+# недоставленный пакет снимается (настроенные ядра — нет): нода остаётся на прежнем без «НЕ ПЕРЕЗАГРУЖАЙСЯ»
+printf '%s\n' "linux-xanmod-lts-x64v3 unpacked" "linux-image-6.18.69 half-configured" "linux-image-6.18.69-x64v3-xanmod2 half-configured" "linux-image-6.18.40-x64v3-xanmod1 installed" > "$REC/pkgs"
+ins
+expect "оборванная установка: недонастроенное ядро снято, риска нет" grep -q 'RC=1 RISK= NEED=0' "$T/out"
+expect "…снято только оно" grep -qE 'purge -y -qq linux-xanmod-lts-x64v3 linux-image-6.18.69-x64v3-xanmod2$' "$REC/calls"
+expect "…и сказано, что нода грузится в прежнее" grep -q 'недоставленное ядро снято, нода грузится в прежнее' "$T/out"
+: > "$REC/pkgs"
 NA_TEST_REPAIRED=1 ins
 expect "dpkg --configure -a докрутил — ядро считается установленным" grep -q 'RC=0 RISK= NEED=1' "$T/out"
 expect "…и порядок GRUB проверен" grep -qx 'GRUB-FIRST' "$T/out"
 NA_TEST_AUDIT=0 ins
 expect "отказ ДО распаковки (нет зависимостей) — пробуем следующую, как раньше" test "$(grep -c 'install -y' "$REC/calls")" = 2
-rm -f "$BIN/apt-get" "$BIN/apt-cache" "$BIN/dpkg" "$BIN/update-grub"
+rm -f "$BIN/apt-get" "$BIN/apt-cache" "$BIN/dpkg" "$BIN/update-grub" "$BIN/uname"
 
 # ════════════════════════════════════════════════════════════════════════════
 echo "== 6. common: default_iface и apt_install =="

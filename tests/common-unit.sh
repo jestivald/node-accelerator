@@ -238,6 +238,19 @@ check "default_iface: нода без IPv4 — по v6-маршруту" ens3 "$
 check "default_iface: IPv4 главнее" eth7 "$(NA_T_V4=eth7 run default_iface)"
 rm -f "$T/bin/ip"
 
+echo "== 9a. разбор адресов не зависит от вызывающего (v4.4) =="
+check "ip4_ok при IFS=, у вызывающего" "да нет" "$(run "IFS=,; ip4_ok 203.0.113.7 && printf 'да ' || printf 'нет '; ip4_ok 203.0.113.700 && printf да || printf нет")"
+check "ip6_ok при IFS=, у вызывающего" "да нет" "$(run "IFS=,; ip6_ok 2001:db8::7 && printf 'да ' || printf 'нет '; ip6_ok 2001:db8::12345 && printf да || printf нет")"
+check "v6_full: не адреса — как есть" "1::2::3 1:2:3:4:5:6:7: :1:2:3:4:5:6:7" "$(printf '1::2::3\n1:2:3:4:5:6:7:\n:1:2:3:4:5:6:7\n' | run v6_full_stream | paste -sd' ' -)"
+check "v6_full: края «::» разбираются" "0000:0000:0000:0000:0000:0000:0000:0001 2001:0db8:0000:0000:0000:0000:0000:0000/32" "$(printf '::1\n2001:db8::/32\n' | run v6_full_stream | paste -sd' ' -)"
+if command -v flock >/dev/null 2>&1; then
+    # фоновый процесс, унаследовавший замок, держал бы его и после выхода прогона
+    mkdir -p "$T/lk"
+    run "STATE_DIR='$T/lk'; na_lock protect; sleep 20 {NA_LOCK_FD}>&- & echo \$! > '$T/lk/pid'" >/dev/null
+    check "замок освобождён вместе с прогоном, фоновый процесс его не держит" взят "$(run "STATE_DIR='$T/lk'; na_lock protect && echo взят || echo занят")"
+    kill "$(cat "$T/lk/pid")" 2>/dev/null || true
+fi
+
 echo "== 9b. склейка auto-merge: a-b — один элемент (v4.4) =="
 cat > "$T/bin/nft" <<'NFTR'
 #!/bin/sh

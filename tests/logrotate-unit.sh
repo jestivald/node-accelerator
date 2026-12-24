@@ -145,6 +145,16 @@ expect "системный юнит замаскирован: rc=0" run_section
 expect "…тоже свой сервис" grep -qx 'Unit=na-logrotate.service' "$T/systemd/na-logrotate.timer"
 unset NA_TEST_LR_MASKED
 
+echo "== логи вне /var: системному сервису каталоги закрыты (ProtectSystem=full) =="
+RWF="$T/systemd/logrotate.service.d/50-na-node-logs.conf"
+expect_not "логи в /var — drop-in не нужен" test -e "$RWF"
+KEEP="$MASKS"; MASKS="$MASKS /usr/local/x-ui/*.log /usr/local/x-ui/access/*.log /etc/xray/logs/*.log"
+expect "секция отработала (rc=0)" run_section
+expect "каталоги своих масок открыты на запись, каждый один раз" test "$(grep '^ReadWritePaths' "$RWF" 2>/dev/null | paste -sd' ' -)" = "ReadWritePaths=-/usr/local/x-ui ReadWritePaths=-/usr/local/x-ui/access ReadWritePaths=-/etc/xray/logs"
+expect "…в секции [Service]" grep -qx '\[Service\]' "$RWF"
+MASKS="$KEEP"; expect "маски снова в /var (rc=0)" run_section
+expect_not "…и drop-in убран" test -e "$RWF"
+
 # ── Кейс 2: ре-ран на настроенной ноде (issue #24) ──────────────────────────────
 echo "== ре-ран (станса уже существует — #24) =="
 expect "ре-ран НЕ упал" run_section

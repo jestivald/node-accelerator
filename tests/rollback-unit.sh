@@ -128,6 +128,7 @@ install_all() {
     for f in na-bbr.conf na-conntrack.conf na-synproxy.conf; do : > "$S/etc/modules-load.d/$f"; done
     : > "$S/etc/systemd/system.conf.d/na-limits.conf"; : > "$S/etc/systemd/user.conf.d/na-limits.conf"
     : > "$S/etc/systemd/journald.conf.d/10-na-size.conf"; : > "$S/etc/logrotate.d/na-node-logs"
+    mkdir -p "$S/etc/systemd/system/logrotate.service.d"; : > "$S/etc/systemd/system/logrotate.service.d/50-na-node-logs.conf"
     for u in na-rps na-nic-tune na-cpu-perf na-thp-off na-zram na-mss-clamp na-logrotate na-firewall na-fleet-sync na-blocklist na-ctguard; do
         : > "$S/etc/systemd/system/$u.service"
     done
@@ -173,6 +174,7 @@ for f in na-fw-safety.pid safety-fired.last fleet-sync.last blocklist.last sysct
          safety.pending safety.confirmed fleet.nft fleet-names blocklist.nft blocklist.d; do
     gone "снят маркер: $f" "$STATE/$f"
 done
+gone "снят drop-in logrotate вместе с пустым каталогом" "$S/etc/systemd/system/logrotate.service.d"
 gone "снят сторож сейфти" "$S/usr/local/sbin/na-fw-safety-guard"
 gone "GRUB: «XanMod первым» снят" "$S/etc/default/grub.d/98-na-xanmod.cfg"
 kept "GRUB: чужой drop-in облачного образа на месте" "$S/etc/default/grub.d/50-cloudimg-settings.cfg"
@@ -412,6 +414,20 @@ gone "снят снимок governor" "$STATE/governor.orig"
 RB optimize
 check "без снимка NIC: до ребута" yes "$(seen 'NIC — до ребута (снимка нет)' "$T/out")"
 check "без снимка governor: до ребута" yes "$(seen 'governor — до ребута (снимка нет)' "$T/out")"
+
+# Realtek: TSO/SG «on» в снимке — выбор ядра 6.13+, с ними карта и зависает. Правило udev остаётся,
+# пока стоит XanMod: без него первый же ребут после отката вернул бы TSO.
+install_all
+mkdir -p "$S/sys/class/net/eth-example/device" "$S/etc/udev/rules.d"
+ln -sfn ../../bus/pci/drivers/r8169 "$S/sys/class/net/eth-example/device/driver"
+printf 'nic\teth-example\ntcp-segmentation-offload\ton\ngeneric-receive-offload\toff\nscatter-gather\ton\n' > "$STATE/nic-orig.tsv"
+: > "$S/etc/udev/rules.d/95-na-r8169.rules"; touch "$S/boot/vmlinuz-6.18.69-x64v3-xanmod2"
+RB optimize
+check "r8169: TSO/SG из снимка не включаются, остальное возвращается" "ethtool -K eth-example gro off" "$(awk '/^ethtool -K/' "$T/calls")"
+kept "r8169: правило udev оставлено вместе с ядром XanMod" "$S/etc/udev/rules.d/95-na-r8169.rules"
+check "…и сказано почему" yes "$(seen 'пока стоит ядро XanMod' "$T/out")"
+rm -f "$S/boot/vmlinuz-6.18.69-x64v3-xanmod2"; RB optimize
+gone "ядра XanMod нет — правило снято" "$S/etc/udev/rules.d/95-na-r8169.rules"
 
 echo "== 14. swapfile: активный, неактивный и чужой =="
 swap_fixture() {

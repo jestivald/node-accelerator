@@ -60,6 +60,8 @@ case "$op" in
       while [ $# -ge 2 ]; do
           case "$1" in tso) f=tcp-segmentation-offload ;; sg) f=scatter-gather ;; gro) f=generic-receive-offload ;; lro) f=large-receive-offload ;; gso) f=generic-segmentation-offload ;; *) exit 1 ;; esac
           grep -q "^$f	.*fixed" "$d/feat" && exit 1
+          # как ядро: TSO без SG остаётся выключенным, а команда при этом «успешна»
+          if [ "$1 $2" = "tso on" ] && grep -q '^scatter-gather	off' "$d/feat"; then shift 2; continue; fi
           awk -F'\t' -v OFS='\t' -v f="$f" -v v="$2" '$1 == f { $2 = v } f == "scatter-gather" && v == "off" && ($1 == "tcp-segmentation-offload" || $1 == "generic-segmentation-offload") { $2 = "off" } { print }' "$d/feat" > "$d/feat.n" && mv "$d/feat.n" "$d/feat"
           shift 2
       done ;;
@@ -129,6 +131,13 @@ check "TSO, включённый до v4.4, выключен" off "$(ft eth0 tcp
 check "SG тоже (дефолт драйвера)" off "$(ft eth0 scatter-gather)"
 check "rc=0" 0 "$rc"
 has "маркер с фактами: драйвер и tso=off" "driver=r8169 ring=н/д gro=on tso=off" "$T/out"
+# default route на мосту: карта Realtek под ним — не «основной интерфейс», но зависает так же
+mk eth0 r8169 - on on; mkdir -p "$SYS/br0" "$T/nic/br0"; echo 1000 > "$SYS/br0/tx_queue_len"; : > "$T/nic/br0/ring"
+printf 'tcp-segmentation-offload\ton\ngeneric-receive-offload\ton\n' > "$T/nic/br0/feat"
+run br0
+check "r8169 под мостом: TSO и SG выключены на самой карте" "off off" "$(ft eth0 tcp-segmentation-offload) $(ft eth0 scatter-gather)"
+has "…и карта названа" "na-nic: r8169 eth0 tso=off sg=off" "$T/out"
+drop br0
 
 echo "== 2. прочие карты: решение драйвера не трогаем =="
 mk eth0 ixgbe "512 4096 512 4096" on on; run eth0
@@ -136,8 +145,8 @@ check "TSO остался как был" on "$(ft eth0 tcp-segmentation-offload)
 hasnt "ethtool -K tso не звали" "tso" "$T/calls"
 mk eth0 e1000e "256 4096 256 4096" on on; NA_TSO=off run eth0
 check "NA_TSO=off — выключен явно" off "$(ft eth0 tcp-segmentation-offload)"
-mk eth0 r8169 - off on; NA_TSO=on run eth0
-check "NA_TSO=on — выбор оператора сильнее (и на r8169)" on "$(ft eth0 tcp-segmentation-offload)"
+mk eth0 r8169 - off off; NA_TSO=on run eth0
+check "NA_TSO=on — выбор оператора сильнее (и на r8169), SG включается вместе с ним" "on on" "$(ft eth0 tcp-segmentation-offload) $(ft eth0 scatter-gather)"
 mk eth0 ixgbe "4096 4096 4096 4096" on on off on; run eth0
 check "GRO включается" on "$(ft eth0 generic-receive-offload)"
 check "LRO выключается" off "$(ft eth0 large-receive-offload)"
@@ -170,12 +179,14 @@ check "интерфейса нет → exit 1 (юнит failed, а не зелё
 
 echo "== 5. секция optimize: юнит, снимок, qdisc =="
 awk '/^# ─── 6\. NIC tuning/{f=1} /^# ─── 6b\./{f=0} f' "$REPO_ROOT/scripts/optimize.sh" \
-    | sed -e "s#/etc/systemd/system/#$T/units/#g" -e "s#/usr/local/sbin/#$T/sbin/#g" -e "s#/sys/class/net#$SYS#g" > "$T/sec.sh"
+    | sed -e "s#/etc/systemd/system/#$T/units/#g" -e "s#/usr/local/sbin/#$T/sbin/#g" -e "s#/sys/class/net#$SYS#g" -e "s#/etc/udev/rules.d/#$T/udev/#g" > "$T/sec.sh"
+RULE="$T/udev/95-na-r8169.rules"
 [ -s "$T/sec.sh" ] || { echo "[x] не смог извлечь секцию 6"; exit 1; }
 cat > "$T/wrap.sh" <<WRAP
 set -euo pipefail
 . "$REPO_ROOT/scripts/lib/common.sh"
 STATE_DIR="$T/state"; NIC="\${NIC-eth0}"; QDISC="\${QDISC:-fq}"
+nic_driver() { basename "\$(readlink "$SYS/\$1/device/driver")"; }
 . "$T/sec.sh"
 WRAP
 sec() { rc=0; "$WBASH" "$T/wrap.sh" > "$T/out" 2>&1 || rc=$?; }
@@ -189,7 +200,20 @@ has "юнит перезапускается при каждом прогоне"
 has "снимок: исходный txqueuelen" "txqueuelen	1000" "$T/state/nic-orig.tsv"
 has "снимок: исходный TSO" "tcp-segmentation-offload	off" "$T/state/nic-orig.tsv"
 hasnt "снимок: [fixed] не пишем" "large-receive-offload" "$T/state/nic-orig.tsv"
-has "про r8169 сказано вслух" "Realtek r8169: TSO/SG выключены" "$T/out"
+has "про r8169 сказано вслух" "Realtek r8169 (eth0): TSO/SG выключены" "$T/out"
+# ядро 6.13+ включает TSO само при каждом появлении карты: юнит срабатывает позже, а после отката его нет
+has "r8169: закреплено правилом udev" 'DRIVERS=="r8169", RUN+="/usr/sbin/ethtool -K $name tso off sg off"' "$RULE"
+NA_TSO=on sec; check "NA_TSO=on — правило снято" no "$([ -e "$RULE" ] && echo yes || echo no)"
+sec; check "снова auto — правило вернулось" yes "$([ -e "$RULE" ] && echo yes || echo no)"
+echo "qdisc fq 0: root refcnt 2" > "$T/qdisc"
+drop eth0; mk eth0 ixgbe "4096 4096 4096 4096" on on; sec
+check "карты Realtek нет — правило не нужно" no "$([ -e "$RULE" ] && echo yes || echo no)"
+drop eth0; mk eth0 e1000e "4096 4096 4096 4096" on on
+printf '[Service]\nExecStart=/bin/sh -c "ethtool -K eth0 gro on gso on tso on"\n' > "$T/units/na-nic-tune.service"; sec
+has "e1000e после прежней версии: TSO мог включить наш же юнит — сказано" "eth0 (e1000e): TSO мог включить na-nic-tune прежней версии" "$T/out"
+sec; hasnt "…один раз, а не на каждом прогоне" "прежней версии" "$T/out"
+rm -f "$T/state/nic-orig.tsv" "$T/units/na-nic-tune.service"; drop eth0; mk eth0 r8169 - off off
+echo "qdisc fq_codel 0: root refcnt 2 limit 10240p" > "$T/qdisc"; sec
 has "qdisc сменён на ходу" "qdisc на eth0: fq — применён на ходу" "$T/out"
 check "остался дефолтный handle 0: (как после ребута)" "qdisc fq 0: root refcnt 2" "$(cat "$T/qdisc")"
 cp "$T/state/nic-orig.tsv" "$T/snap1"; : > "$T/calls"; sec
@@ -197,6 +221,10 @@ check "ре-ран снимок не переписывает" "$(cat "$T/snap1"
 hasnt "ре-ран qdisc не трогает" "tc qdisc replace" "$T/calls"
 printf 'qdisc mq 0: root\nqdisc fq_codel 0: parent :2\nqdisc fq_codel 0: parent :1\n' > "$T/qdisc"; sec
 has "mq: дочерние стали fq" "qdisc на eth0: mq (fq) — применён на ходу" "$T/out"
+# clsact/ingress — точки для фильтров: igb с ними давал «fq,clsact» — корень менялся на каждом прогоне
+printf 'qdisc mq 0: root\nqdisc fq 0: parent :2\nqdisc fq 0: parent :1\nqdisc clsact ffff: parent ffff:fff1\n' > "$T/qdisc"; : > "$T/calls"; sec
+has "clsact рядом с mq не мешает" "qdisc на eth0: mq (fq)" "$T/out"
+hasnt "…и корень не трогаем" "tc qdisc replace" "$T/calls"
 echo "qdisc cake 8001: root refcnt 2 bandwidth 500Mbit" > "$T/qdisc"; : > "$T/calls"; sec
 has "ручной шейпер назван" "qdisc на eth0: cake (8001:) задан вручную — не трогаю" "$T/out"
 check "и не тронут" "qdisc cake 8001: root refcnt 2 bandwidth 500Mbit" "$(cat "$T/qdisc")"

@@ -188,7 +188,7 @@ nft_set_replace() {
 # protect честно писал «ничего не применено». Октет с ведущим нулём — тоже отказ: одни
 # утилиты читают 010 как 8, другие как 10.
 ip4_ok() {
-    local a="${1%%/*}" o
+    local a="${1%%/*}" o IFS=' '
     [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] || return 1
     if [[ "$1" == */* ]]; then (( 10#${1#*/} <= 32 )) || return 1; fi
     for o in ${a//./ }; do
@@ -197,7 +197,7 @@ ip4_ok() {
     return 0
 }
 ip6_ok() {
-    local a="${1%%/*}" g n=0
+    local a="${1%%/*}" g n=0 IFS=' '
     [[ "$1" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ && "$a" == *:* ]] || return 1
     if [[ "$1" == */* ]]; then (( 10#${1#*/} <= 128 )) || return 1; fi
     # не больше одного «::», одиночное двоеточие с краю — обрывок адреса
@@ -213,10 +213,12 @@ ip6_ok() {
 v6_full_stream() {
     awk '
         function pad(g) { return substr("0000" g, length(g) + 1) }
-        function norm(a,   n, l, r, nl, nr, i, out, cnt, L, R, sfx) {
+        function norm(a,   n, l, r, nl, nr, i, out, cnt, L, R, sfx, t) {
             sfx = ""; if ((i = index(a, "/"))) { sfx = substr(a, i); a = substr(a, 1, i - 1) }
             a = tolower(a)
-            if (a !~ /^[0-9a-f:]+$/ || a !~ /:/ || a ~ /:::/) return a sfx
+            # два «::» или одиночное двоеточие с краю — не адрес
+            t = a
+            if (a !~ /^[0-9a-f:]+$/ || a !~ /:/ || a ~ /:::/ || a ~ /^:[^:]/ || a ~ /[^:]:$/ || gsub(/::/, "", t) > 1) return a sfx
             n = index(a, "::")
             if (n) { l = substr(a, 1, n - 1); r = substr(a, n + 2)
                      nl = (l == "" ? 0 : split(l, L, ":")); nr = (r == "" ? 0 : split(r, R, ":")) }
@@ -606,9 +608,10 @@ na_confirm_cmd() {
 # прогон берёт замок на НОВЫЙ inode и идёт параллельно с тем, кто держит старый. rc=1 — занят.
 na_lock() {
     [[ "${NA_NO_LOCK:-0}" != "1" ]] && command -v flock >/dev/null 2>&1 && mkdir -p "$STATE_DIR" 2>/dev/null || return 0
-    local fd
-    { exec {fd}>"$STATE_DIR/$1.lock"; } 2>/dev/null || return 0
-    flock -n "$fd"
+    # номер — наружу: фоновый процесс, унаследовавший его, держал бы замок и после нашего выхода
+    # (закрывать: `cmd {NA_LOCK_FD}>&- &`)
+    { exec {NA_LOCK_FD}>"$STATE_DIR/$1.lock"; } 2>/dev/null || return 0
+    flock -n "$NA_LOCK_FD"
 }
 # Куда install.sh кладёт скрипты для постоянных CLI-обёрток (na-diagnose / na-report).
 # curl|bash гоняет модули из временной папки → без персиста на ноде НЕ остаётся

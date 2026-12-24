@@ -125,7 +125,9 @@ rollback_optimize() {
     # это данные оператора, а не наш артефакт.
     systemctl disable --now na-logrotate.timer   >/dev/null 2>&1 || true
     systemctl disable --now na-logrotate.service >/dev/null 2>&1 || true
-    rm -f /etc/systemd/system/na-logrotate.timer /etc/systemd/system/na-logrotate.service
+    rm -f /etc/systemd/system/na-logrotate.timer /etc/systemd/system/na-logrotate.service \
+          /etc/systemd/system/logrotate.service.d/50-na-node-logs.conf
+    rmdir /etc/systemd/system/logrotate.service.d 2>/dev/null || true
     rm -f /etc/logrotate.d/na-node-logs
 
     # swapoff возвращает ошибку для уже выключенного файла, хотя его можно
@@ -238,10 +240,11 @@ rollback_optimize() {
 
     # Без восстановления снимка старые offload и governor жили до ребута,
     # хотя юниты уже сняты. Изменение колец сбрасывает линк, их оставляем.
-    local nic_snap="$STATE_DIR/nic-orig.tsv" nic_restore feature flag
+    local nic_snap="$STATE_DIR/nic-orig.tsv" nic_restore nic_drv feature flag
     if [[ -s "$nic_snap" ]]; then
         nic_restore="$(awk -F '\t' '$1 == "nic" { print $2; exit }' "$nic_snap")"
         if [[ -n "$nic_restore" && -d "/sys/class/net/$nic_restore" ]]; then
+            nic_drv="$(readlink "/sys/class/net/$nic_restore/device/driver" 2>/dev/null)"; nic_drv="${nic_drv##*/}"
             v="$(awk -F '\t' '$1 == "txqueuelen" { print $2; exit }' "$nic_snap")"
             if [[ "$v" =~ ^[0-9]+$ ]]; then
                 ip link set dev "$nic_restore" txqueuelen "$v" 2>/dev/null || warn "$nic_restore: не восстановлен txqueuelen — до ребута"
@@ -256,6 +259,8 @@ rollback_optimize() {
                 esac
                 v="$(awk -F '\t' -v k="$feature" '$1 == k { print $2; exit }' "$nic_snap")"
                 [[ "$v" == on || "$v" == off ]] || continue
+                # r8169: включённые TSO/SG в снимке — выбор ядра 6.13+, с ними карта и зависает
+                [[ "$nic_drv" == r8169 && "$v" == on && ( "$flag" == tso || "$flag" == sg ) ]] && continue
                 ethtool -K "$nic_restore" "$flag" "$v" 2>/dev/null || warn "$nic_restore: не восстановлен $flag — до ребута"
             done
         else
@@ -309,6 +314,14 @@ rollback_optimize() {
     fi
 
     if [[ -f "$STATE_DIR/xanmod.pkg" ]]; then rollback_xanmod; fi
+    # Realtek: ядро XanMod само включает TSO/SG, и без правила карта зависла бы после первого же ребута.
+    # Уходит вместе с ядром.
+    local r8169_rule=/etc/udev/rules.d/95-na-r8169.rules
+    if [[ -f "$r8169_rule" ]]; then
+        if compgen -G '/boot/vmlinuz-*xanmod*' >/dev/null; then
+            info "оставлено $r8169_rule: пока стоит ядро XanMod, без него карта Realtek r8169 может зависнуть (снимется вместе с ядром)"
+        else rm -f "$r8169_rule"; fi
+    fi
     rm -f "$STATE_DIR/optimize.installed" "$CONF_DIR/optimize.conf"
     info "Runtime после отката optimize: ${rt%; }. Лимиты nofile для сервисов — после ребута; XanMod — по флагу"
 }
