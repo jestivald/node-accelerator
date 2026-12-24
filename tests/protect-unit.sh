@@ -574,8 +574,9 @@ SCN
     printf 'token=17-42\ndeadline=1\ndelay=300\nboot_id=x\n' > "$F/state/safety.pending"
     : > "$F/active/na-fw-safety.timer"; : > "$F/systemctl.log"
     rc=0; OUT="$(fw confirm)" || rc=$?
-    check "confirm: таймер остановлен, взвод снят, метка подтверждения записана" "0|1|1|17-42|0" \
-          "$rc|$(grep -c 'доступ подтверждён' <<<"$OUT")|$(grep -c '^stop na-fw-safety.timer$' "$F/systemctl.log")|$(cat "$F/state/safety.confirmed")|$(ls "$F/state/safety.pending" 2>/dev/null | wc -l | tr -d ' ')"
+    # запись о взводе уходит ПЕРЕИМЕНОВАНИЕМ и до остановки таймера: откат, стартовавший в ту же секунду, её не найдёт
+    check "confirm: таймер остановлен, взвод снят" "0|1|1|token=17-42|0" \
+          "$rc|$(grep -c 'доступ подтверждён' <<<"$OUT")|$(grep -c '^stop na-fw-safety.timer$' "$F/systemctl.log")|$(head -1 "$F/state/safety.confirmed")|$(ls "$F/state/safety.pending" 2>/dev/null | wc -l | tr -d ' ')"
     check "confirm без взвода — «подтверждать нечего»" 1 "$(fw confirm | grep -c 'подтверждать нечего')"
     : > "$F/notable"; rc=0; OUT="$(fw confirm)" || rc=$?; rm -f "$F/notable"
     check "confirm, когда сейфти уже сработал, — ошибка, а не «подтверждено»" "1|1" "$rc|$(grep -c 'защиты сейчас НЕТ' <<<"$OUT")"

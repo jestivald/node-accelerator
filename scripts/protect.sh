@@ -769,96 +769,108 @@ cs_allowlist_sync() {
 # оставался enabled — доступ возвращался, оператор видел живой бокс и уходил, а ПЕРВЫЙ
 # ЖЕ ребут применял тот самый локаут-руллсет заново, теперь уже без всякого сейфти.
 #
-# Ребут внутри окна (доступ отрезан → перезагрузка из панели хостера, первое, что делают)
-# снимал таймер вместе с памятью, а автозагрузка возвращала те же правила — уже без всякой
-# подстраховки. Поэтому взвод записан на диск ($STATE_DIR/safety.pending: метка, конец окна,
-# boot_id), и na-firewall.service, поднимая правила на буте, взводит таймер заново, если нода
-# перезагрузилась раньше конца окна и доступ никто не подтвердил. Взводит в обоих случаях один и
-# тот же хелпер — na-fw-safety-guard.
+# Ребут внутри окна (доступ отрезан → перезагрузка из панели хостера, первое, что делают) до
+# v4.4 снимал подстраховку: таймер был transient, жил в памяти, а автозагрузка возвращала те же
+# правила уже без него. Теперь таймер — обычный юнит на диске, а взвод — файл safety.pending: пока он
+# есть, таймер запускает сам systemd на каждом буте (ConditionPathExists). Из na-firewall.service его
+# взводить нельзя: `systemd-run` на раннем буте ждёт системную шину, та — sysinit.target, а в облачных
+# образах sysinit ждёт сеть, которая стоит за нашим юнитом, — нода не поднималась вовсе.
+# Кто первым забрал safety.pending, тот и решил: откат — снимать правила, подтверждение — нет.
 SAFETY_PENDING="$STATE_DIR/safety.pending"
 write_safety_revert() {
     cat > /usr/local/sbin/na-fw-safety-revert <<'SREV'
 #!/bin/sh
 # na-fw-safety-revert [<метка>] — аварийный откат файрвола (ставится protect.sh, снимается rollback).
 S=/var/lib/node-accelerator
+# метка — у запасного таймера (nohup): от прошлого прогона он не вправе снять новые правила
+[ -z "${1:-}" ] || [ "$(sed -n 's/^token=//p' "$S/safety.pending" 2>/dev/null | head -n 1)" = "$1" ] || exit 0
 # доступ подтвердили в ту же секунду, когда таймер уже запустил нас, — откатывать нечего
-[ -n "${1:-}" ] && [ "$(cat "$S/safety.confirmed" 2>/dev/null)" = "$1" ] && exit 0
+mv "$S/safety.pending" "$S/safety.firing" 2>/dev/null || exit 0
 /usr/sbin/nft delete table inet na_filter 2>/dev/null
 systemctl disable na-firewall.service >/dev/null 2>&1
-mkdir -p "$S" 2>/dev/null
 date +%s > "$S/safety-fired.last" 2>/dev/null
-rm -f "$S/na-fw-safety.pid" "$S/safety.pending" 2>/dev/null
+rm -f "$S/na-fw-safety.pid" "$S/safety.firing" 2>/dev/null
 logger -t na-fw-safety "СЕЙФТИ СРАБОТАЛ: na_filter удалена, автозагрузка правил выключена — защиты сейчас НЕТ, нужен повторный прогон protect"
 exit 0
 SREV
+    # Сторож живёт ровно столько, сколько таймер (BindsTo): `systemctl stop na-fw-safety.timer` —
+    # привычное подтверждение доступа — останавливает и его, и взвод снимается. При выключении ноды —
+    # нет: запись остаётся, и таймер запустится на буте. Сам таймер, сработав, гаснет только после
+    # отката, когда запись уже забрана.
     cat > /usr/local/sbin/na-fw-safety-guard <<'SGRD'
 #!/bin/sh
-# na-fw-safety-guard arm|boot|stopped — сейфти-таймер и перезагрузка (ставит protect.sh, снимает rollback).
-#   arm <метка> <секунд> — записать взвод на диск и запустить таймер; rc=1 — systemd-run не сработал;
-#   stopped — таймер na-fw-safety остановили: руками — это подтверждение доступа, забываем о
-#             взводе; при выключении ноды — нет, запись остаётся для boot;
-#   boot    — правила подняты на буте: нода перезагрузилась раньше конца окна, и доступ не
-#             подтверждён → взводим таймер заново.
-P=/var/lib/node-accelerator/safety.pending
-val() { sed -n "s/^$1=//p" "$P" 2>/dev/null | head -n 1; }
-bid() { cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
-arm() {
-    printf 'token=%s\ndeadline=%s\ndelay=%s\nboot_id=%s\n' "$1" "$(( $(date +%s) + $2 ))" "$2" "$(bid)" > "$P"
-    # --no-block: на буте нас запускает na-firewall.service, а таймер ждёт sysinit.target
-    systemd-run --quiet --no-block --unit=na-fw-safety --on-active="${2}s" \
-        /usr/local/sbin/na-fw-safety-revert "$1" >/dev/null 2>&1 || return 1
-    # сторож живёт ровно столько, сколько таймер (BindsTo): `systemctl stop na-fw-safety.timer` —
-    # привычное подтверждение — останавливает и его
-    systemd-run --quiet --no-block --unit=na-fw-safety-guard -p Type=oneshot -p RemainAfterExit=yes \
-        -p BindsTo=na-fw-safety.timer -p After=na-fw-safety.timer \
-        -p "ExecStop=/usr/local/sbin/na-fw-safety-guard stopped" /bin/true >/dev/null 2>&1
-    return 0
-}
-case "${1:-}" in
-arm)
-    arm "$2" "$3" ;;
-stopped)
-    [ "$(systemctl is-system-running 2>/dev/null)" = stopping ] || rm -f "$P"
-    exit 0 ;;
-boot)
-    [ -s "$P" ] && [ "$(val boot_id)" != "$(bid)" ] || exit 0
-    end="$(val deadline)"; delay="$(val delay)"; tok="$(val token)"
-    up="$(cut -d. -f1 /proc/uptime 2>/dev/null)"
-    case "$end" in ""|*[!0-9]*) rm -f "$P"; exit 0 ;; esac
-    case "$delay" in ""|*[!0-9]*) delay=300 ;; esac
-    # перезагрузка ПОСЛЕ конца окна: таймер сработал бы и выключил автозагрузку — раз мы здесь,
-    # его сняли
-    if [ $(( $(date +%s) - ${up:-0} )) -ge "$end" ]; then rm -f "$P"; exit 0; fi
-    arm "$tok" "$delay" \
-        && logger -t na-fw-safety "нода перезагрузилась до подтверждения доступа — сейфти взведён заново на ${delay}s (подтвердить: na-fw confirm)"
-    exit 0 ;;
-*)  exit 64 ;;
-esac
+# na-fw-safety-guard — таймер na-fw-safety остановлен: руками — доступ подтверждён, при выключении
+# ноды — нет (ставит protect.sh, снимает rollback).
+[ "$(systemctl is-system-running 2>/dev/null)" = stopping ] || rm -f /var/lib/node-accelerator/safety.pending
+exit 0
 SGRD
     chmod +x /usr/local/sbin/na-fw-safety-revert /usr/local/sbin/na-fw-safety-guard
+    cat > /etc/systemd/system/na-fw-safety.service <<'EOF'
+[Unit]
+Description=node-accelerator: доступ не подтверждён — снять na_filter и автозагрузку правил
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/na-fw-safety-revert
+EOF
+    cat > /etc/systemd/system/na-fw-safety.timer <<EOF
+[Unit]
+Description=node-accelerator: сейфти-таймер (подтвердить доступ: na-fw confirm)
+ConditionPathExists=$SAFETY_PENDING
+[Timer]
+OnActiveSec=${SAFETY_DELAY}s
+AccuracySec=1s
+RemainAfterElapse=no
+[Install]
+WantedBy=timers.target
+EOF
+    cat > /etc/systemd/system/na-fw-safety-guard.service <<EOF
+[Unit]
+Description=node-accelerator: остановка сейфти-таймера руками — подтверждение доступа
+ConditionPathExists=$SAFETY_PENDING
+BindsTo=na-fw-safety.timer
+After=na-fw-safety.timer
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/na-fw-safety-guard
+[Install]
+WantedBy=na-fw-safety.timer
+EOF
+}
+
+# safety_wait — откат уже выполняется: ждём, чем он кончится (до 5 с)
+safety_wait() {
+    local _i
+    for _i in 1 2 3 4 5 6 7 8 9 10; do systemctl is-active --quiet na-fw-safety.service 2>/dev/null || break; sleep 0.5; done
+    return 0
 }
 
 arm_safety() {
     [[ "$DRY_RUN" == "1" ]] && return 0
     title "Подстраховка от блокировки"
     warn "Если SSH отвалится — через ${SAFETY_DELAY}s na_filter удалится И автозагрузка правил выключится (доступ вернётся, в т.ч. после ребута)."
-    write_safety_revert
     local tok pid pidf="$STATE_DIR/na-fw-safety.pid" logf="$STATE_DIR/na-fw-safety.log"
     tok="$(date +%s)-$$"
     mkdir -p "$STATE_DIR"
     # запасной таймер прошлого прогона — раньше он переживал взвод через systemd-run и снимал
     # уже НОВЫЕ правила
     pid="$(na_safety_pid "$pidf" || true)"; [[ -n "$pid" ]] && { kill "$pid" 2>/dev/null || true; }
-    # старого сторожа — первым и с ожиданием: его ExecStop убирает запись о взводе, и сделай он
-    # это после новой записи, новое окно осталось бы без неё
-    systemctl stop na-fw-safety-guard.service 2>/dev/null || true
+    # таймер прошлого прогона (до v4.4 — transient с тем же именем) и начатый им откат — до конца: он не
+    # должен забрать новую запись о взводе
     systemctl stop na-fw-safety.timer 2>/dev/null || true
-    systemctl reset-failed na-fw-safety-guard.service na-fw-safety.service 2>/dev/null || true
-    rm -f "$pidf" "$STATE_DIR/safety.confirmed"
-    if command -v systemd-run >/dev/null 2>&1 && /usr/local/sbin/na-fw-safety-guard arm "$tok" "$SAFETY_DELAY"; then
+    systemctl stop na-fw-safety-guard.service 2>/dev/null || true
+    safety_wait
+    systemctl reset-failed na-fw-safety.timer na-fw-safety.service na-fw-safety-guard.service 2>/dev/null || true
+    rm -f "$pidf" "$STATE_DIR/safety.confirmed" "$STATE_DIR/safety.firing"
+    write_safety_revert
+    printf 'token=%s\narmed_at=%s\ndelay=%s\n' "$tok" "$(date +%s)" "$SAFETY_DELAY" > "$SAFETY_PENDING"
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable na-fw-safety.timer na-fw-safety-guard.service >/dev/null 2>&1 || true
+    if systemctl restart na-fw-safety.timer >/dev/null 2>&1 && systemctl is-active --quiet na-fw-safety.timer 2>/dev/null; then
         ok "safety: systemd-таймер na-fw-safety на ${SAFETY_DELAY}s"; return 0
     fi
-    # fallback (нет systemd-run): nohup-таймер. Стейт в $STATE_DIR (root-only), НЕ в общей
+    # fallback (systemd таймер не взял): nohup-таймер. Стейт в $STATE_DIR (root-only), НЕ в общей
     # /tmp — убирает симлинк/TOCTOU через предсказуемый путь. SAFETY_DELAY и pid передаём
     # позиционными аргументами в sh -c (без интерполяции в строку оболочки).
     # 9>&- — лок protect (exec 9> в начале прогона) фоновому таймеру не нужен: унаследовав
@@ -870,14 +882,13 @@ arm_safety() {
     ok "safety: nohup pid $(cat "$pidf")"
 }
 disarm_safety() {
-    local pid _i pidf="$STATE_DIR/na-fw-safety.pid"
-    # метка — первой: таймер мог сработать прямо сейчас, и revert уже стартует
-    sed -n 's/^token=//p' "$SAFETY_PENDING" 2>/dev/null > "$STATE_DIR/safety.confirmed" || true
+    local pid pidf="$STATE_DIR/na-fw-safety.pid"
+    # запись о взводе — первой: таймер мог сработать прямо сейчас, и откат без неё ничего не тронет
+    mv -f "$SAFETY_PENDING" "$STATE_DIR/safety.confirmed" 2>/dev/null || true
     systemctl stop na-fw-safety.timer 2>/dev/null || true
     pid="$(na_safety_pid "$pidf" || true)"; [[ -n "$pid" ]] && { kill "$pid" 2>/dev/null || true; }
-    # откат уже выполняется — ждём, чем он кончится: проверка «таблица на месте» идёт сразу после нас
-    for _i in 1 2 3 4 5 6 7 8 9 10; do systemctl is-active --quiet na-fw-safety.service 2>/dev/null || break; sleep 0.5; done
-    rm -f "$pidf" "$SAFETY_PENDING"
+    safety_wait   # проверка «таблица на месте» идёт сразу после нас
+    rm -f "$pidf"
 }
 
 # ─── FW_MODE=skip: nftables-файрвол не ставим ────────────────────────────────
@@ -1916,7 +1927,6 @@ ExecStart=/usr/sbin/nft -f $NFT_FILE
 # первого тика (а при лежащей панели — неограниченно) нода жила без них
 ExecStartPost=-/usr/sbin/nft -f $STATE_DIR/fleet.nft
 ExecStartPost=-/usr/sbin/nft -f $STATE_DIR/blocklist.nft
-ExecStartPost=-/usr/local/sbin/na-fw-safety-guard boot
 ExecReload=/usr/sbin/nft -f $NFT_FILE
 ExecReload=-/usr/sbin/nft -f $STATE_DIR/fleet.nft
 ExecReload=-/usr/sbin/nft -f $STATE_DIR/blocklist.nft
@@ -2724,16 +2734,15 @@ case "$cmd" in
         # Без лока: protect, спросив «Соединение работает?», держит его, пока ждёт ответа, а
         # подтверждают как раз из второго окна.
         pend="$STATE_DIR/safety.pending"; pidf="$STATE_DIR/na-fw-safety.pid"; armed=0
-        tok="$(sed -n 's/^token=//p' "$pend" 2>/dev/null | head -n 1 || true)"
         pid="$(na_safety_pid "$pidf" || true)"
-        if [[ -n "$tok$pid" ]] || systemctl is-active --quiet na-fw-safety.timer 2>/dev/null; then armed=1; fi
-        # метка — первой: таймер мог сработать прямо сейчас, и откат сверяется с ней
-        if [[ -n "$tok" ]]; then printf '%s\n' "$tok" > "$STATE_DIR/safety.confirmed"; fi
+        if [[ -n "$pid" ]] || systemctl is-active --quiet na-fw-safety.timer 2>/dev/null; then armed=1; fi
+        # запись о взводе — первой: таймер мог сработать прямо сейчас, и откат без неё ничего не тронет
+        if mv -f "$pend" "$STATE_DIR/safety.confirmed" 2>/dev/null; then armed=1; fi
         systemctl stop na-fw-safety.timer 2>/dev/null || true
         if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
         # откат уже выполняется — ждём, чем он кончится, иначе таблица исчезла бы после «подтверждено»
         for _ in 1 2 3 4 5 6 7 8 9 10; do systemctl is-active --quiet na-fw-safety.service 2>/dev/null || break; sleep 0.5; done
-        rm -f "$pend" "$pidf"
+        rm -f "$pidf"
         has_table || die "таблицы na_filter нет: сейфти уже сработал (или protect не применён) — защиты сейчас НЕТ. Повтори protect, SAFETY_DELAY=… побольше"
         if [[ "$armed" == 1 ]]; then say "доступ подтверждён: сейфти снят, правила остаются и переживут перезагрузку"
         else say "сейфти не взведён — подтверждать нечего, na_filter на месте"; fi ;;

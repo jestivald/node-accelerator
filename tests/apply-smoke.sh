@@ -16,19 +16,24 @@ trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/sys" "$T/sbin" "$T/modload" "$T/conf" "$T/state" "$T/backup" "$T/sysctl.d"
 cp -r "$REPO_ROOT/scripts" "$T/scripts"
 
-# Перенаправляем хардкод-системные пути на писабельные /tmp (portable sed: без -i).
+# Перенаправляем хардкод-системные пути на писабельные /tmp (portable sed: без -i). nft — тоже:
+# сгенерированный откат зовёт его полным путём, и набор, запущенный от root на живой ноде, снял бы
+# с неё настоящую таблицу.
 P="$T/scripts/protect.sh"
 sed -e "s#/etc/systemd/system/#$T/sys/#g" \
     -e "s#/usr/local/sbin/#$T/sbin/#g" \
     -e "s#/etc/modules-load.d/#$T/modload/#g" \
     -e "s#/etc/sysctl.d/#$T/sysctl.d/#g" \
     -e "s#/var/lib/node-accelerator#$T/state#g" \
+    -e "s#/usr/sbin/nft#$T/bin/nft#g" \
     "$P" > "$P.tmp" && mv "$P.tmp" "$P"
 
 # Стаб-бинари (no-op) в PATH.
 for c in systemctl nft sysctl conntrack sleep; do
     printf '#!/bin/sh\nexit 0\n' > "$T/bin/$c"; chmod +x "$T/bin/$c"
 done
+# …но запасной таймер сейфти (sleep SAFETY_DELAY) срабатывать мгновенно не должен
+printf '#!/bin/sh\n[ "$1" = 300 ] && exec /bin/sleep 5\nexit 0\n' > "$T/bin/sleep"
 # systemd-run и modprobe пишут, с чем их звали
 for c in systemd-run modprobe; do
     printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/%s.log"\nexit 0\n' "$T" "$c" > "$T/bin/$c"; chmod +x "$T/bin/$c"
@@ -39,9 +44,11 @@ export NA_TEST_SYSTEMCTL_LOG="$T/systemctl.log"
 cat > "$T/bin/systemctl" <<'SYSTEMCTL'
 #!/bin/sh
 printf '%s\n' "$*" >> "$NA_TEST_SYSTEMCTL_LOG"
-# сейфти прошлого прогона «взведён» только по просьбе теста (иначе — нет)
+# таймер сейфти — с памятью: взведён с restart до stop; NA_TEST_SAFETY_REFUSE=1 — systemd его не взял
 case "$*" in
-    "is-active --quiet na-fw-safety.timer") [ "${NA_TEST_SAFETY_ACTIVE:-0}" = 1 ] && exit 0; exit 3 ;;
+    "restart na-fw-safety.timer") [ "${NA_TEST_SAFETY_REFUSE:-0}" = 1 ] && exit 1; : > "$NA_TEST_SYSTEMCTL_LOG.armed" ;;
+    "stop na-fw-safety.timer") rm -f "$NA_TEST_SYSTEMCTL_LOG.armed" ;;
+    "is-active --quiet na-fw-safety.timer") [ "${NA_TEST_SAFETY_ACTIVE:-0}" = 1 ] || [ -e "$NA_TEST_SYSTEMCTL_LOG.armed" ] && exit 0; exit 3 ;;
     "is-active --quiet na-fw-safety.service") exit 3 ;;
     "is-system-running") echo "${NA_TEST_SYS_STATE:-running}" ;;
 esac
@@ -171,6 +178,7 @@ grep -q 'SSH_PORT' "$T/conf/protect.conf" && { echo "[x] v4.2: автодете�
 # Сброс окружения между прогонами режимов
 reset_t() {
     rm -rf "$T/sys" "$T/sbin" "$T/modload" "$T/conf" "$T/state"
+    rm -f "$NA_TEST_SYSTEMCTL_LOG.armed"
     mkdir -p "$T/sys" "$T/sbin" "$T/modload" "$T/conf" "$T/state"
 }
 
@@ -618,46 +626,48 @@ run "$T/v44-unit.log"
 # включённый дистрибутивный nftables.service начинает с flush ruleset: грузясь вторым, он стирал
 # правила на каждом буте при «зелёном» na-firewall
 grep -qE '^After=.*nftables\.service' "$UNIT" || bad "v4.4 unit: na-firewall не упорядочен после nftables.service"
-for l in "ExecStartPost=-/usr/sbin/nft -f $T/state/fleet.nft" "ExecStartPost=-/usr/sbin/nft -f $T/state/blocklist.nft" \
-         "ExecStartPost=-$T/sbin/na-fw-safety-guard boot"; do
+for l in "ExecStartPost=-$T/bin/nft -f $T/state/fleet.nft" "ExecStartPost=-$T/bin/nft -f $T/state/blocklist.nft"; do
     grep -qxF -- "$l" "$UNIT" || bad "v4.4 unit: нет строки «$l»"
 done
+# сеть ждёт этот юнит (Before=network-pre.target), а на раннем буте нет системной шины: `systemd-run`
+# или `systemctl start` отсюда вешали загрузку намертво — поймано на ВМ, заглушками не видно
+grep -qE '^Exec.*(systemd-run|systemctl|safety)' "$UNIT" && bad "v4.4 unit: na-firewall.service на буте зовёт systemd — загрузка повиснет"
 # до v4.4 юнит оставался enabled/inactive: `systemctl reload na-firewall` — ошибка, а поднимает ли
 # он правила, выяснялось на ребуте
 grep -qx 'start na-firewall.service' "$NA_TEST_SYSTEMCTL_LOG" || bad "v4.4 unit: na-firewall.service включён, но не запущен"
 
-# ── сейфти переживает перезагрузку ──
-P="$T/state/safety.pending"
-{ [ -s "$P" ] && grep -q '^token=.' "$P" && grep -q '^delay=300$' "$P" && grep -qE '^deadline=[0-9]+$' "$P"; } || bad "v4.4 safety: взвод не записан на диск"
-tok="$(sed -n 's/^token=//p' "$P" 2>/dev/null || true)"
-grep -qF -- "--unit=na-fw-safety --on-active=300s $T/sbin/na-fw-safety-revert $tok" "$T/systemd-run.log" || bad "v4.4 safety: таймер взведён без метки взвода"
-grep -qF -- '-p BindsTo=na-fw-safety.timer' "$T/systemd-run.log" || bad "v4.4 safety: сторож не привязан к таймеру"
+# ── сейфти: таймер на диске, взвод — файл; ребут внутри окна его не отменяет ──
+P="$T/state/safety.pending"; TM="$T/sys/na-fw-safety.timer"; GD="$T/sys/na-fw-safety-guard.service"
+{ [ -s "$P" ] && grep -q '^token=.' "$P"; } || bad "v4.4 safety: взвод не записан на диск"
+for l in "ConditionPathExists=$P" 'OnActiveSec=300s' 'RemainAfterElapse=no' 'WantedBy=timers.target'; do
+    grep -qxF -- "$l" "$TM" 2>/dev/null || bad "v4.4 safety: в таймере нет «$l» — после ребута он не взведётся (или останется взведённым навсегда)"
+done
+for l in "ConditionPathExists=$P" 'BindsTo=na-fw-safety.timer' 'After=na-fw-safety.timer' "ExecStop=$T/sbin/na-fw-safety-guard" 'WantedBy=na-fw-safety.timer'; do
+    grep -qxF -- "$l" "$GD" 2>/dev/null || bad "v4.4 safety: в стороже нет «$l»"
+done
+grep -qx 'enable na-fw-safety.timer na-fw-safety-guard.service' "$NA_TEST_SYSTEMCTL_LOG" || bad "v4.4 safety: таймер не в автозагрузке — ребут снял бы подстраховку"
+# новая запись — только после остановки старого таймера и сторожа: его ExecStop стёр бы её
+[ "$(grep -nE '^(stop na-fw-safety-guard.service|restart na-fw-safety.timer)$' "$NA_TEST_SYSTEMCTL_LOG" | cut -d: -f2 | paste -sd'|' -)" = "stop na-fw-safety-guard.service|restart na-fw-safety.timer" ] \
+    || bad "v4.4 safety: порядок остановки старого взвода и нового"
 grep -qF 'na-fw confirm' "$T/v44-unit.log" || bad "v4.4 safety: в финальном сообщении нет na-fw confirm"
-guard() { : > "$T/systemd-run.log"; bash "$T/sbin/na-fw-safety-guard" "$@" 2>/dev/null || true; }
-rearmed() { grep -q -- '--unit=na-fw-safety ' "$T/systemd-run.log"; }
-now="$(date +%s)"
-# тот же бут: рестарт na-firewall.service — не перезагрузка
-guard boot; rearmed && bad "v4.4 safety: рестарт юнита в том же буте перевзвёл таймер"
-# ребут раньше конца окна, доступ не подтверждён → взводим заново, и ЭТОТ взвод тоже записан
-printf 'token=T1\ndeadline=%s\ndelay=300\nboot_id=old\n' "$((now + 200))" > "$P"
-guard boot
-{ rearmed && grep -qF "na-fw-safety-revert T1" "$T/systemd-run.log"; } || bad "v4.4 safety: ребут внутри окна оставил правила без подстраховки"
-{ ! grep -q '^boot_id=old$' "$P" && [ "$(sed -n 's/^deadline=//p' "$P" 2>/dev/null)" -gt "$((now + 250))" ]; } || bad "v4.4 safety: повторный ребут внутри нового окна снял бы взвод (deadline/boot_id старые)"
-# машина загрузилась ПОСЛЕ конца окна: таймер отработал бы — раз взвод остался, его сняли руками
-printf 'token=T2\ndeadline=1000\ndelay=300\nboot_id=old\n' > "$P"
-guard boot; { ! rearmed && [ ! -e "$P" ]; } || bad "v4.4 safety: взвод из давно прошедшего окна перевзведён"
-printf 'token=T3\ndeadline=x;id\ndelay=300\nboot_id=old\n' > "$P"
-guard boot; { ! rearmed && [ ! -e "$P" ]; } || bad "v4.4 safety: битая запись взвода не отброшена"
 # таймер остановили: руками — подтверждение; при выключении ноды — нет
-printf 'token=T4\n' > "$P"; NA_TEST_SYS_STATE=stopping guard stopped; [ -s "$P" ] || bad "v4.4 safety: выключение ноды принято за подтверждение доступа"
-NA_TEST_SYS_STATE=running guard stopped; [ -e "$P" ] && bad "v4.4 safety: systemctl stop таймера не принят как подтверждение"
-# откат, стартовавший в ту же секунду, что и подтверждение, ничего не трогает
+guard() { bash "$T/sbin/na-fw-safety-guard" 2>/dev/null || true; }
+echo token=T4 > "$P"; NA_TEST_SYS_STATE=stopping guard; [ -s "$P" ] || bad "v4.4 safety: выключение ноды принято за подтверждение доступа"
+NA_TEST_SYS_STATE=running guard; [ -e "$P" ] && bad "v4.4 safety: systemctl stop таймера не принят как подтверждение"
+# кто первым забрал запись, тот и решил
 printf '#!/bin/sh\necho "$*" >> "%s/revert-nft.log"\n' "$T" > "$T/bin/nft-rec"; chmod +x "$T/bin/nft-rec"
-sed -e "s#/usr/sbin/nft#$T/bin/nft-rec#" "$T/sbin/na-fw-safety-revert" > "$T/revert"; rm -f "$T/revert-nft.log"
-echo T5 > "$T/state/safety.confirmed"; sh "$T/revert" T5 2>/dev/null || true
-[ -e "$T/revert-nft.log" ] && bad "v4.4 safety: откат снял правила после подтверждения"
-sh "$T/revert" T6 2>/dev/null || true
-grep -q 'delete table inet na_filter' "$T/revert-nft.log" 2>/dev/null || bad "v4.4 safety: откат с чужой меткой обязан сработать"
+sed -e "s#$T/bin/nft #$T/bin/nft-rec #" "$T/sbin/na-fw-safety-revert" > "$T/revert" 2>/dev/null || true
+revert() { rm -f "$T/revert-nft.log"; sh "$T/revert" "$@" 2>/dev/null || true; [ -e "$T/revert-nft.log" ]; }
+rm -f "$P"; revert && bad "v4.4 safety: доступ подтверждён (записи нет), а откат снял правила"
+echo token=T5 > "$P"; revert || bad "v4.4 safety: не подтвердили — откат обязан снять правила"
+{ [ ! -e "$P" ] && [ -s "$T/state/safety-fired.last" ]; } || bad "v4.4 safety: после отката взвод не снят или не отмечен"
+echo token=NEW > "$P"; revert OLD && bad "v4.4 safety: запасной таймер прошлого прогона снял новые правила"
+[ -s "$P" ] || bad "v4.4 safety: …и забрал новую запись о взводе"
+revert NEW || bad "v4.4 safety: запасной таймер этого прогона не сработал"
+# systemd таймер не взял — запасной nohup-таймер, с меткой взвода
+reset_t; run "$T/v44-nohup.log" NA_TEST_SAFETY_REFUSE=1
+{ [ -s "$T/state/na-fw-safety.pid" ] && grep -qF 'safety: nohup pid' "$T/v44-nohup.log"; } || bad "v4.4 safety: без systemd-таймера нет запасного"
+kill "$(cat "$T/state/na-fw-safety.pid" 2>/dev/null)" 2>/dev/null || true
 
 # ── node-порт: в conf живёт намерение, а не вычисленное 0/1 ──
 reset_t; run "$T/v44-np1.log"

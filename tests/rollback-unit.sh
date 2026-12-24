@@ -132,7 +132,8 @@ install_all() {
     for u in na-rps na-nic-tune na-cpu-perf na-thp-off na-zram na-mss-clamp na-logrotate na-firewall na-fleet-sync na-blocklist na-ctguard; do
         : > "$S/etc/systemd/system/$u.service"
     done
-    for u in na-logrotate na-fleet-sync na-blocklist na-ctguard; do : > "$S/etc/systemd/system/$u.timer"; done
+    for u in na-logrotate na-fleet-sync na-blocklist na-ctguard na-fw-safety; do : > "$S/etc/systemd/system/$u.timer"; done
+    : > "$S/etc/systemd/system/na-fw-safety.service"; : > "$S/etc/systemd/system/na-fw-safety-guard.service"
     for f in na-rps-setup na-zram-setup na-fw-status na-fw-top-talkers na-fw na-fleet-sync na-blocklist-update \
              na-ctguard na-fw-safety-revert na-fw-safety-guard na-nic-setup na-diagnose na-report; do : > "$S/usr/local/sbin/$f"; done
     : > "$S/usr/local/lib/node-accelerator/na-report.sh"
@@ -140,7 +141,7 @@ install_all() {
     : > "$CONF/ctguard.conf"; : > "$CONF/fleet.env"
     for f in optimize.installed protect.installed sysctl.orig rps-orig.tsv thp.orig reserved-ports.na journald.persistent \
              logrotate.ceded logrotate.owned na-fw-safety.pid safety-fired.last protect.lock fleet-sync.last blocklist.last \
-             safety.pending safety.confirmed fleet.nft fleet-names blocklist.nft; do
+             safety.pending safety.confirmed safety.firing fleet.nft fleet-names blocklist.nft; do
         : > "$STATE/$f"
     done
     mkdir -p "$STATE/blocklist.d" "$S/etc/crowdsec/parsers/s02-enrich" "$S/etc/crowdsec/acquis.d"; : > "$STATE/blocklist.d/firehol.v4"
@@ -171,11 +172,12 @@ gone "снято: logrotate.owned"                       "$STATE/logrotate.owned
 kept "protect.lock сохранён" "$STATE/protect.lock"
 kept "optimize.lock сохранён" "$STATE/optimize.lock"
 for f in na-fw-safety.pid safety-fired.last fleet-sync.last blocklist.last sysctl.orig rps-orig.tsv thp.orig \
-         safety.pending safety.confirmed fleet.nft fleet-names blocklist.nft blocklist.d; do
+         safety.pending safety.confirmed safety.firing fleet.nft fleet-names blocklist.nft blocklist.d; do
     gone "снят маркер: $f" "$STATE/$f"
 done
 gone "снят drop-in logrotate вместе с пустым каталогом" "$S/etc/systemd/system/logrotate.service.d"
 gone "снят сторож сейфти" "$S/usr/local/sbin/na-fw-safety-guard"
+for f in na-fw-safety.timer na-fw-safety.service na-fw-safety-guard.service; do gone "снят юнит $f" "$S/etc/systemd/system/$f"; done
 gone "GRUB: «XanMod первым» снят" "$S/etc/default/grub.d/98-na-xanmod.cfg"
 kept "GRUB: чужой drop-in облачного образа на месте" "$S/etc/default/grub.d/50-cloudimg-settings.cfg"
 check "GRUB: меню пересобрано один раз" 1 "$(grep -c '^update-grub' "$T/calls")"
