@@ -21,6 +21,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROTECT="${NA_PROTECT_SH:-$REPO_ROOT/scripts/protect.sh}"
+# shellcheck source=lib.sh
+. "$REPO_ROOT/tests/lib.sh"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/etc" "$T/sbin"
@@ -327,9 +329,10 @@ nftables:
     chain: crowdsec6-chain
     priority: -10
 YML
-printf '#!/bin/sh\necho "$*" >> "%s/nft.log"\nexit 0\n' "$CS" > "$CS/bin/nft"
+# NA_TEST_SCOPE_FAIL=1 — правила проходят nft -c, но не загружаются (ни юнитом, ни напрямую)
+printf '#!/bin/sh\necho "$*" >> "%s/nft.log"\ncase "$*" in "-f "*) [ "${NA_TEST_SCOPE_FAIL:-0}" = 1 ] && exit 1;; esac\nexit 0\n' "$CS" > "$CS/bin/nft"
 # NA_TEST_BOUNCER_DOWN=1 — bouncer не поднимается (set-only без таблицы): is-active ≠ 0
-printf '#!/bin/sh\necho "$*" >> "%s/systemctl.log"\ncase "$*" in "is-enabled --quiet crowdsec-nft-scope.service") exit 1;; "is-active --quiet crowdsec-firewall-bouncer") [ "${NA_TEST_BOUNCER_DOWN:-0}" = 1 ] && exit 3;; esac\nexit 0\n' "$CS" > "$CS/bin/systemctl"
+printf '#!/bin/sh\necho "$*" >> "%s/systemctl.log"\ncase "$*" in "is-enabled --quiet crowdsec-nft-scope.service") exit 1;; "is-active --quiet crowdsec-firewall-bouncer") [ "${NA_TEST_BOUNCER_DOWN:-0}" = 1 ] && exit 3;; "restart na-crowdsec-scope.service") [ "${NA_TEST_SCOPE_FAIL:-0}" = 1 ] && exit 1;; esac\nexit 0\n' "$CS" > "$CS/bin/systemctl"
 printf '#!/bin/sh\nexit 0\n' > "$CS/bin/sleep"
 chmod +x "$CS/bin"/*
 sed -n '/^# ─── Область действия блок-листов CrowdSec/,/^# ─── Сейфти-таймер/p' "$PROTECT" | sed '$d' \
@@ -356,6 +359,10 @@ crowdsec_scope_apply" 2>&1
     check "ssh: таблица/набор из конфига bouncer'а" 2 \
           "$(grep -cE '^table ip crowdsec \{$|set crowdsec-blacklists \{' "$CS/conf/na-crowdsec-scope.nft")"
     check "ssh: юнит грузит правила ДО bouncer'а" 1 "$(grep -c 'Before=crowdsec-firewall-bouncer.service' "$CS/sys/na-crowdsec-scope.service")"
+    # включённый дистрибутивный nftables.service начинает с flush ruleset: грузясь вторым, стирал их
+    check "ssh: юнит упорядочен после nftables.service" 1 "$(grep -cE '^After=.*nftables\.service' "$CS/sys/na-crowdsec-scope.service")"
+    # до v4.4 правила грузил голый nft -f, а юнит оставался enabled/inactive — жив ли он, выяснялось на ребуте
+    check "ssh: правила подняты самим юнитом" 1 "$(grep -c '^restart na-crowdsec-scope.service$' "$CS/systemctl.log")"
     # порядок: stop bouncer → свои таблицы → start (рестарт ПОСЛЕ таблиц убивал их на выходе
     # старого процесса, и bouncer в set-only не стартовал — CrowdSec не блокировал ничего)
     check "ssh: bouncer остановлен ДО загрузки таблиц и запущен после" "stop start" \
@@ -379,25 +386,98 @@ crowdsec_scope_apply" 2>&1
           "$(printf '%s\n' "$OUT" | grep -c 'возвращаю CROWDSEC_SCOPE=all')"
     check "…set-only снят, наш юнит убран" "0 0" \
           "$(grep -c 'set-only: true' "$CS/bouncer.yaml") $(ls "$CS/sys/na-crowdsec-scope.service" 2>/dev/null | wc -l | tr -d ' ')"
+    # правила не загрузились: на месте могла остаться таблица прошлого прогона со старым портом SSH —
+    # bouncer с ней «жив», и раньше маркер обещал новый порт
+    OUT="$(NA_TEST_SCOPE_FAIL=1 cs_run ssh)"
+    check "ssh, правила не загрузились → откат на all, а не «только на SSH»" "1|0" \
+          "$(printf '%s\n' "$OUT" | grep -c 'возвращаю CROWDSEC_SCOPE=all')|$(printf '%s\n' "$OUT" | grep -c 'блок-листы — только на SSH')"
+
+    # allowlist: whitelist парсера действует лишь на журнал этой ноды, а решения CAPI приходят
+    # готовыми — адрес админа из чужого списка bouncer резал, хотя тот стоял в WHITELIST
+    cat > "$CS/bin/cscli" <<CSCLI
+#!/bin/sh
+echo "\$*" >> "$CS/cscli.log"
+[ "\${NA_TEST_CS_OLD:-0}" = 1 ] && { echo 'unknown command "allowlists" for "cscli"' >&2; exit 1; }
+case "\$*" in
+    "allowlists create"*) exit 1 ;;   # уже есть
+    "allowlists inspect"*) printf 'expiration,comment,value\n,,198.51.100.0/29\n,,192.0.2.200\n' ;;
+esac
+exit 0
+CSCLI
+    chmod +x "$CS/bin/cscli"
+    al_run() {
+        : > "$CS/cscli.log"
+        PATH="$CS/bin:$PATH" "$WBASH" -c "set -euo pipefail
+. '$REPO_ROOT/scripts/lib/common.sh'
+CONF_DIR='$CS/conf'; BACKUP='$CS/backup'; CROWDSEC_SCOPE=ssh; WL4='203.0.113.7, 198.51.100.0/29'; WL6='2001:db8::9'
+. '$CS/scope.sh'
+cs_allowlist_sync" 2>&1
+    }
+    rc=0; OUT="$(al_run)" || rc=$?
+    check "allowlist: недостающие добавлены, лишний убран, имеющийся не тронут" \
+          "0|add node-accelerator 2001:db8::9;add node-accelerator 203.0.113.7;remove node-accelerator 192.0.2.200" \
+          "$rc|$(grep -oE '(add|remove) node-accelerator .*' "$CS/cscli.log" | sort | paste -sd';' -)"
+    rc=0; OUT="$(NA_TEST_CS_OLD=1 al_run)" || rc=$?
+    check "allowlist: старый CrowdSec без этой команды — тихо пропускаем" "0|0" "$rc|$(grep -c 'allowlists add' "$CS/cscli.log")"
+
     sed -i.bak '/set-only/d' "$CS/bouncer.yaml"; rm -f "$CS/bouncer.yaml.bak"
     OUT="$(cs_run ssh)"
     check "старый bouncer без set-only → честный откат на all" 1 "$(printf '%s\n' "$OUT" | grep -c 'без опции set-only')"
 fi
 
 # ─── 7. v4.2: na-fw — whitelist во всех слоях одной командой ──────────────────
-echo "== 7. na-fw allow/unban (v4.2) =="
-F="$T/nafw"; mkdir -p "$F/bin" "$F/etc" "$F/state" "$F/crowdsec/parsers/s02-enrich"
-sed -n "/cat > \/usr\/local\/sbin\/na-fw <<'NAFW'/,/^NAFW\$/p" "$PROTECT" | sed '1d;$d' \
-    | sed -e "s#/etc/node-accelerator#$F/etc#g" -e "s#/var/lib/node-accelerator#$F/state#g" \
-          -e "s#/etc/crowdsec/parsers/s02-enrich#$F/crowdsec/parsers/s02-enrich#g" \
-          -e 's#\[\[ \${EUID:-\$(id -u)} -eq 0 \]\] || die "нужен root"#:#' > "$F/na-fw"
-if [[ ! -s "$F/na-fw" ]]; then
+echo "== 7. na-fw allow/unban/confirm =="
+F="$T/nafw"; mkdir -p "$F/bin" "$F/etc" "$F/state" "$F/live" "$F/crowdsec/parsers/s02-enrich"
+if ! gen_helper "$REPO_ROOT" write_na_fw "$F/gen"; then
     checkf "в $PROTECT нет генератора na-fw"
 else
-    printf '#!/bin/sh\necho "$*" >> "%s/nft.log"\nexit 0\n' "$F" > "$F/bin/nft"
-    printf '#!/bin/sh\nexit 0\n' > "$F/bin/systemctl"; printf '#!/bin/sh\necho "$*" >> "%s/cscli.log"\nexit 0\n' "$F" > "$F/bin/cscli"
-    printf '#!/bin/sh\nshasum -a 256 "$@" 2>/dev/null || /usr/bin/sha256sum "$@"\n' > "$F/bin/sha256sum"
-    chmod +x "$F/bin"/*
+    sed -e "s#/etc/node-accelerator#$F/etc#g" -e "s#/var/lib/node-accelerator#$F/state#g" \
+        -e "s#/etc/crowdsec/parsers/s02-enrich#$F/crowdsec/parsers/s02-enrich#g" \
+        -e 's#\[\[ \${EUID:-\$(id -u)} -eq 0 \]\] || die "нужен root"#:#' "$F/gen/na-fw" > "$F/na-fw"
+    # nft с памятью: элементы наборов лежат в live/<таблица>.<набор> по строке. add/delete/get/flush
+    # меняют и читают их, как настоящий; notable — таблицы na_filter нет; merged/<адрес> — адрес слит
+    # с соседом в интервал и поэлементно не удаляется (auto-merge старых nft)
+    cat > "$F/bin/nft" <<NFT
+#!/bin/sh
+D="$F/live"
+echo "\$*" >> "$F/nft.log"
+one() {   # one <команда> element <семейство> <таблица> <набор> { <элементы> }
+    op="\$1"; f="\$D/\$4.\$5"; shift 5
+    for e in \$(echo "\$*" | tr -d '{},' ); do
+        case "\$op" in
+            add) grep -qxF -- "\$e" "\$f" 2>/dev/null || echo "\$e" >> "\$f" ;;
+            get) grep -qxF -- "\$e" "\$f" 2>/dev/null || exit 1 ;;
+            delete) [ ! -e "$F/merged/\$e" ] && grep -qxF -- "\$e" "\$f" 2>/dev/null || exit 1
+                    grep -vxF -- "\$e" "\$f" > "\$f.n"; mv "\$f.n" "\$f" ;;
+        esac
+    done
+}
+[ "\$1" = -c ] && exit 0
+case "\$*" in *na_filter*) [ -e "$F/notable" ] && exit 1 ;; esac
+case "\$1" in
+    -t) exit 0 ;;
+    -f) sed 's/^/stdin: /' > "$F/stdin"; cat "$F/stdin" >> "$F/nft.log"
+        [ -e "$F/nosync" ] && exit 1
+        while read -r _ l; do set -- \$l
+            case "\$1" in flush) : > "\$D/\$4.\$5" ;; add) one "\$@" ;; esac
+        done < "$F/stdin" ;;
+    add|get|delete) one "\$@" ;;
+esac
+exit 0
+NFT
+    # systemctl: активность юнитов — по файлам active/<юнит>
+    cat > "$F/bin/systemctl" <<SC
+#!/bin/sh
+echo "\$*" >> "$F/systemctl.log"
+case "\$1" in
+    is-active) shift; [ "\$1" = --quiet ] && shift; [ -e "$F/active/\$1" ] || exit 3 ;;
+    stop) rm -f "$F/active/\$2" ;;
+esac
+exit 0
+SC
+    printf '#!/bin/sh\necho "$*" >> "%s/cscli.log"\ncase "$*" in "decisions delete --ip 192.0.2.66") echo "3 decision(s) deleted";; "decisions delete"*) echo "0 decision(s) deleted";; esac\n[ ! -e "%s/csfail" ]\n' "$F" "$F" > "$F/bin/cscli"
+    printf '#!/bin/sh\nexit 0\n' > "$F/bin/sleep"
+    chmod +x "$F/bin"/*; mkdir -p "$F/active" "$F/merged"
     printf ': "${FW_MODE:=strict}"\n: "${WHITELIST:=203.0.113.7}"\n' > "$F/etc/protect.conf"
     cat > "$F/etc/na_filter.nft" <<'NF'
 table inet na_filter {
@@ -405,8 +485,10 @@ table inet na_filter {
     set whitelist_v6 { type ipv6_addr; flags interval; auto-merge;  }
 }
 NF
+    echo 203.0.113.7 > "$F/live/na_filter.whitelist_v4"
     printf 'nft_sha256=old\n' > "$F/state/protect.installed"
     fw() { PATH="$F/bin:$PATH" "$WBASH" "$F/na-fw" "$@" 2>&1; }
+    live() { paste -sd' ' "$F/live/$1" 2>/dev/null || true; }   # live <таблица.набор>
     # только v4 при пустом v6-whitelist: под pipefail grep по пустой семье ронял na-fw посередине
     # (живой сет и v4-строка изменены, conf/CrowdSec/маркер — нет)
     rc=0; fw allow add 198.51.100.8 >/dev/null || rc=$?
@@ -426,35 +508,90 @@ table ip6 crowdsec6 {
     set na_wl6 { type ipv6_addr; flags interval; auto-merge; } # na-wl6
 }
 SCN
-    : > "$F/nft.log"
+    echo 203.0.113.7 > "$F/live/crowdsec.na_wl4"; echo 198.51.100.9 > "$F/live/na_filter.autoban_v4"
+    : > "$F/nft.log"; : > "$F/cscli.log"
     fw allow add 198.51.100.9 2001:db8::5 >/dev/null
     check "scope: строка-набор v4 в файле переписана" 1 \
           "$(grep -c 'set na_wl4 { type ipv4_addr; flags interval; auto-merge; elements = { 198.51.100.9, 203.0.113.7 } } # na-wl4' "$F/etc/na-crowdsec-scope.nft")"
-    check "scope: живые наборы — поэлементно, обе семьи" 2 \
-          "$(grep -cE '^add element ip crowdsec na_wl4 \{ 198\.51\.100\.9 \}$|^add element ip6 crowdsec6 na_wl6 \{ 2001:db8::5 \}$' "$F/nft.log")"
-    check "scope: без flush всего набора" 0 "$(grep -c '^flush set' "$F/nft.log")"
+    check "scope: живые наборы — поэлементно, обе семьи" "203.0.113.7 198.51.100.9|2001:db8::5" "$(live crowdsec.na_wl4)|$(live crowdsec6.na_wl6)"
+    check "scope: без flush всего набора" 0 "$(grep -c 'flush set' "$F/nft.log")"
     check "allow add: protect.conf дополнен" 1 "$(grep -c 'WHITELIST:=203.0.113.7,198.51.100.9,2001:db8::5}' "$F/etc/protect.conf")"
     check "allow add: v4 в na_filter.nft" 1 "$(grep -c 'elements = { 198.51.100.9, 203.0.113.7 }' "$F/etc/na_filter.nft")"
     check "allow add: v6 в na_filter.nft" 1 "$(grep -c 'set whitelist_v6 { type ipv6_addr; flags interval; auto-merge; elements = { 2001:db8::5 } }' "$F/etc/na_filter.nft")"
-    check "allow add: живой сет (nft add element)" 1 "$(grep -c 'add element inet na_filter whitelist_v4 { 198.51.100.9 }' "$F/nft.log")"
-    check "allow add: снят из autoban" 1 "$(grep -c 'delete element inet na_filter autoban_v4 { 198.51.100.9 }' "$F/nft.log")"
+    check "allow add: живой сет" "203.0.113.7 198.51.100.9" "$(live na_filter.whitelist_v4)"
+    check "allow add: снят из autoban" "" "$(live na_filter.autoban_v4)"
     check "allow add: CrowdSec-yaml пересобран" 1 "$(grep -c '"198.51.100.9"' "$F/crowdsec/parsers/s02-enrich/na-whitelist.yaml")"
+    # парсер действует только на журнал этой ноды — решения CAPI снимает лишь allowlist
+    check "allow add: адрес в allowlist CrowdSec" 1 "$(grep -c '^allowlists add node-accelerator 198.51.100.9$' "$F/cscli.log")"
     check "allow add: хэш в маркере обновлён" 0 "$(grep -c '^nft_sha256=old$' "$F/state/protect.installed")"
     fw allow del 203.0.113.7 >/dev/null
     check "allow del: убран из conf" 1 "$(grep -c 'WHITELIST:=198.51.100.9,2001:db8::5}' "$F/etc/protect.conf")"
     check "allow del: убран из файла" 0 "$(grep -c '203.0.113.7' "$F/etc/na_filter.nft")"
-    check "allow del: убран из живого сета" 1 "$(grep -c 'delete element inet na_filter whitelist_v4 { 203.0.113.7 }' "$F/nft.log")"
-    check "allow del: убран из живого набора scope" 1 "$(grep -c '^delete element ip crowdsec na_wl4 { 203.0.113.7 }$' "$F/nft.log")"
+    check "allow del: убран из живого сета и из набора scope" "198.51.100.9|198.51.100.9" "$(live na_filter.whitelist_v4)|$(live crowdsec.na_wl4)"
+    check "allow del: убран из allowlist CrowdSec" 1 "$(grep -c '^allowlists remove node-accelerator 203.0.113.7$' "$F/cscli.log")"
     check "мусор вместо адреса — отказ" 1 "$(fw allow add '1.2.3.4;rm' | grep -c 'не IPv4/IPv6/CIDR')"
-    fw unban 192.0.2.66 >/dev/null
-    check "unban: autoban и suspect" 2 "$(grep -cE 'delete element inet na_filter (autoban|suspect)_v4 \{ 192.0.2.66 \}' "$F/nft.log")"
+    check "опечатка 1.2.3.400 — отказ, а не битый whitelist CrowdSec" 1 "$(fw allow add 1.2.3.400 | grep -c 'не IPv4/IPv6/CIDR')"
+
+    # v4.4: один IPv6 в другой записи — del рапортовал «снят», а адрес оставался в conf и файле
+    fw allow del 2001:0db8:0:0:0:0:0:5 >/dev/null
+    check "del: тот же IPv6 в другой записи снят из conf и файла" 0 "$(cat "$F/etc/na_filter.nft" "$F/etc/protect.conf" | grep -c '2001:db8::5')"
+    fw allow add 2001:db8::6 >/dev/null; fw allow add 2001:0db8::6 >/dev/null
+    check "add: тот же IPv6 в другой записи не задваивается" 1 "$(grep -o '2001:[0-9a-f:]*' "$F/etc/na_filter.nft" | wc -l | tr -d ' ')"
+    fw allow del 2001:db8::6 >/dev/null
+    # адрес, слитый с соседом в интервал, поэлементно не удаляется — набор перечитывается из файла
+    fw allow add 198.51.100.10 >/dev/null; : > "$F/merged/198.51.100.10"
+    rc=0; fw allow del 198.51.100.10 >/dev/null || rc=$?
+    check "del слитого с соседом адреса: набор перечитан из файла" "0|198.51.100.9" "$rc|$(live na_filter.whitelist_v4)"
+    fw allow add 198.51.100.10 >/dev/null; : > "$F/nosync"
+    rc=0; OUT="$(fw allow del 198.51.100.10)" || rc=$?
+    check "…не вышло и так — сказано прямо, код 2 (а не «во всех слоях»)" "2|1|0" \
+          "$rc|$(grep -c 'не удалён из живого сета' <<<"$OUT")|$(grep -c 'во всех слоях (' <<<"$OUT")"
+    rm -f "$F/merged"/* "$F/nosync"; echo 198.51.100.9 > "$F/live/na_filter.whitelist_v4"; echo 198.51.100.9 > "$F/live/crowdsec.na_wl4"
+    # сейфти снял таблицу, а файл остался: раньше add печатал «обновлён во всех слоях» при пустом фаерволе
+    : > "$F/notable"
+    rc=0; OUT="$(fw allow add 198.51.100.11)" || rc=$?
+    check "живой таблицы нет → сказано, код 2" "2|1" "$rc|$(grep -c 'живой таблицы na_filter нет' <<<"$OUT")"
+    check "…а в файл и conf адрес записан" 2 "$(cat "$F/etc/na_filter.nft" "$F/etc/protect.conf" | grep -c '198.51.100.11')"
+    rm -f "$F/notable"; fw allow del 198.51.100.11 >/dev/null
+
+    # v4.4: unban — по факту
+    echo 192.0.2.66 > "$F/live/na_filter.suspect_v4"; echo 192.0.2.66 > "$F/live/na_ctguard.phantom_v4"
+    OUT="$(fw unban 192.0.2.66)"
+    check "unban: снят отовсюду, где был, и перечислено где" "1||" \
+          "$(grep -c 'снят из suspect, phantom, CrowdSec (3)' <<<"$OUT")|$(live na_filter.suspect_v4)|$(live na_ctguard.phantom_v4)"
     check "unban: решения CrowdSec" 1 "$(grep -c 'decisions delete --ip 192.0.2.66' "$F/cscli.log")"
+    check "unban незабаненного — так и сказано" 1 "$(fw unban 192.0.2.67 | grep -c 'забанен не был')"
+    : > "$F/csfail"; rc=0; fw unban 192.0.2.66 >/dev/null || rc=$?; rm -f "$F/csfail"
+    check "unban: cscli не ответил — код 2" 2 "$rc"
+    if command -v flock >/dev/null 2>&1; then
+        # protect снимает копию банов и возвращает её в новую таблицу: разбан между ними пропадал
+        rc=0; ( exec 7>"$F/state/protect.lock"; flock -n 7; fw unban 192.0.2.66 >/dev/null ) || rc=$?
+        check "unban во время прогона protect — отказ, а не разбан, который вернётся" 1 "$rc"
+    fi
+
+    # v4.4: confirm
+    printf 'token=17-42\ndeadline=1\ndelay=300\nboot_id=x\n' > "$F/state/safety.pending"
+    : > "$F/active/na-fw-safety.timer"; : > "$F/systemctl.log"
+    rc=0; OUT="$(fw confirm)" || rc=$?
+    check "confirm: таймер остановлен, взвод снят, метка подтверждения записана" "0|1|1|17-42|0" \
+          "$rc|$(grep -c 'доступ подтверждён' <<<"$OUT")|$(grep -c '^stop na-fw-safety.timer$' "$F/systemctl.log")|$(cat "$F/state/safety.confirmed")|$(ls "$F/state/safety.pending" 2>/dev/null | wc -l | tr -d ' ')"
+    check "confirm без взвода — «подтверждать нечего»" 1 "$(fw confirm | grep -c 'подтверждать нечего')"
+    : > "$F/notable"; rc=0; OUT="$(fw confirm)" || rc=$?; rm -f "$F/notable"
+    check "confirm, когда сейфти уже сработал, — ошибка, а не «подтверждено»" "1|1" "$rc|$(grep -c 'защиты сейчас НЕТ' <<<"$OUT")"
+    # protect ждёт ответа «Соединение работает?» с локом в руках — подтверждают из второго окна
+    if command -v flock >/dev/null 2>&1; then
+        rc=0; ( exec 7>"$F/state/protect.lock"; flock -n 7; fw confirm >/dev/null ) || rc=$?
+        check "confirm работает, пока protect держит лок" 0 "$rc"
+    fi
+
     # v4.3: WHITELIST в protect.conf — дословно, как задал оператор: protect режет его и по
     # запятым, и по пробелам («a, b» — естественный ввод в интерактиве) и сам срезает /32.
     # na-fw сравнивал элемент conf со строкой целиком: del оставлял адрес в conf, рапортовал
     # «во всех слоях», а ре-ран protect молча возвращал его в whitelist (полный обход защиты).
     printf ': "${FW_MODE:=strict}"\n: "${WHITELIST:=203.0.113.7, 198.51.100.9/32 192.0.2.44}"\n' > "$F/etc/protect.conf"
     printf 'table inet na_filter {\n    set whitelist_v4 { type ipv4_addr; flags interval; auto-merge; elements = { 203.0.113.7, 198.51.100.9, 192.0.2.44 } }\n    set whitelist_v6 { type ipv6_addr; flags interval; auto-merge; }\n}\n' > "$F/etc/na_filter.nft"
+    printf '203.0.113.7\n198.51.100.9\n192.0.2.44\n' > "$F/live/na_filter.whitelist_v4"
+    cp "$F/live/na_filter.whitelist_v4" "$F/live/crowdsec.na_wl4"
     fw allow del 198.51.100.9 >/dev/null
     check "del: адрес, записанный в conf с /32, оттуда снят" 0 "$(grep -c '198\.51\.100\.9' "$F/etc/protect.conf")"
     fw allow del 192.0.2.44 >/dev/null
@@ -477,6 +614,7 @@ SCN
     rc=0; fw allow add 198.51.100.20 >/dev/null || rc=$?
     check "нет protect.conf: allow add не падает молча (rc=0)" 0 "$rc"
     check "…и создаёт conf с адресом" 1 "$(grep -cxF ': "${WHITELIST:=198.51.100.20}"' "$F/etc/protect.conf" 2>/dev/null || true)"
+    check "без аргументов — справка с командами" 1 "$(fw | grep -c 'na-fw confirm')"
 fi
 
 # ─── 8. v4.2: активные баны переживают ре-ран ────────────────────────────────

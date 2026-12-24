@@ -22,11 +22,16 @@ sed -e "s#/etc/systemd/system/#$T/sys/#g" \
     -e "s#/usr/local/sbin/#$T/sbin/#g" \
     -e "s#/etc/modules-load.d/#$T/modload/#g" \
     -e "s#/etc/sysctl.d/#$T/sysctl.d/#g" \
+    -e "s#/var/lib/node-accelerator#$T/state#g" \
     "$P" > "$P.tmp" && mv "$P.tmp" "$P"
 
 # Стаб-бинари (no-op) в PATH.
-for c in systemctl modprobe nft systemd-run sysctl conntrack; do
+for c in systemctl nft sysctl conntrack sleep; do
     printf '#!/bin/sh\nexit 0\n' > "$T/bin/$c"; chmod +x "$T/bin/$c"
+done
+# systemd-run и modprobe пишут, с чем их звали
+for c in systemd-run modprobe; do
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/%s.log"\nexit 0\n' "$T" "$c" > "$T/bin/$c"; chmod +x "$T/bin/$c"
 done
 # Стаб systemctl пишет журнал вызовов: protect включает СВОЙ na-firewall.service и не
 # трогает дистрибутивный nftables.service (его stop/restart/reload = flush ruleset).
@@ -37,6 +42,8 @@ printf '%s\n' "$*" >> "$NA_TEST_SYSTEMCTL_LOG"
 # сейфти прошлого прогона «взведён» только по просьбе теста (иначе — нет)
 case "$*" in
     "is-active --quiet na-fw-safety.timer") [ "${NA_TEST_SAFETY_ACTIVE:-0}" = 1 ] && exit 0; exit 3 ;;
+    "is-active --quiet na-fw-safety.service") exit 3 ;;
+    "is-system-running") echo "${NA_TEST_SYS_STATE:-running}" ;;
 esac
 exit 0
 SYSTEMCTL
@@ -68,7 +75,7 @@ default_iface(){ echo eth0; }
 detect_ssh_port(){ echo 22; }
 ssh_client_ip(){ echo "203.0.113.9"; }
 ssh_conn_env(){ [ -n "\${SSH_CONNECTION:-}" ] && printf '%s' "\$SSH_CONNECTION"; }
-apt_install(){ :; }
+apt_install(){ echo "\$*" >> "$T/apt.log"; }
 backup_dir(){ echo "$T/backup"; }
 CONF_DIR="$T/conf"
 STATE_DIR="$T/state"
@@ -530,7 +537,8 @@ ENABLE_CROWDSEC=0 REMNAWAVE_NONINTERACTIVE=1 DRY_RUN=0 bash "$T/scripts/protect.
 rc=$?
 set -e
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/nft"; chmod +x "$T/bin/nft"
-[ "$rc" -eq 0 ] || { echo "[x] safety-fired: прогон упал (exit $rc)"; tail -5 "$T/apply-fired.log"; fail=1; }
+# код 3, а не 0: оркестратор и `install.sh all` считали такую ноду защищённой и шли дальше
+[ "$rc" -eq 3 ] || { echo "[x] safety-fired: код $rc, ждали 3 (защиты нет — это не успех)"; tail -5 "$T/apply-fired.log"; fail=1; }
 grep -qF 'АКТИВЕН' "$T/apply-fired.log" && { echo "[x] safety-fired: «таймер АКТИВЕН» при уже сработавшем сейфти"; fail=1; }
 grep -qF 'Сейфти-таймер УЖЕ сработал' "$T/apply-fired.log" || { echo "[x] safety-fired: не сказано, что сейфти уже сработал и защиты нет"; fail=1; }
 
@@ -591,6 +599,157 @@ set -e
 { [ "$rc" -ne 0 ] && grep -qF "SSH_PORT=' , ' — ни одного порта" "$T/apply-ports3.log"; } \
     || { echo "[x] ports: пустой SSH_PORT не отвергнут"; tail -3 "$T/apply-ports3.log"; fail=1; }
 grep -q 'словом none' "$T/apply-ports3.log" && { echo "[x] ports: для SSH_PORT предложено none (его SSH_PORT не принимает)"; fail=1; }
+
+# ═══ v4.4 ═══════════════════════════════════════════════════════════════════════
+UNIT="$T/sys/na-firewall.service"
+run() {   # run <лог> [VAR=знач…] — неинтерактивный прогон без CrowdSec; код — в rc
+    local log="$1"; shift
+    set +e
+    env ENABLE_CROWDSEC=0 REMNAWAVE_NONINTERACTIVE=1 DRY_RUN=0 "$@" bash "$T/scripts/protect.sh" >"$log" 2>&1
+    rc=$?
+    set -e
+}
+bad() { echo "[x] $*"; fail=1; }
+
+# ── юнит автозагрузки: порядок, наборы таймеров, сторож сейфти; юнит РЕАЛЬНО запущен ──
+reset_t; : > "$NA_TEST_SYSTEMCTL_LOG"; : > "$T/systemd-run.log"
+run "$T/v44-unit.log"
+[ "$rc" -eq 0 ] || bad "v4.4 unit: прогон упал (exit $rc)"
+# включённый дистрибутивный nftables.service начинает с flush ruleset: грузясь вторым, он стирал
+# правила на каждом буте при «зелёном» na-firewall
+grep -qE '^After=.*nftables\.service' "$UNIT" || bad "v4.4 unit: na-firewall не упорядочен после nftables.service"
+for l in "ExecStartPost=-/usr/sbin/nft -f $T/state/fleet.nft" "ExecStartPost=-/usr/sbin/nft -f $T/state/blocklist.nft" \
+         "ExecStartPost=-$T/sbin/na-fw-safety-guard boot"; do
+    grep -qxF -- "$l" "$UNIT" || bad "v4.4 unit: нет строки «$l»"
+done
+# до v4.4 юнит оставался enabled/inactive: `systemctl reload na-firewall` — ошибка, а поднимает ли
+# он правила, выяснялось на ребуте
+grep -qx 'start na-firewall.service' "$NA_TEST_SYSTEMCTL_LOG" || bad "v4.4 unit: na-firewall.service включён, но не запущен"
+
+# ── сейфти переживает перезагрузку ──
+P="$T/state/safety.pending"
+{ [ -s "$P" ] && grep -q '^token=.' "$P" && grep -q '^delay=300$' "$P" && grep -qE '^deadline=[0-9]+$' "$P"; } || bad "v4.4 safety: взвод не записан на диск"
+tok="$(sed -n 's/^token=//p' "$P" 2>/dev/null || true)"
+grep -qF -- "--unit=na-fw-safety --on-active=300s $T/sbin/na-fw-safety-revert $tok" "$T/systemd-run.log" || bad "v4.4 safety: таймер взведён без метки взвода"
+grep -qF -- '-p BindsTo=na-fw-safety.timer' "$T/systemd-run.log" || bad "v4.4 safety: сторож не привязан к таймеру"
+grep -qF 'na-fw confirm' "$T/v44-unit.log" || bad "v4.4 safety: в финальном сообщении нет na-fw confirm"
+guard() { : > "$T/systemd-run.log"; bash "$T/sbin/na-fw-safety-guard" "$@" 2>/dev/null || true; }
+rearmed() { grep -q -- '--unit=na-fw-safety ' "$T/systemd-run.log"; }
+now="$(date +%s)"
+# тот же бут: рестарт na-firewall.service — не перезагрузка
+guard boot; rearmed && bad "v4.4 safety: рестарт юнита в том же буте перевзвёл таймер"
+# ребут раньше конца окна, доступ не подтверждён → взводим заново, и ЭТОТ взвод тоже записан
+printf 'token=T1\ndeadline=%s\ndelay=300\nboot_id=old\n' "$((now + 200))" > "$P"
+guard boot
+{ rearmed && grep -qF "na-fw-safety-revert T1" "$T/systemd-run.log"; } || bad "v4.4 safety: ребут внутри окна оставил правила без подстраховки"
+{ ! grep -q '^boot_id=old$' "$P" && [ "$(sed -n 's/^deadline=//p' "$P" 2>/dev/null)" -gt "$((now + 250))" ]; } || bad "v4.4 safety: повторный ребут внутри нового окна снял бы взвод (deadline/boot_id старые)"
+# машина загрузилась ПОСЛЕ конца окна: таймер отработал бы — раз взвод остался, его сняли руками
+printf 'token=T2\ndeadline=1000\ndelay=300\nboot_id=old\n' > "$P"
+guard boot; { ! rearmed && [ ! -e "$P" ]; } || bad "v4.4 safety: взвод из давно прошедшего окна перевзведён"
+printf 'token=T3\ndeadline=x;id\ndelay=300\nboot_id=old\n' > "$P"
+guard boot; { ! rearmed && [ ! -e "$P" ]; } || bad "v4.4 safety: битая запись взвода не отброшена"
+# таймер остановили: руками — подтверждение; при выключении ноды — нет
+printf 'token=T4\n' > "$P"; NA_TEST_SYS_STATE=stopping guard stopped; [ -s "$P" ] || bad "v4.4 safety: выключение ноды принято за подтверждение доступа"
+NA_TEST_SYS_STATE=running guard stopped; [ -e "$P" ] && bad "v4.4 safety: systemctl stop таймера не принят как подтверждение"
+# откат, стартовавший в ту же секунду, что и подтверждение, ничего не трогает
+printf '#!/bin/sh\necho "$*" >> "%s/revert-nft.log"\n' "$T" > "$T/bin/nft-rec"; chmod +x "$T/bin/nft-rec"
+sed -e "s#/usr/sbin/nft#$T/bin/nft-rec#" "$T/sbin/na-fw-safety-revert" > "$T/revert"; rm -f "$T/revert-nft.log"
+echo T5 > "$T/state/safety.confirmed"; sh "$T/revert" T5 2>/dev/null || true
+[ -e "$T/revert-nft.log" ] && bad "v4.4 safety: откат снял правила после подтверждения"
+sh "$T/revert" T6 2>/dev/null || true
+grep -q 'delete table inet na_filter' "$T/revert-nft.log" 2>/dev/null || bad "v4.4 safety: откат с чужой меткой обязан сработать"
+
+# ── node-порт: в conf живёт намерение, а не вычисленное 0/1 ──
+reset_t; run "$T/v44-np1.log"
+grep -q 'NODE_PORT_WHITELIST_ONLY:=auto}' "$T/conf/protect.conf" || bad "v4.4 node-port: auto сохранён вычисленным значением"
+run "$T/v44-np2.log" WHITELIST=203.0.113.50
+grep -q 'ct state new counter name c_nodeport drop' "$NFTF" || bad "v4.4 node-port: после WHITELIST контрол-порт остался открыт миру"
+# conf прежних версий: 0/1 без метки — тогдашнее auto; с противоположным WHITELIST — выбор оператора
+reset_t; printf ': "${WHITELIST:=}"\n: "${NODE_PORT_WHITELIST_ONLY:=0}"\n' > "$T/conf/protect.conf"
+run "$T/v44-np3.log" WHITELIST=203.0.113.50
+{ grep -q 'NODE_PORT_WHITELIST_ONLY:=auto}' "$T/conf/protect.conf" && grep -q 'ct state new counter name c_nodeport drop' "$NFTF"; } || bad "v4.4 node-port: старый 0 без WHITELIST не распознан как auto"
+reset_t; printf ': "${WHITELIST:=203.0.113.50}"\n: "${NODE_PORT_WHITELIST_ONLY:=0}"\n' > "$T/conf/protect.conf"
+run "$T/v44-np4.log"; run "$T/v44-np4b.log"
+{ grep -q 'NODE_PORT_WHITELIST_ONLY:=0}' "$T/conf/protect.conf" && grep -qx '# explicit: NODE_PORT_WHITELIST_ONLY' "$T/conf/protect.conf"; } || bad "v4.4 node-port: осознанный 0 при заданном WHITELIST потерян"
+# порт агента и в TCP_PORTS — whitelist-only на него не действует
+reset_t; run "$T/v44-np5.log" WHITELIST=203.0.113.50 NODE_PORT=3000 TCP_PORTS=443,3000
+grep -qF 'порт node-агента 3000 указан и в TCP_PORTS' "$T/v44-np5.log" || bad "v4.4 node-port: молчим про контрол-порт, открытый миру через TCP_PORTS"
+# пиры из conntrack — только входящие на адрес ноды: исходящие к соседям и DNAT чужого контейнера
+# получали постоянный допуск к контрол-порту
+cat > "$T/bin/conntrack" <<'CT'
+#!/bin/sh
+case "$*" in *"--dport 3000"*)
+  echo 'tcp 6 431999 ESTABLISHED src=198.51.100.70 dst=192.0.2.5 sport=40001 dport=3000 src=192.0.2.5 dst=198.51.100.70 sport=3000 dport=40001 [ASSURED]'
+  echo 'tcp 6 431999 ESTABLISHED src=192.0.2.5 dst=198.51.100.71 sport=40002 dport=3000 src=198.51.100.71 dst=192.0.2.5 sport=3000 dport=40002 [ASSURED]'
+  echo 'tcp 6 431999 ESTABLISHED src=198.51.100.72 dst=192.0.2.5 sport=40003 dport=3000 src=172.18.0.3 dst=198.51.100.72 sport=3000 dport=40003 [ASSURED]' ;;
+esac
+CT
+printf '#!/bin/sh\necho "2: eth0    inet 192.0.2.5/24 scope global eth0"\n' > "$T/bin/ip"; chmod +x "$T/bin/ip" "$T/bin/conntrack"
+reset_t; run "$T/v44-np6.log" WHITELIST=203.0.113.50 NODE_PORT=3000
+[ "$(sed -n 's/^    set na_nodeport_wl_v4 .*elements = { \(.*\) } }$/\1/p' "$NFTF" | tr -d ' ')" = "198.51.100.7,198.51.100.70" ] \
+    || bad "v4.4 node-port: допуск к контрол-порту — «$(grep 'set na_nodeport_wl_v4' "$NFTF")»"
+printf '#!/bin/sh\nexit 0\n' > "$T/bin/conntrack"; rm -f "$T/bin/ip"
+
+# ── ввод: ведущие нули, многострочный WHITELIST, опечатка в адресе ──
+reset_t; run "$T/v44-in1.log" TCP_PORTS=0443,8443 WHITELIST=$'203.0.113.50\n198.51.100.0/29\t2001:db8::9'
+[ "$rc" -eq 0 ] || bad "v4.4 ввод: прогон упал (exit $rc)"
+{ grep -q 'tcp dport 443 ct state new accept' "$NFTF" && ! grep -q 'dport 0443' "$NFTF"; } || bad "v4.4 ввод: 0443 ушёл в nft как есть (восьмеричное: открылся бы порт 291)"
+grep -qxF ': "${WHITELIST:=203.0.113.50,198.51.100.0/29,2001:db8::9}"' "$T/conf/protect.conf" || bad "v4.4 ввод: многострочный WHITELIST не сохранён в conf"
+bash -n "$T/conf/protect.conf" 2>/dev/null || bad "v4.4 ввод: protect.conf не читается bash"
+run "$T/v44-in2.log"
+{ [ "$rc" -eq 0 ] && grep -q '203.0.113.50, 198.51.100.0/29' "$NFTF"; } || bad "v4.4 ввод: ре-ран без ENV потерял многострочный WHITELIST (exit $rc)"
+reset_t; run "$T/v44-in3.log" WHITELIST=203.0.113.400
+{ [ "$rc" -ne 0 ] && [ ! -e "$NFTF" ]; } || bad "v4.4 ввод: WHITELIST=203.0.113.400 принят"
+
+# ── DRY_RUN не меняет систему: ни пакетов, ни каталогов, ни модулей ядра, ни маркеров ──
+reset_t; echo old > "$T/state/.synproxy-degraded"; rm -f "$T/apt.log" "$T/modprobe.log"; rm -rf "${T:?}/conf"
+for m in strict skip; do
+    set +e
+    FW_MODE="$m" ENABLE_SYNPROXY=1 ENABLE_CROWDSEC=1 ENABLE_BLOCKLISTS=1 REMNAWAVE_NONINTERACTIVE=1 DRY_RUN=1 bash "$T/scripts/protect.sh" >"$T/v44-dry-$m.log" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -eq 0 ] || bad "v4.4 dry-run $m: прогон упал (exit $rc): $(tail -2 "$T/v44-dry-$m.log")"
+done
+[ -e "$T/apt.log" ] && bad "v4.4 dry-run: ставит пакеты ($(paste -sd' ' "$T/apt.log"))"
+[ -e "$T/conf" ] && bad "v4.4 dry-run: создал каталог конфигурации"
+[ "$(cat "$T/state/.synproxy-degraded" 2>/dev/null)" = old ] || bad "v4.4 dry-run: стёр маркер деградации SYNPROXY действующей установки"
+mkdir -p "$T/conf"
+
+# ── чистая нода, FW_MODE=skip: ctguard ставился только при уже существующем каталоге ──
+reset_t; rm -rf "${T:?}/conf"
+run "$T/v44-skip.log" FW_MODE=skip ENABLE_CTGUARD=1
+{ [ "$rc" -eq 0 ] && [ -s "$T/conf/ctguard.conf" ] && [ -e "$T/sbin/na-ctguard" ]; } || bad "v4.4 skip: ctguard на чистой ноде не поставился (exit $rc)"
+
+# ── копии списков fleet и блок-листов: поднимаются на ре-ране, а при выключенном модуле — убраны ──
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/nft.log"\nexit 0\n' "$T" > "$T/bin/nft"; chmod +x "$T/bin/nft"
+reset_t; : > "$T/nft.log"; mkdir -p "$T/state/blocklist.d"
+echo '# fleet' > "$T/state/fleet.nft"; echo '# bl' > "$T/state/blocklist.nft"
+run "$T/v44-snap.log" FLEET_SYNC=1 REMNAWAVE_NODES_URL=https://panel.example.com/n ENABLE_BLOCKLISTS=1
+{ grep -qx -- "-f $T/state/fleet.nft" "$T/nft.log" && grep -qx -- "-f $T/state/blocklist.nft" "$T/nft.log"; } \
+    || bad "v4.4 списки: ре-ран оставил наборы fleet/blocklist пустыми до первого тика"
+# первый проход — юнитом в фоне: прямой вызов шёл наперегонки с таймером и съедал окно сейфти
+{ grep -qx 'start --no-block na-fleet-sync.service' "$NA_TEST_SYSTEMCTL_LOG" && grep -qx 'start --no-block na-blocklist.service' "$NA_TEST_SYSTEMCTL_LOG"; } \
+    || bad "v4.4 списки: первый проход не через systemd"
+# umask 077 для fleet.env доставался всему остатку прогона
+[ "$(stat -c %a "$T/conf/fleet.env")" = 600 ] || bad "v4.4 fleet.env: права $(stat -c %a "$T/conf/fleet.env"), ждали 600"
+rm -f "$T/sys"/na-fleet-sync.*
+( umask 022; run "$T/v44-umask.log" FLEET_SYNC=1 REMNAWAVE_NODES_URL=https://panel.example.com/n )
+um="$(stat -c %a "$T/sys/na-fleet-sync.timer" 2>/dev/null || true)"
+[ "$um" = 644 ] || bad "v4.4 umask: юнит создан с правами ${um:-?}"
+run "$T/v44-off.log" FLEET_SYNC=0 ENABLE_BLOCKLISTS=0
+[ -e "$T/state/fleet.nft" ] || [ -e "$T/state/blocklist.nft" ] || [ -e "$T/state/blocklist.d" ] && bad "v4.4 списки: модули выключены, а копии остались (поднялись бы на буте)"
+printf '#!/bin/sh\nexit 0\n' > "$T/bin/nft"; chmod +x "$T/bin/nft"
+
+# ── na-fw-top-talkers: TCP_PORTS=none — не повод молча считать :443; отказ ss — ошибка ──
+reset_t; run "$T/v44-tt.log" TCP_PORTS=none
+set +e
+OUT="$(bash "$T/sbin/na-fw-top-talkers" 2>&1)"; rc=$?
+set -e
+{ [ "$rc" -ne 0 ] && grep -q 'TCP_PORTS=none' <<<"$OUT"; } || bad "v4.4 top-talkers: при TCP_PORTS=none — «$OUT» (код $rc)"
+bash "$T/sbin/na-fw-top-talkers" 8443 | grep -c '198.51.100.7' >/dev/null || bad "v4.4 top-talkers: явный порт не разобран"
+mv "$T/bin/ss" "$T/bin/ss.ok"; printf '#!/bin/sh\nexit 1\n' > "$T/bin/ss"; chmod +x "$T/bin/ss"
+bash "$T/sbin/na-fw-top-talkers" 8443 >/dev/null 2>&1 && bad "v4.4 top-talkers: ss упал, а код 0"
+mv "$T/bin/ss.ok" "$T/bin/ss"
 
 if [ "$fail" -ne 0 ]; then
     echo "=== ХВОСТ ЛОГА (strict) ==="; tail -25 "$LOG"
