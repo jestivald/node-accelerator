@@ -381,6 +381,7 @@ rollback_protect() {
     systemctl disable na-fw-safety.timer na-fw-safety-guard.service >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/na-fw-safety.timer /etc/systemd/system/na-fw-safety.service \
           /etc/systemd/system/na-fw-safety-guard.service
+    rm -rf /run/systemd/system/na-fw-safety.timer.d
     systemctl reset-failed na-fw-safety.service na-fw-safety-guard.service 2>/dev/null || true
     local safety_pid
     if safety_pid="$(na_safety_pid "$STATE_DIR/na-fw-safety.pid")"; then

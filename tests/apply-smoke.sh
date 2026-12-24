@@ -13,7 +13,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/bin" "$T/sys" "$T/sbin" "$T/modload" "$T/conf" "$T/state" "$T/backup" "$T/sysctl.d"
+mkdir -p "$T/bin" "$T/sys" "$T/sbin" "$T/modload" "$T/conf" "$T/state" "$T/backup" "$T/sysctl.d" "$T/run"
 cp -r "$REPO_ROOT/scripts" "$T/scripts"
 
 # Перенаправляем хардкод-системные пути на писабельные /tmp (portable sed: без -i). nft — тоже:
@@ -25,6 +25,7 @@ sed -e "s#/etc/systemd/system/#$T/sys/#g" \
     -e "s#/etc/modules-load.d/#$T/modload/#g" \
     -e "s#/etc/sysctl.d/#$T/sysctl.d/#g" \
     -e "s#/var/lib/node-accelerator#$T/state#g" \
+    -e "s#/run/systemd/system/#$T/run/systemd/system/#g" -e "s#/run/na-fw-safety#$T/run/na-fw-safety#g" \
     -e "s#/usr/sbin/nft#$T/bin/nft#g" \
     "$P" > "$P.tmp" && mv "$P.tmp" "$P"
 
@@ -46,7 +47,11 @@ cat > "$T/bin/systemctl" <<'SYSTEMCTL'
 printf '%s\n' "$*" >> "$NA_TEST_SYSTEMCTL_LOG"
 # таймер сейфти — с памятью: взведён с restart до stop; NA_TEST_SAFETY_REFUSE=1 — systemd его не взял
 case "$*" in
-    "restart na-fw-safety.timer") [ "${NA_TEST_SAFETY_REFUSE:-0}" = 1 ] && exit 1; : > "$NA_TEST_SYSTEMCTL_LOG.armed" ;;
+    "show -p ActiveEnterTimestampMonotonic --value na-fw-safety.timer") echo "${NA_TEST_T0:-}" ;;
+    "show -p UserspaceTimestampMonotonic --value") echo "${NA_TEST_U0:-}" ;;
+    "restart na-fw-safety.timer") [ "${NA_TEST_SAFETY_REFUSE:-0}" = 1 ] && exit 1
+        [ -e "${NA_TEST_DL:-/nonexistent}" ] && echo 'СТАРЫЙ СРОК НА МЕСТЕ' >> "$NA_TEST_SYSTEMCTL_LOG"
+        : > "$NA_TEST_SYSTEMCTL_LOG.armed" ;;
     "stop na-fw-safety.timer") rm -f "$NA_TEST_SYSTEMCTL_LOG.armed" ;;
     "is-active --quiet na-fw-safety.timer") [ "${NA_TEST_SAFETY_ACTIVE:-0}" = 1 ] || [ -e "$NA_TEST_SYSTEMCTL_LOG.armed" ] && exit 0; exit 3 ;;
     # идёт откат: «активен» NA_TEST_REVERT_TICKS опросов подряд
@@ -653,6 +658,17 @@ for l in "ConditionPathExists=|$P" "ConditionPathExists=|$T/state/safety.firing"
     grep -qxF -- "$l" "$GD" 2>/dev/null || bad "v4.4 safety: в стороже нет «$l»"
 done
 grep -qx 'enable na-fw-safety.timer na-fw-safety-guard.service' "$NA_TEST_SYSTEMCTL_LOG" || bad "v4.4 safety: таймер не в автозагрузке — ребут снял бы подстраховку"
+# срок — абсолютный: OnActiveSec любой daemon-reload начинает заново, и окно растягивалось. Старый срок убирается до
+# перезапуска таймера: он в прошлом, и правила сняло бы мгновенно
+export NA_TEST_DL="$T/run/systemd/system/na-fw-safety.timer.d/10-deadline.conf"
+run "$T/v44-dl1.log" NA_TEST_T0=5000000000 NA_TEST_U0=4000000
+[ "$(paste -sd'|' "$NA_TEST_DL" 2>/dev/null)" = '[Timer]|OnActiveSec=|OnStartupSec=5296s' ] || bad "v4.4 safety: срок «$(paste -sd'|' "$NA_TEST_DL" 2>/dev/null)»"
+: > "$NA_TEST_SYSTEMCTL_LOG"; run "$T/v44-dl2.log" NA_TEST_T0=9000000000 NA_TEST_U0=4000000
+grep -q 'СТАРЫЙ СРОК НА МЕСТЕ' "$NA_TEST_SYSTEMCTL_LOG" && bad "v4.4 safety: перевзвод с прошлым сроком — таймер сработал бы сразу"
+grep -qx 'OnStartupSec=9296s' "$NA_TEST_DL" || bad "v4.4 safety: срок не обновлён при перевзводе"
+[ "$(grep -nE '^(restart na-fw-safety.timer|show -p ActiveEnter.*|daemon-reload)$' "$NA_TEST_SYSTEMCTL_LOG" | cut -d: -f2 | cut -c1-14 | awk '/restart/{f=1} f' | head -3 | paste -sd'|' -)" = "restart na-fw-|show -p Active|daemon-reload" ] || bad "v4.4 safety: срок записан, а systemd его не перечитал"
+run "$T/v44-dl3.log" NA_TEST_T0=; [ -e "$NA_TEST_DL" ] && bad "v4.4 safety: времени systemd нет — остался чужой срок"
+unset NA_TEST_DL; : > "$NA_TEST_SYSTEMCTL_LOG"; run "$T/v44-unit.log"
 # новая запись — только после остановки старого таймера и сторожа: его ExecStop стёр бы её
 [ "$(grep -nE '^(stop na-fw-safety-guard.service|restart na-fw-safety.timer)$' "$NA_TEST_SYSTEMCTL_LOG" | cut -d: -f2 | paste -sd'|' -)" = "stop na-fw-safety-guard.service|restart na-fw-safety.timer" ] \
     || bad "v4.4 safety: порядок остановки старого взвода и нового"
@@ -662,9 +678,10 @@ guard() { bash "$T/sbin/na-fw-safety-guard" 2>/dev/null || true; }
 echo token=T4 > "$P"; NA_TEST_SYS_STATE=stopping guard; [ -s "$P" ] || bad "v4.4 safety: выключение ноды принято за подтверждение доступа"
 # systemd 245, выключая недогруженную систему, отвечает starting: второй ребут подряд снимал подстраховку
 NA_TEST_SYS_STATE=starting NA_TEST_JOBS='  7 shutdown.target  start waiting' guard; [ -s "$P" ] || bad "v4.4 safety: ребут недогруженной системы принят за подтверждение"
-sed "s#/run/na-fw-safety.rearm#$T/rearm#" "$T/sbin/na-fw-safety-guard" > "$T/guard-re"; : > "$T/rearm"
-bash "$T/guard-re"; [ -s "$P" ] || bad "v4.4 safety: перевзвод стёр прежнюю запись — обрыв питания в этот миг оставил бы правила без таймера"
-rm -f "$T/rearm"; echo x > "$T/state/safety.firing"
+[ -e "$T/run/na-fw-safety.rearm" ] && bad "v4.4 safety: метка перевзвода не убрана — systemctl stop не примется как подтверждение"
+: > "$T/run/na-fw-safety.rearm"
+NA_TEST_SYS_STATE=running guard; [ -s "$P" ] || bad "v4.4 safety: перевзвод стёр прежнюю запись — обрыв питания в этот миг оставил бы правила без таймера"
+rm -f "$T/run/na-fw-safety.rearm"; echo x > "$T/state/safety.firing"
 NA_TEST_SYS_STATE=running guard; [ -e "$P" ] && bad "v4.4 safety: systemctl stop таймера не принят как подтверждение"
 [ -e "$T/state/safety.firing" ] && bad "v4.4 safety: после подтверждения остался след оборванного отката"
 # кто первым забрал запись, тот и решил

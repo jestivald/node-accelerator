@@ -788,7 +788,9 @@ cs_allowlist_sync() {
 # есть, таймер запускает сам systemd на каждом буте (ConditionPathExists). Из na-firewall.service его
 # взводить нельзя: `systemd-run --on-active` ждёт задание таймера (--no-block для него не действует), оно —
 # sysinit.target, а в облачных образах sysinit ждёт сеть, которая стоит за нашим юнитом, — нода не
-# поднималась вовсе. Отсчёт — от запуска таймера: любой `systemctl daemon-reload` начинает его заново.
+# поднималась вовсе. Отсчёт OnActiveSec любой `systemctl daemon-reload` начинает заново (apt, docker, наш же
+# прогон): окно растягивалось. Поэтому на текущую загрузку срок — абсолютный, от старта systemd (OnStartupSec
+# drop-in'ом в /run); после ребута /run пуст, и действует обычный отсчёт с диска.
 # Кто первым забрал safety.pending, тот и решил: откат — снимать правила, подтверждение — нет. Откат
 # переименовывает её в safety.firing; оборвали его ребутом — по ней же таймер запустится на буте и доведёт.
 SAFETY_PENDING="$STATE_DIR/safety.pending"
@@ -904,10 +906,20 @@ arm_safety() {
     write_safety_revert
     printf 'token=%s\narmed_at=%s\ndelay=%s\n' "$tok" "$(date +%s)" "$SAFETY_DELAY" > "$SAFETY_PENDING.new"
     mv -f "$SAFETY_PENDING.new" "$SAFETY_PENDING"
+    # срок прошлого взвода — убрать ДО перезапуска: он уже в прошлом, и таймер сработал бы в ту же секунду
+    local t0 u0 dl=/run/systemd/system/na-fw-safety.timer.d/10-deadline.conf
+    rm -f "$dl"
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable na-fw-safety.timer na-fw-safety-guard.service >/dev/null 2>&1 || true
     if systemctl restart na-fw-safety.timer >/dev/null 2>&1 && systemctl is-active --quiet na-fw-safety.timer 2>/dev/null; then
         rm -f /run/na-fw-safety.rearm
+        # время берём у самого systemd: /proc/uptime в контейнере — не его часы
+        t0="$(systemctl show -p ActiveEnterTimestampMonotonic --value na-fw-safety.timer 2>/dev/null || true)"
+        u0="$(systemctl show -p UserspaceTimestampMonotonic --value 2>/dev/null || true)"
+        if [[ "$t0" =~ ^[1-9][0-9]{0,17}$ && "$u0" =~ ^[0-9]{1,18}$ ]] && (( t0 > u0 )) && mkdir -p "${dl%/*}" 2>/dev/null \
+           && printf '[Timer]\nOnActiveSec=\nOnStartupSec=%ss\n' "$(( (t0 - u0) / 1000000 + SAFETY_DELAY ))" > "$dl" 2>/dev/null; then
+            systemctl daemon-reload 2>/dev/null || true
+        else rm -f "$dl" 2>/dev/null || true; fi
         ok "safety: systemd-таймер na-fw-safety на ${SAFETY_DELAY}s"; return 0
     fi
     rm -f /run/na-fw-safety.rearm
