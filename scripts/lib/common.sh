@@ -6,7 +6,7 @@
 # Версия тулкита — ЕДИНСТВЕННЫЙ источник. Пишется в installed-маркеры и отдаётся
 # в na-diagnose/na-report --json, чтобы флот-мониторинг видел version-drift по нодам.
 # shellcheck disable=SC2034
-NA_VERSION="4.4"
+NA_VERSION="4.5"
 
 # `su` без «-» на Debian оставляет PATH обычного пользователя: nft, sysctl и ethtool «не найдены», и
 # откат печатал «удалены», не тронув живую таблицу с policy drop. Дописываем sbin в конец.
