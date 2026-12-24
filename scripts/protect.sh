@@ -28,6 +28,8 @@
 #   PORTSCAN_LOG_RATE=60               строк [na portscan] в МИНУТУ в журнал (0 = не
 #   PORTSCAN_LOG_BURST=30              логировать вовсе; на бан не влияет — он по meter'ам)
 #   ENABLE_PORTSCAN_BAN=1  ENABLE_CROWDSEC=1  ENABLE_SYNPROXY=0
+#   MGMT_BLOCKLIST_URLS="https://…"    списки адресов по ссылкам оператора: действуют ТОЛЬКО на
+#                                      порты SSH и node-агента, клиентские порты их не видят
 #   NA_LOCAL_RULES=keep|drop             правила, вписанные руками в na_filter.nft: перенести в na_filter.d
 #                                        и продолжить | стереть. Не задан — прогон остановится (код 4)
 #   CROWDSEC_STRICT=1                  ставить CrowdSec ТОЛЬКО из пиннингованного APT-репо;
@@ -192,6 +194,10 @@ NODE_PORT_PEERS="${NODE_PORT_PEERS:-}"   # персист авто-подхва�
 ENABLE_BLOCKLISTS="${ENABLE_BLOCKLISTS:-0}"
 BLOCK_TOR="${BLOCK_TOR:-0}"
 BLOCKLIST_REFRESH="${BLOCKLIST_REFRESH:-12h}"
+# Списки по ссылкам оператора (https, через пробел) — ТОЛЬКО на порты управления: SSH и
+# node-агент. На всех портах список одиночных адресов отрезал бы клиентов за CGNAT, где один
+# заражённый телефон портит репутацию тысячам соседей (как community-лист CrowdSec до v4.2).
+MGMT_BLOCKLIST_URLS="${MGMT_BLOCKLIST_URLS:-}"
 # Remnawave fleet auto-sync: ноды флота сами держат IP друг друга в whitelist.
 # 'auto' = вкл при заданных REMNAWAVE_URL+TOKEN (или REMNAWAVE_NODES_URL); 1=форс; 0=выкл.
 # REMNAWAVE_NODES_URL — альтернатива БЕЗ токена панели на ноде: статический JSON того же
@@ -311,7 +317,7 @@ unset _k _v
 # none = осознанно пусто (пустой ENV — «как в conf», см. load_conf выше). В conf уходит само
 # слово none — иначе на следующем прогоне вернулся бы встроенный дефолт (UDP_PORTS → 443,2087).
 NA_NONE_KEYS=""
-for _k in TCP_PORTS UDP_PORTS WHITELIST UDP_BULK_PORTS NODE_PORT_PEERS; do
+for _k in TCP_PORTS UDP_PORTS WHITELIST UDP_BULK_PORTS NODE_PORT_PEERS MGMT_BLOCKLIST_URLS; do
     if [[ "${!_k:-}" == none ]]; then NA_NONE_KEYS+=" $_k"; printf -v "$_k" '%s' ""; fi
 done
 unset _k
@@ -385,6 +391,18 @@ fi
 # через %q, а в curl уходит файлом конфигурации — оболочка их не увидит
 if [[ -n "$REMNAWAVE_NODES_URL" && ! "$REMNAWAVE_NODES_URL" =~ ^https?://[A-Za-z0-9._~:/?#=%@\&+,-]+$ ]]; then
     err "REMNAWAVE_NODES_URL='$(_redact_url "$REMNAWAVE_NODES_URL")' — ожидается http(s)://… без спецсимволов"; exit 1
+fi
+# Списки портов управления: каждая ссылка — https (подменённый по пути список запер бы SSH кому
+# угодно) и из того же набора символов, что REMNAWAVE_NODES_URL. Разделитель — пробел: запятые
+# бывают в подписанных ссылках. Повторы убираем.
+if [[ -n "$MGMT_BLOCKLIST_URLS" ]]; then
+    _v=""; read -r -d '' -a _urls <<<"$MGMT_BLOCKLIST_URLS" || true
+    for _u in ${_urls[@]+"${_urls[@]}"}; do
+        [[ "$_u" =~ ^https://[A-Za-z0-9._~:/?#=%@\&+,-]+$ ]] \
+            || { err "MGMT_BLOCKLIST_URLS: '$(_redact_url "$_u")' — ожидается https://… без спецсимволов (несколько — через пробел)"; exit 1; }
+        [[ " $_v " == *" $_u "* ]] || _v+="${_v:+ }$_u"
+    done
+    MGMT_BLOCKLIST_URLS="$_v"; unset _v _u _urls
 fi
 # http:// + секрет = токен уходит по проводу открытым текстом. Редирект-даунгрейд мы
 # блокируем (--proto-redir), а вот явно заданную cleartext-схему запретить нельзя
@@ -1135,7 +1153,7 @@ if [[ "$FW_MODE" != "skip" ]]; then
 elif [[ "$FLEET_SYNC" == "1" || -n "$REMNAWAVE_NODES_URL" || ( -n "$REMNAWAVE_URL" && -n "$REMNAWAVE_TOKEN" ) ]]; then
     info "FW_MODE=skip: fleet-sync живёт в сетах na_filter — пропущен"
 fi
-[[ "$FW_MODE" == "skip" && "$ENABLE_BLOCKLISTS" == "1" ]] && info "FW_MODE=skip: блоклисты живут в сетах na_filter — пропущены"
+[[ "$FW_MODE" == "skip" && ( "$ENABLE_BLOCKLISTS" == "1" || -n "$MGMT_BLOCKLIST_URLS" ) ]] && info "FW_MODE=skip: блоклисты живут в сетах na_filter — пропущены"
 
 # Зависимости только под включённые модули (jq — fleet/blocklists, conntrack — ctguard). Ставим
 # ДО взвода сейфти: apt, ждущий чужой dpkg-лок, съедал окно, и таймер снимал рабочие правила
@@ -1467,6 +1485,24 @@ if [[ -n "$PORTSCAN" ]]; then
     fi
 fi
 
+# ─── Порты управления для списков MGMT_BLOCKLIST_URLS ────────────────────────
+# SSH — всегда (как CROWDSEC_SCOPE=ssh). Порт node-агента — только где он точно не клиентский: в
+# open он может быть inbound'ом 3x-ui, а порт из TCP_PORTS и есть клиентский.
+MGMT_NFT=""
+if [[ -n "$MGMT_BLOCKLIST_URLS" ]]; then
+    MGMT_NFT="$SSH_NFT"
+    if [[ "$FW_MODE" != "open" ]]; then
+        for _p in ${NP_EFF//,/ }; do
+            if [[ ",$TCP_PORTS," == *",$_p,"* ]]; then
+                warn "node-порт $_p есть и в TCP_PORTS — это клиентский порт, списки MGMT_BLOCKLIST_URLS на него не действуют"
+            elif [[ ",$SSH_EFF," != *",$_p,"* ]]; then
+                MGMT_NFT+=", $_p"
+            fi
+        done
+        unset _p
+    fi
+fi
+
 # ─── SYNPROXY (опционально, done-right) ──────────────────────────────────────
 # ⚠️ На VPN-relay (профиль connect-and-hold / PPS-флуд) SYNPROXY обычно ИЗБЫТОЧЕН:
 # его единственный реальный плюс — анти-спуф SYN — уже закрыт tcp_syncookies=1 +
@@ -1514,13 +1550,21 @@ elif [[ "$ENABLE_SYNPROXY" == "1" ]]; then
         [[ "$ENABLE_BLOCKLISTS" == "1" ]] && _sp_bl="
         tcp dport { ${SP_SET} } ip  saddr @blocklist_v4 ip  saddr != @whitelist_v4 counter name c_blocklist drop
         tcp dport { ${SP_SET} } ip6 saddr @blocklist_v6 ip6 saddr != @whitelist_v6 counter name c_blocklist drop"
+        # SSH-порт, оставленный и в TCP_PORTS, тоже проходит через synproxy — список решается до него.
+        # Правило флота стоит ниже, поэтому его ноды исключаем здесь
+        _fl4=""; _fl6=""; [[ "$FLEET_ON" != "1" ]] || { _fl4=" ip  saddr != @na_fleet_v4"; _fl6=" ip6 saddr != @na_fleet_v6"; }
+        for _p in ${SSH_EFF//,/ }; do
+            [[ -n "$MGMT_NFT" && ",$TCP_PORTS," == *",$_p,"* ]] && _sp_bl+="
+        tcp dport ${_p} ip  saddr @mgmt_blocklist_v4 ip  saddr != @whitelist_v4${_fl4} counter name c_mgmt_list drop
+        tcp dport ${_p} ip6 saddr @mgmt_blocklist_v6 ip6 saddr != @whitelist_v6${_fl6} counter name c_mgmt_list drop"
+        done
         SYNPROXY_IN="        # SYNPROXY (до invalid-drop; бан/блок-листы/SYN-rate — раньше него, whitelist сильнее бана)
         tcp dport { ${SP_SET} } ip  saddr @autoban_v4 ip  saddr != @whitelist_v4 counter name c_autoban drop
         tcp dport { ${SP_SET} } ip6 saddr @autoban_v6 ip6 saddr != @whitelist_v6 counter name c_autoban drop$_sp_bl
         tcp dport { ${SP_SET} } ct state untracked ip  saddr != @whitelist_v4 update @spsyn4 { ip saddr limit rate over ${SYN_RATE}/second burst ${SYN_BURST} packets } jump synflood_drop
         tcp dport { ${SP_SET} } ct state untracked ip6 saddr != @whitelist_v6 update @spsyn6 { ip6 saddr limit rate over ${SYN_RATE}/second burst ${SYN_BURST} packets } jump synflood_drop
         tcp dport { ${SP_SET} } ct state invalid,untracked synproxy mss ${SP_MSS} wscale 7 timestamp sack-perm"
-        unset _sp_bl
+        unset _sp_bl _p _fl4 _fl6
         rate_set spsyn4 ipv4_addr "$SYN_RATE" "$SYN_BURST" second
         rate_set spsyn6 ipv6_addr "$SYN_RATE" "$SYN_BURST" second
         warn "SYNPROXY: nf_conntrack_tcp_loose=0 действует на ВЕСЬ хост — TCP-сессии, пережившие сброс conntrack или простоявшие дольше CT_EST_TIMEOUT без пакетов (SSH без keepalive), будут сброшены как invalid"
@@ -1547,6 +1591,16 @@ if [[ "$ENABLE_BLOCKLISTS" == "1" ]]; then
     BLOCKLIST_DROP="        # статич-блоклисты (Spamhaus DROP / FireHOL L1 [/ Tor]) — обновляет na-blocklist-update
         ip  saddr @blocklist_v4 counter name c_blocklist drop
         ip6 saddr @blocklist_v6 counter name c_blocklist drop"
+fi
+
+# списки оператора (MGMT_BLOCKLIST_URLS): свои наборы и правило только на порты управления
+MGMT_SETS=""; MGMT_DROP=""
+if [[ -n "$MGMT_NFT" ]]; then
+    MGMT_SETS="    set mgmt_blocklist_v4 { type ipv4_addr; flags interval; auto-merge; }
+    set mgmt_blocklist_v6 { type ipv6_addr; flags interval; auto-merge; }"
+    MGMT_DROP="        # списки MGMT_BLOCKLIST_URLS — только SSH и node-агент, клиентские порты не трогаем
+        tcp dport { ${MGMT_NFT} } ip  saddr @mgmt_blocklist_v4 counter name c_mgmt_list drop
+        tcp dport { ${MGMT_NFT} } ip6 saddr @mgmt_blocklist_v6 counter name c_mgmt_list drop"
 fi
 
 # fleet-сеты (наполняет na-fleet-sync с панели Remnawave) + accept сразу после whitelist.
@@ -1699,7 +1753,7 @@ fi
 # Именованные счётчики отброшенного: объём атаки — в цифрах, а не в строках журнала
 # (лог под rate-limit, на насыщении он молчит). Читает na-fw-status / na-diagnose.
 COUNTERS=""
-for _c in c_synflood c_udpflood c_udp_amp c_portscan c_autoban c_blocklist c_bogon c_badflags \
+for _c in c_synflood c_udpflood c_udp_amp c_portscan c_autoban c_blocklist c_mgmt_list c_bogon c_badflags \
           c_nodeport c_catchall c_dnat_guard c_sshflood; do
     COUNTERS+="    counter $_c { packets 0 bytes 0 }"$'\n'
 done
@@ -1744,6 +1798,7 @@ $COUNTERS
     set autoban_v6 { type ipv6_addr; flags timeout; size 65536; }
 $SUSPECT_SETS
 $BLOCKLIST_SETS
+$MGMT_SETS
 $FLEET_SETS
 $NP_SETS
 
@@ -1811,6 +1866,7 @@ ${NP_ACCEPT:-}
         ip  saddr @autoban_v4 counter name c_autoban drop
         ip6 saddr @autoban_v6 counter name c_autoban drop
 $BLOCKLIST_DROP
+$MGMT_DROP
 
 $ANTISPOOF
 
@@ -1904,7 +1960,7 @@ lost_rules() {
         }
         # имена наборов генератора, в том числе прошлых версий
         function ours(n) {
-            return n ~ /^(whitelist|autoban|suspect|blocklist|bogon|na_fleet|na_nodeport_wl)_v[46]$/ \
+            return n ~ /^(whitelist|autoban|suspect|blocklist|mgmt_blocklist|bogon|na_fleet|na_nodeport_wl)_v[46]$/ \
                 || n ~ /^(ssh|sshs|icmp|na|psc?|spsyn|osyn|oudp|occ)[46]$/ || n ~ /^(syn|udp|cc|amp)[46]_[0-9]+$/
         }
         function ourchain(n) { return n ~ /^(input|forward|output|prerouting|scan_drop|synflood_drop|ssh_flood|dnat_guard|ps_(ban|suspect)[46])$/ }
@@ -2190,9 +2246,11 @@ ExecStart=/usr/sbin/nft -f $NFT_FILE
 # первого тика (а при лежащей панели — неограниченно) нода жила без них
 ExecStartPost=-/usr/sbin/nft -f $STATE_DIR/fleet.nft
 ExecStartPost=-/usr/sbin/nft -f $STATE_DIR/blocklist.nft
+ExecStartPost=-/usr/sbin/nft -f $STATE_DIR/mgmt_blocklist.nft
 ExecReload=/usr/sbin/nft -f $NFT_FILE
 ExecReload=-/usr/sbin/nft -f $STATE_DIR/fleet.nft
 ExecReload=-/usr/sbin/nft -f $STATE_DIR/blocklist.nft
+ExecReload=-/usr/sbin/nft -f $STATE_DIR/mgmt_blocklist.nft
 
 [Install]
 WantedBy=multi-user.target
@@ -2222,7 +2280,10 @@ restore_bans
 # наборы, которые наполняют таймеры, — из последней удачной копии, не дожидаясь тика
 [[ "$FLEET_ON" == "1" ]] || rm -f "$STATE_DIR/fleet.nft"
 [[ "$ENABLE_BLOCKLISTS" == "1" ]] || rm -rf "${STATE_DIR:?}/blocklist.nft" "${STATE_DIR:?}/blocklist.d"
-for _f in fleet blocklist; do [[ -s "$STATE_DIR/$_f.nft" ]] && { nft -f "$STATE_DIR/$_f.nft" 2>/dev/null || true; }; done
+# ссылки сменились или убраны — прежний список поднимать нельзя
+if [[ -z "$MGMT_BLOCKLIST_URLS" ]]; then rm -rf "${STATE_DIR:?}/mgmt_blocklist.nft" "${STATE_DIR:?}/mgmt_blocklist.d" "$STATE_DIR/mgmt_blocklist.last" "$CONF_DIR/mgmt-blocklist.urls"
+elif [[ "$(cat "$CONF_DIR/mgmt-blocklist.urls" 2>/dev/null)" != "${MGMT_BLOCKLIST_URLS// /$'\n'}" ]]; then rm -f "$STATE_DIR/mgmt_blocklist.nft"; fi
+for _f in fleet blocklist mgmt_blocklist; do [[ -s "$STATE_DIR/$_f.nft" ]] && { nft -f "$STATE_DIR/$_f.nft" 2>/dev/null || true; }; done
 unset _f
 # Дистрибутивный nftables.service НЕ включаем (до v4.1.2 включали «для персиста»):
 # его конфиг /etc/nftables.conf тулкит не пишет, а дефолтный шаблон начинается с
@@ -2403,7 +2464,8 @@ FSYNC
 write_blocklist_update() {
     {
         echo '#!/usr/bin/env bash'
-        echo '# na-blocklist-update — обновляет nft-наборы blocklist_v4/v6 из публичных threat-фидов (ставит'
+        echo '# na-blocklist-update — обновляет nft-наборы blocklist_v4/v6 из публичных threat-фидов, а с'
+        echo '# аргументом mgmt — mgmt_blocklist_v4/v6 (порты управления) по ссылкам оператора (ставит'
         echo '# protect.sh, снимает rollback). Функции ниже вшиты из lib/common.sh.'
         declare -f ip6_ok v6_full_stream nft_set_replace
         cat <<'BLUP'
@@ -2417,12 +2479,14 @@ write_blocklist_update() {
 set -u
 export LC_ALL=C
 TAG=na-blocklist
+SET=blocklist; [ "${1:-0}" = mgmt ] && SET=mgmt_blocklist
 BLOCK_TOR_FLAG="${1:-0}"
 CUSTOM=/etc/node-accelerator/custom-blocklist.txt
+URLS=/etc/node-accelerator/mgmt-blocklist.urls   # по ссылке на строку; бывают с подписью или паролем
 STATE=/var/lib/node-accelerator
-D="$STATE/blocklist.d"
+D="$STATE/$SET.d"
 log() { logger -t "$TAG" "$*"; }
-nft list set inet na_filter blocklist_v4 >/dev/null 2>&1 || { log "сет blocklist нет — выкл"; exit 0; }
+nft list set inet na_filter "${SET}_v4" >/dev/null 2>&1 || { log "сет $SET нет — выкл"; exit 0; }
 command -v curl >/dev/null 2>&1 || { log "нет curl"; exit 1; }
 TMP="$(mktemp -d)" && [ -d "$TMP" ] || { logger -t "$TAG" "не создан временный каталог (диск полон?)"; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
@@ -2493,12 +2557,15 @@ say_note() {   # say_note <откуда> — что clean4/clean6 отброси
 }
 
 stale=""
-feed() {   # feed <имя> <4|6> <json|text> <url>
-    local copy="$D/$1.v$2" rc
+get() {   # get <url | -K файл> — ответ в $TMP/raw
     # только https, в том числе на редиректах: подменённый по пути фид блокирует кого угодно
     # ulimit: --max-filesize у curl до 8.4 не действует на ответ без Content-Length
     ( ulimit -f 32768; curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 10 \
-        --max-time 60 --max-filesize 33554432 -o "$TMP/raw" "$4" ) 2>/dev/null; rc=$?
+        --max-time 60 --max-filesize 33554432 -o "$TMP/raw" "$@" ) 2>/dev/null
+}
+feed() {   # feed <имя> <4|6> <json|text> <url>
+    local copy="$D/$1.v$2" rc
+    get "$4"; rc=$?
     if [ "$rc" = 0 ]; then
         if [ "$3" = json ]; then jq -r '.cidr // empty' "$TMP/raw" > "$TMP/lst" 2>/dev/null || rc="битый JSON"
         else cp "$TMP/raw" "$TMP/lst"; fi
@@ -2515,6 +2582,35 @@ feed() {   # feed <имя> <4|6> <json|text> <url>
     if [ -s "$copy" ]; then log "фид $1 (v$2) не обновился: $rc — действует копия от $(date -r "$copy" '+%F %R'), записей: $(rows "$copy")"
     else log "фид $1 (v$2) не скачался: $rc — прошлой копии нет"; fi
 }
+# Список оператора: v4 и v6 в одном файле, адрес — первое слово строки. Нет одного семейства — не
+# ошибка (бывают списки только v4). Копия названа по хэшу ссылки: сменил ссылку — старый список ушёл.
+mgmt_feed() {   # mgmt_feed <url>
+    local id host rc f
+    id="$(printf %s "$1" | sha256sum | cut -c 1-16)"; keep="$keep $id"
+    host="${1#https://}"; host="${host%%[/?#]*}"; host="${host##*@}"   # в журнал — без пароля и подписи
+    printf 'url = "%s"\n' "$1" > "$TMP/cfg"; get -K "$TMP/cfg"; rc=$?
+    if [ "$rc" = 0 ]; then
+        clean4 < "$TMP/raw" > "$TMP/c4"; say_note "список $host (v4)"
+        clean6 < "$TMP/raw" > "$TMP/c6"; say_note "список $host (v6)"
+        if [ -s "$TMP/c4" ] || [ -s "$TMP/c6" ]; then
+            for f in 4 6; do cp "$TMP/c$f" "$D/$id.v$f.new" && mv -f "$D/$id.v$f.new" "$D/$id.v$f"; done
+            return 0
+        fi
+        rc="ни одной записи"
+    fi
+    stale="$stale $host"
+    if [ -e "$D/$id.v4" ]; then log "список $host не обновился: $rc — действует копия от $(date -r "$D/$id.v4" '+%F %R'), записей: $(cat "$D/$id".v[46] | rows -)"
+    else log "список $host не скачался: $rc — прошлой копии нет"; fi
+}
+: > "$TMP/custom.v4"; : > "$TMP/custom.v6"
+if [ "$SET" = mgmt_blocklist ]; then
+    keep=""
+    while IFS= read -r u; do [ -n "$u" ] && mgmt_feed "$u"; done < "$URLS"
+    for f in "$D"/*.v4 "$D"/*.v6; do
+        [ -e "$f" ] || continue
+        id="${f##*/}"; case "$keep " in *" ${id%.v?} "*) ;; *) rm -f "$f" ;; esac
+    done
+else
 if command -v jq >/dev/null 2>&1; then
     feed spamhaus 4 json https://www.spamhaus.org/drop/drop_v4.json
     feed spamhaus 6 json https://www.spamhaus.org/drop/drop_v6.json
@@ -2524,27 +2620,28 @@ fi
 feed firehol 4 text https://iplists.firehol.org/files/firehol_level1.netset
 if [ "$BLOCK_TOR_FLAG" = 1 ]; then feed tor 4 text https://check.torproject.org/torbulkexitlist; else rm -f "$D/tor.v4"; fi
 # локальные дополнения оператора (v4 и v6 вперемешку) — читаются заново на каждом прогоне
-: > "$TMP/custom.v4"; : > "$TMP/custom.v6"
 if [ -r "$CUSTOM" ]; then
     clean4 < "$CUSTOM" > "$TMP/custom.v4"; say_note "$CUSTOM (v4)"
     clean6 < "$CUSTOM" > "$TMP/custom.v6"; say_note "$CUSTOM (v6)"
+fi
 fi
 
 apply() {   # apply <4|6> — набор семейства целиком
     local set="$TMP/set$1" err
     cat "$D"/*.v"$1" "$TMP/custom.v$1" 2>/dev/null | "merge$1" > "$set"
-    if [ ! -s "$set" ]; then
+    # списки оператора: семейство, которого нет ни в одной копии, — пустое, а не «не скачалось»
+    if [ ! -s "$set" ] && { [ "$SET" = blocklist ] || [ -z "$(cat "$D"/*.v[46] 2>/dev/null | head -c 1)" ]; }; then
         [ "$1" = 4 ] && log "0 v4-записей (фиды недоступны?) — last-known-good"
         return 1
     fi
-    if err="$(nft_set_replace inet na_filter "blocklist_v$1" < "$set" 2>&1)"; then
-        { echo "flush set inet na_filter blocklist_v$1"
-          echo "add element inet na_filter blocklist_v$1 { $(paste -sd, "$set") }"; } > "$D/live$1.nft"
+    if err="$(nft_set_replace inet na_filter "${SET}_v$1" < "$set" 2>&1)"; then
+        { echo "flush set inet na_filter ${SET}_v$1"
+          [ ! -s "$set" ] || echo "add element inet na_filter ${SET}_v$1 { $(paste -sd, "$set") }"; } > "$D/live$1.nft"
         return 0
     fi
-    log "blocklist_v$1: nft не принял список — last-known-good: $err"
+    log "${SET}_v$1: nft не принял список — last-known-good: $err"
     # замена в два шага (nft 0.9.3) могла оставить набор пустым — возвращаем прошлый удачный
-    nft list set inet na_filter "blocklist_v$1" 2>/dev/null | awk '/elements = \{/ { f = 1 } END { exit !f }' \
+    nft list set inet na_filter "${SET}_v$1" 2>/dev/null | awk '/elements = \{/ { f = 1 } END { exit !f }' \
         || { [ -s "$D/live$1.nft" ] && nft -f "$D/live$1.nft" 2>/dev/null; }
     return 1
 }
@@ -2552,12 +2649,12 @@ ok=0
 apply 4 && ok=1
 apply 6 && ok=1
 [ "$ok" = 1 ] || exit 0
-cat "$D"/live[46].nft > "$STATE/blocklist.nft.new" 2>/dev/null && mv -f "$STATE/blocklist.nft.new" "$STATE/blocklist.nft"
+cat "$D"/live[46].nft > "$STATE/$SET.nft.new" 2>/dev/null && mv -f "$STATE/$SET.nft.new" "$STATE/$SET.nft"
 # возраст набора — по самому старому фиду: свежий FireHOL не должен скрывать давно мёртвый Spamhaus
-date +%s > "$STATE/blocklist.last"
+date +%s > "$STATE/$SET.last"
 for f in "$D"/*.v4 "$D"/*.v6; do [ -e "$f" ] && stat -c %Y "$f"; done | sort -n | head -n 1 > "$TMP/oldest"
-[ -s "$TMP/oldest" ] && cat "$TMP/oldest" > "$STATE/blocklist.last"
-log "blocklist обновлён: $(rows "$TMP/set4") v4 + $(rows "$TMP/set6") v6${stale:+; из прошлых копий или без них:$stale}"
+[ -s "$TMP/oldest" ] && cat "$TMP/oldest" > "$STATE/$SET.last"
+log "$SET обновлён: $(rows "$TMP/set4") v4 + $(rows "$TMP/set6") v6${stale:+; из прошлых копий или без них:$stale}"
 BLUP
     } > /usr/local/sbin/na-blocklist-update
     chmod +x /usr/local/sbin/na-blocklist-update
@@ -2622,9 +2719,21 @@ elif [[ "$FW_MODE" != "skip" && -f /etc/systemd/system/na-fleet-sync.timer ]]; t
 fi
 
 # ── Статич-блоклисты: Spamhaus DROP + FireHOL L1 [+ Tor] → nft-сет blocklist_* ─
-# (при FW_MODE=skip сеты blocklist_* не существуют — модуль пропускается, info выше)
-if [[ "$ENABLE_BLOCKLISTS" == "1" && "$FW_MODE" != "skip" ]]; then
-    title "Статич-блоклисты (Spamhaus DROP / FireHOL L1$([[ "$BLOCK_TOR" == "1" ]] && echo ' / Tor'))"
+# ── Списки оператора MGMT_BLOCKLIST_URLS → nft-сет mgmt_blocklist_* (порты управления) ─
+# (при FW_MODE=skip этих сетов не существует — модуль пропускается, info выше)
+if [[ "$FW_MODE" != "skip" && ( "$ENABLE_BLOCKLISTS" == "1" || -n "$MGMT_NFT" ) ]]; then
+    _bl_exec=""
+    if [[ "$ENABLE_BLOCKLISTS" == "1" ]]; then
+        title "Статич-блоклисты (Spamhaus DROP / FireHOL L1$([[ "$BLOCK_TOR" == "1" ]] && echo ' / Tor'))"
+        _bl_exec="ExecStart=/usr/local/sbin/na-blocklist-update $BLOCK_TOR"
+    fi
+    if [[ -n "$MGMT_NFT" ]]; then
+        title "Списки для портов управления (MGMT_BLOCKLIST_URLS)"
+        # ссылки — файлом: юнит читают все, а в ссылке бывает подпись или пароль
+        ( umask 077; mkdir -p "$CONF_DIR"; printf '%s\n' "${MGMT_BLOCKLIST_URLS// /$'\n'}" > "$CONF_DIR/mgmt-blocklist.urls" )
+        chmod 0600 "$CONF_DIR/mgmt-blocklist.urls"
+        _bl_exec+="${_bl_exec:+$'\n'}ExecStart=/usr/local/sbin/na-blocklist-update mgmt"
+    fi
     write_blocklist_update
     cat > /etc/systemd/system/na-blocklist.service <<EOF
 [Unit]
@@ -2633,7 +2742,7 @@ After=na-firewall.service network-online.target
 Wants=network-online.target
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/na-blocklist-update $BLOCK_TOR
+$_bl_exec
 EOF
     cat > /etc/systemd/system/na-blocklist.timer <<EOF
 [Unit]
@@ -2649,7 +2758,9 @@ EOF
     systemctl enable --now na-blocklist.timer >/dev/null 2>&1 || true
     # в фоне и самим юнитом — см. fleet-sync выше (фиды качаются до минуты каждый)
     systemctl start --no-block na-blocklist.service >/dev/null 2>&1 || true
-    ok "блоклисты включены (обновление $BLOCKLIST_REFRESH). Лог: journalctl -t na-blocklist"
+    [[ "$ENABLE_BLOCKLISTS" != "1" ]] || ok "блоклисты включены (обновление $BLOCKLIST_REFRESH). Лог: journalctl -t na-blocklist"
+    [[ -z "$MGMT_NFT" ]] || ok "списки MGMT_BLOCKLIST_URLS включены: только порты ${MGMT_NFT//, /,}, whitelist исключён (обновление $BLOCKLIST_REFRESH). Лог: journalctl -t na-blocklist"
+    unset _bl_exec
 elif [[ "$FW_MODE" != "skip" && -f /etc/systemd/system/na-blocklist.timer ]]; then
     systemctl disable --now na-blocklist.timer >/dev/null 2>&1 || true
     info "блоклисты выключены — таймер снят"
@@ -2868,6 +2979,11 @@ echo
 if nft list set inet na_filter blocklist_v4 >/dev/null 2>&1; then
     echo "── threat-блоклисты ──"
     echo "v4: $(nft_set_count inet na_filter blocklist_v4)   v6: $(nft_set_count inet na_filter blocklist_v6)   (обновляет na-blocklist-update)"
+    echo
+fi
+if nft list set inet na_filter mgmt_blocklist_v4 >/dev/null 2>&1; then
+    echo "── списки MGMT_BLOCKLIST_URLS (только порты управления) ──"
+    echo "v4: $(nft_set_count inet na_filter mgmt_blocklist_v4)   v6: $(nft_set_count inet na_filter mgmt_blocklist_v6)   (обновляет na-blocklist-update mgmt)"
     echo
 fi
 if nft list set inet na_filter na_fleet_v4 >/dev/null 2>&1; then
@@ -3283,7 +3399,7 @@ save_conf "$CONF_DIR/protect.conf" \
     ICMP_RATE ICMP_BURST SSH_RATE SSH_BURST SSH_BAN_TIME \
     PORTSCAN_BAN_TIME PORTSCAN_RATE PORTSCAN_BURST PORTSCAN_LOG_RATE PORTSCAN_LOG_BURST \
     ENABLE_PORTSCAN_BAN ENABLE_CROWDSEC CROWDSEC_STRICT ENABLE_SYNPROXY \
-    ENABLE_BLOCKLISTS BLOCK_TOR BLOCKLIST_REFRESH ENABLE_BANONCE SUSPECT_TIME \
+    ENABLE_BLOCKLISTS BLOCK_TOR BLOCKLIST_REFRESH MGMT_BLOCKLIST_URLS ENABLE_BANONCE SUSPECT_TIME \
     FLEET_SYNC FLEET_SYNC_INTERVAL \
     NODE_PORT_WHITELIST_ONLY NODE_PORT_LAST NODE_PORT_AUTOWL NODE_PORT_PEERS SAFETY_DELAY \
     ENABLE_CTGUARD NA_CTG_ENFORCE NA_CTG_PHANTOM_MIN NA_CTG_LIVE_FLOOR \

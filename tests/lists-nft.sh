@@ -58,6 +58,8 @@ table inet na_filter {
     set suspect_v4 { type ipv4_addr; flags timeout; size 65536; }
     set blocklist_v4 { type ipv4_addr; flags interval; auto-merge; }
     set blocklist_v6 { type ipv6_addr; flags interval; auto-merge; }
+    set mgmt_blocklist_v4 { type ipv4_addr; flags interval; auto-merge; }
+    set mgmt_blocklist_v6 { type ipv6_addr; flags interval; auto-merge; }
     set na_fleet_v4 { type ipv4_addr; flags interval; auto-merge; }
     set na_fleet_v6 { type ipv6_addr; flags interval; auto-merge; }
 }
@@ -114,6 +116,15 @@ bash "$T/na-blocklist-update" 0
 check "следующее обновление принято: новое появилось, убранное ушло, общее на месте" "да/нет/да/да" \
       "$(in4 blocklist_v4 203.0.113.77)/$(in4 blocklist_v4 198.51.104.1)/$(in4 blocklist_v4 192.0.2.200)/$(in4 blocklist_v4 198.51.97.1)"
 
+echo "== списки оператора для портов управления =="
+{ for i in $(seq 1 250); do for j in $(seq 1 2 240); do echo "198.18.$i.$j"; done; done; echo 203.0.113.60; echo 203.0.113.61; echo 2a00:2000::5; } > "$FEED/ops.txt"
+printf 'https://lists.example.com/ops.txt\n' > "$T/conf/mgmt-blocklist.urls"
+bash "$T/na-blocklist-update" mgmt
+check "30 тысяч одиночных адресов приняты этим nft" "да/да/да/нет" "$(in4 mgmt_blocklist_v4 198.18.250.239)/$(in4 mgmt_blocklist_v4 203.0.113.61)/$(nft get element inet na_filter mgmt_blocklist_v6 '{ 2a00:2000::5 }' >/dev/null 2>&1 && echo да || echo нет)/$(in4 mgmt_blocklist_v4 198.18.250.238)"
+check "общий блок-лист от него не изменился" "нет/да" "$(in4 blocklist_v4 203.0.113.61)/$(in4 blocklist_v4 192.0.2.200)"
+printf '203.0.113.61\n203.0.113.62\n' > "$FEED/ops.txt"; bash "$T/na-blocklist-update" mgmt
+check "следующее обновление: убранное ушло (и v6 тоже), новое появилось" "нет/да/да/нет" "$(in4 mgmt_blocklist_v4 203.0.113.60)/$(in4 mgmt_blocklist_v4 203.0.113.61)/$(in4 mgmt_blocklist_v4 203.0.113.62)/$(nft get element inet na_filter mgmt_blocklist_v6 '{ 2a00:2000::5 }' >/dev/null 2>&1 && echo да || echo нет)"
+
 echo "== fleet-sync и загрузка копий на буте =="
 printf '203.0.113.31\n203.0.113.32\n203.0.113.33\n2001:db8::31\n2001:0db8::31\n' > "$FEED/nodes.txt"
 printf 'REMNAWAVE_NODES_URL=https://panel.example.com/nodes.txt\n' > "$T/conf/fleet.env"
@@ -121,8 +132,8 @@ bash "$T/na-fleet-sync"
 check "список нод принят" "да/да" "$(in4 na_fleet_v4 203.0.113.32)/$(nft get element inet na_filter na_fleet_v6 '{ 2001:db8::31 }' >/dev/null 2>&1 && echo да || echo нет)"
 nft -f "$T/conf/na_filter.nft"
 check "перезагрузка таблицы опустошила наборы (контроль)" "нет/нет" "$(in4 na_fleet_v4 203.0.113.32)/$(in4 blocklist_v4 198.51.100.77)"
-rc=0; nft -f "$T/state/fleet.nft" || rc=$?; nft -f "$T/state/blocklist.nft" || rc=$?
-check "копии с диска грузятся (это делает na-firewall.service)" "0|да/да" "$rc|$(in4 na_fleet_v4 203.0.113.32)/$(in4 blocklist_v4 198.51.100.77)"
+rc=0; nft -f "$T/state/fleet.nft" || rc=$?; nft -f "$T/state/blocklist.nft" || rc=$?; nft -f "$T/state/mgmt_blocklist.nft" || rc=$?
+check "копии с диска грузятся (это делает na-firewall.service)" "0|да/да/да" "$rc|$(in4 na_fleet_v4 203.0.113.32)/$(in4 blocklist_v4 198.51.100.77)/$(in4 mgmt_blocklist_v4 203.0.113.62)"
 printf '203.0.113.32\n203.0.113.33\n203.0.113.34\n' > "$FEED/nodes.txt"; bash "$T/na-fleet-sync"
 check "следующий синк: добавленная нода есть, убранной нет" "да/да/нет" "$(in4 na_fleet_v4 203.0.113.34)/$(in4 na_fleet_v4 203.0.113.32)/$(in4 na_fleet_v4 203.0.113.31)"
 rm -f "$FEED/nodes.txt"; nft -f "$T/conf/na_filter.nft"

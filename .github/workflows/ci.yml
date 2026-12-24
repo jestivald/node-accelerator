@@ -243,7 +243,7 @@ jobs:
       - name: protect.sh DRY_RUN (full-feature — blocklists/fleet/whitelist-only/ban-once → nft -c)
         run: |
           DRY_RUN=1 REMNAWAVE_NONINTERACTIVE=1 \
-            ENABLE_BLOCKLISTS=1 BLOCK_TOR=1 ENABLE_BANONCE=1 \
+            ENABLE_BLOCKLISTS=1 BLOCK_TOR=1 MGMT_BLOCKLIST_URLS=https://lists.example.com/ips.txt ENABLE_BANONCE=1 \
             FLEET_SYNC=1 REMNAWAVE_URL=https://panel.example.com REMNAWAVE_TOKEN=ci-token \
             WHITELIST="1.2.3.4,2001:db8::1" NODE_PORT_WHITELIST_ONLY=1 \
             bash scripts/protect.sh

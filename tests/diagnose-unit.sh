@@ -1459,10 +1459,18 @@ check "пустая, будущая и переполненная метки: JS
     "$(jget "$T/o31bad.json" safety_fired_age_s) $(jget "$T/o31bad.json" fleet_sync_age_s) $(jget "$T/o31bad.json" blocklist_age_s) $(jget "$T/o31bad.json" delta_window_s)"
 set_fixture na_fleet_v4 ''
 set_fixture blocklist_v4 ''
+set_fixture mgmt_blocklist_v4 ''; set_fixture mgmt_blocklist_v6 ''
+: > "$STATE/mgmt_blocklist.last"
 diag44 > "$T/o31bad.txt" 2>/dev/null
 grep_ok "битая метка сейфти: время не измерено, но ✘ остаётся" "✘  СЕЙФТИ СРАБАТЫВАЛ (время: не измерено)" "$T/o31bad.txt"
 grep_ok "будущая метка fleet-sync в тексте: не измерено" "последний fleet-sync: не измерено" "$T/o31bad.txt"
 grep_ok "пустая метка блоклистов в тексте: не измерено" "последнее обновление блоклистов: не измерено" "$T/o31bad.txt"
+grep_ok "MGMT_BLOCKLIST_URLS: пустой набор назван" "mgmt_blocklist пуст — список не скачался?" "$T/o31bad.txt"
+grep_ok "MGMT_BLOCKLIST_URLS: пустая метка — не измерено" "последнее обновление списков MGMT_BLOCKLIST_URLS: не измерено" "$T/o31bad.txt"
+# в списке бывает только одно семейство — это не «пусто»
+set_fixture mgmt_blocklist_v6 '2001:db8::7'
+diag44 > "$T/o31mgmt.txt" 2>/dev/null
+grep_ok "MGMT_BLOCKLIST_URLS: записи посчитаны по обоим семействам" "списки MGMT_BLOCKLIST_URLS (порты управления): v4=0 v6=1 записей" "$T/o31mgmt.txt"
 rm -f "$STATE/"{safety-fired,fleet-sync,blocklist}.last "$NFTD/"set-{na_fleet_v4,blocklist_v4}
 # синк закончился, пока отчёт читал журнал: метка свежая, а не «из будущего». Часы стаба прыгают
 # вперёд, как только прочитан журнал ядра за сутки.

@@ -461,8 +461,9 @@ rollback_protect() {
     # конфиги: persisted protect.conf, ctguard.conf, токен панели fleet.env (custom-blocklist.txt — данные оператора, оставляем)
     rm -f "$STATE_DIR/protect.installed" "$CONF_DIR/protect.conf" "$CONF_DIR/ctguard.conf" "$CONF_DIR/fleet.env"
     rm -f "$STATE_DIR/fleet-sync.last" "$STATE_DIR/fleet.nft" "$STATE_DIR/fleet-names" \
-          "$STATE_DIR/blocklist.last" "$STATE_DIR/blocklist.nft"
-    rm -rf "${STATE_DIR:?}/blocklist.d"
+          "$STATE_DIR/blocklist.last" "$STATE_DIR/blocklist.nft" \
+          "$STATE_DIR/mgmt_blocklist.last" "$STATE_DIR/mgmt_blocklist.nft" "$CONF_DIR/mgmt-blocklist.urls"
+    rm -rf "${STATE_DIR:?}/blocklist.d" "${STATE_DIR:?}/mgmt_blocklist.d"
     [[ -f "$CONF_DIR/custom-blocklist.txt" ]] && info "оставлен $CONF_DIR/custom-blocklist.txt (данные оператора)"
     if (( tables_removed )); then ok "na_filter/na_ctguard удалены, сервисы и таймеры сняты"; fi
 
