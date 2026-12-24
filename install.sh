@@ -14,7 +14,7 @@
 # curl-bash (меню тоже работает: ввод берётся из терминала, а не из пайпа):
 #   curl -fsSL https://raw.githubusercontent.com/jestivald/node-accelerator/main/install.sh | sudo bash -s all
 #   # прод: пиньте тег (компрометация ветки main тогда не утечёт сразу на весь флот):
-#   NA_REF=v4.4; curl -fsSL "https://raw.githubusercontent.com/jestivald/node-accelerator/$NA_REF/install.sh" | sudo env NA_REF="$NA_REF" bash -s all
+#   NA_REF=v4.5; curl -fsSL "https://raw.githubusercontent.com/jestivald/node-accelerator/$NA_REF/install.sh" | sudo env NA_REF="$NA_REF" bash -s all
 #   # + подписи модулей: NA_REQUIRE_SIG=1 NA_MINISIGN_PUBKEY=<ключ из README>
 #
 # ENV: NA_REF=<ветка|тег>  NA_REPO_URL=<база raw-URL, для форка/зеркала>
@@ -81,7 +81,7 @@ if [[ -n "$NA_SELF" && -f "$NA_SELF" ]]; then
 fi
 # sudo-rs может сбросить NA_REF. Иначе bootstrap с тега загружал модули
 # с main, особенно опасно, когда одновременно терялась настройка проверки подписи.
-NA_RELEASE="4.4"
+NA_RELEASE="4.5"
 NA_REF="${NA_REF:-v$NA_RELEASE}"
 # NA_REF уходит в URL модулей — запрещаем path-traversal/инъекцию (увод на чужой репо).
 [[ "$NA_REF" =~ ^[A-Za-z0-9._/-]+$ && "$NA_REF" != *..* ]] || { echo "[x] NA_REF '$NA_REF' невалиден" >&2; exit 1; }
