@@ -364,7 +364,8 @@ if timed_out:
     signal_group(signal.SIGKILL)
     if st is None: st = wait_until(time.monotonic() + 1)
 os.close(fd)
-code = os.waitstatus_to_exitcode(st) if st is not None else -1
+# os.waitstatus_to_exitcode есть только с Python 3.9 (на Ubuntu 20.04 — 3.8)
+code = -1 if st is None else -os.WTERMSIG(st) if os.WIFSIGNALED(st) else os.WEXITSTATUS(st)
 sys.stdout.buffer.write(out + ('\n[exit=%d]\n' % code).encode())
 if timed_out:
     print("[timeout]", file=sys.stderr)

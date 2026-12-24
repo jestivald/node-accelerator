@@ -258,7 +258,7 @@ done
 for a in н нет n N т "" " y"; do
     check "LC_ALL=C: «$a» — нет" no  "$(LC_ALL=C run "is_yes '$a' && echo yes || echo no")"
 done
-check "UTF-8: «нет» — нет" no "$(LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 run "is_yes 'нет' && echo yes || echo no")"
+check "UTF-8: «нет» — нет" no "$(LANG=C.UTF-8 LC_ALL=C.UTF-8 run "is_yes 'нет' && echo yes || echo no")"
 check "confirm: «нет» в C-локали — отказ"  no  "$(printf 'нет\n' | LC_ALL=C run 'confirm "?" && echo yes || echo no' | tail -1)"
 check "confirm: EOF — отказ, а не падение" no  "$(LC_ALL=C run 'set -e; confirm "?" < /dev/null && echo yes || echo no' | tail -1)"
 

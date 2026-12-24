@@ -89,7 +89,7 @@ run stdin -- --help
 check "встроенная справка" grep -qF 'install.sh rollback' "$T/out"
 check "справка не взята из файла ./bash" absent DECOY-HELP "$T/out"
 
-owner="$(id -un)"
+owner="$(id -un 2>/dev/null || id -u)"   # в контейнере у uid бывает нет имени
 primary="$(id -g)"
 group="$(getent group "$primary" || true)"
 if [[ "$primary" == 0 || "$group" == "$owner:"*":" || "$group" == "$owner:"*":$owner" ]]; then
