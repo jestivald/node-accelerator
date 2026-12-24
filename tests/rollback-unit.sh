@@ -16,7 +16,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
+trap 'rm -rf "${T:?}"' EXIT
 S="$T/root"                # «корень» песочницы
 BIN="$T/bin"; mkdir -p "$BIN" "$T/scripts/lib"
 export NA_T="$T"
@@ -42,19 +42,47 @@ args=()
 for a in "\$@"; do
     if [ "\$a" = "-i" ]; then args+=( -i '' ); else args+=( "\$a" ); fi
 done
-exec "$REAL_SED" "\${args[@]}"
+exec "$REAL_SED" "${args[@]}"
 SEDW
 fi
 
-# стабы: каждый вызов — строка в $T/calls
-for c in systemctl nft sysctl apt-get update-grub swapoff logger; do
+# Стабы журналируют вызовы. Ответы чтения зависят от состояния песочницы,
+# чтобы проверки отличали запрошенное удаление от фактически выполненного.
+for c in systemctl nft sysctl apt-get dpkg-query update-grub swapoff logger ethtool ip; do
     cat > "$BIN/$c" <<'STUB'
-#!/bin/sh
-echo "$(basename "$0") $*" >> "$NA_T/calls"
-case "$(basename "$0"):$*" in
-    "systemctl:is-enabled"*|"systemctl:cat"*|"swapoff:"*) exit 1 ;;
+#!/usr/bin/env bash
+tool="$(basename "$0")"
+[[ "$tool" == dpkg-query ]] || echo "$tool $*" >> "$NA_T/calls"
+root="$NA_T/root"
+case "$tool:$1" in
+    systemctl:is-enabled) exit 1 ;;
+    systemctl:cat) [[ "${NA_T_LEGACY:-0}" == 1 ]]; exit ;;
+    nft:delete) [[ "${NA_T_NFT_STUCK:-}" != "$3 $4" ]]; exit ;;
+    nft:list)
+        [[ "${NA_T_NFT_STUCK:-}" != "$3 $4" ]] || exit 0
+        if [[ "${NA_T_NFT_DENIED:-0}" == 1 ]]; then echo "Operation not permitted" >&2
+        else echo "No such file or directory" >&2; fi
+        exit 1 ;;
+    sysctl:--system)
+        if [[ "${NA_T_SYSCTL_RESET:-0}" == 1 ]]; then
+            echo 0 > "$root/proc/sys/net/ipv4/ip_forward"
+            echo 32 > "$root/proc/sys/net/netfilter/nf_conntrack_max"
+        fi ;;
+    sysctl:-n) cat "$root/proc/sys/${2//.//}"; exit ;;
+    sysctl:-q)
+        if [[ "$2" == -w ]]; then
+            k="${3%%=*}"; printf '%s\n' "${3#*=}" > "$root/proc/sys/${k//.//}"
+        fi ;;
+    apt-get:*)
+        if [[ " $* " == *" purge "* ]]; then
+            [[ "${NA_T_PURGE_FAIL:-0}" == 0 ]] || exit 100
+            : > "$root/packages"
+        fi ;;
+    dpkg-query:*)
+        if [[ "$#" == 2 ]]; then cat "$root/packages"
+        else awk -v pkg="$3" '$1 == pkg { print $2 }' "$root/packages"; fi ;;
+    swapoff:*) exit "${NA_T_SWAPOFF_RC:-1}" ;;
 esac
-exit 0
 STUB
 done
 printf '#!/bin/sh\nif [ "$1" = -r ]; then echo "${NA_T_UNAME:-6.1.0-stock}"; else echo "${NA_T_UNAME:-6.1.0-stock}"; fi\n' > "$BIN/uname"
@@ -65,7 +93,8 @@ export PATH="$BIN:$PATH"
 sandbox() {   # двухшаговая подмена: $S сам лежит под /var/…, повторная подмена его бы испортила
     "$REAL_SED" -e 's#/etc/#@S@/etc/#g' -e 's#/usr/local/#@S@/usr/local/#g' \
                 -e 's#/var/#@S@/var/#g' -e 's#/tmp/na-#@S@/tmp/na-#g' \
-                -e 's#/swapfile#@S@/swapfile#g' -e 's#/sys/#@S@/sys/#g' -e 's#/proc/#@S@/proc/#g' \
+                -e 's#/swapfile#@S@/swapfile#g' -e 's#@S@/swapfile.created#/swapfile.created#g' \
+                -e 's#/boot/#@S@/boot/#g' -e 's#/sys/#@S@/sys/#g' -e 's#/proc/#@S@/proc/#g' -e 's#/proc@S@/sys/#@S@/proc/sys/#g' \
         | "$REAL_SED" -e "s#@S@#$S#g"
 }
 sandbox < "$REPO_ROOT/scripts/lib/common.sh" \
@@ -80,15 +109,20 @@ PASS=0; FAIL=0
 check() { if [[ "$2" == "$3" ]]; then PASS=$((PASS+1)); echo "  ok   $1"; else FAIL=$((FAIL+1)); echo "  FAIL $1: ожидалось [$2], получено [$3]"; fi; }
 gone() { if [[ ! -e "$2" ]]; then PASS=$((PASS+1)); echo "  ok   $1"; else FAIL=$((FAIL+1)); echo "  FAIL $1: остался $2"; fi; }
 kept() { if [[ -e "$2" ]]; then PASS=$((PASS+1)); echo "  ok   $1"; else FAIL=$((FAIL+1)); echo "  FAIL $1: пропал $2"; fi; }
-line_of() { grep -nF -- "$1" "$T/calls" | head -n1 | cut -d: -f1; }
+line_of() { awk -v needle="$1" 'index($0, needle) { print NR; exit }' "$T/calls"; }
+seen() { grep -qF -- "$1" "${2:-$T/calls}" && echo yes || echo no; }
 
 # ── «Полная установка» ─────────────────────────────────────────────────────────
 install_all() {
-    rm -rf "$S"
+    rm -rf "${S:?}"
     mkdir -p "$S/etc/systemd/system" "$S/etc/systemd/system.conf.d" "$S/etc/systemd/user.conf.d" \
              "$S/etc/systemd/journald.conf.d" "$S/etc/sysctl.d" "$S/etc/modules-load.d" "$S/etc/logrotate.d" \
              "$S/etc/security" "$S/etc/pam.d" "$S/usr/local/sbin" "$S/usr/local/lib/node-accelerator/lib" \
-             "$STATE" "$CONF/na_filter.d" "$S/tmp"
+             "$STATE" "$CONF/na_filter.d" "$S/tmp" "$S/boot" "$S/etc/default/grub.d" \
+             "$S/etc/apt/sources.list.d" "$S/etc/apt/keyrings" "$S/etc/crowdsec/bouncers" \
+             "$S/proc/sys/net/ipv4" "$S/proc/sys/net/netfilter"
+    : > "$S/packages"
+    printf 'Filename Type Size Used Priority\n' > "$S/proc/swaps"
     local f u
     for f in 99-node-accelerator.conf 99-node-accelerator-conntrack.conf 99-na-synproxy.conf; do : > "$S/etc/sysctl.d/$f"; done
     for f in na-bbr.conf na-conntrack.conf na-synproxy.conf; do : > "$S/etc/modules-load.d/$f"; done
@@ -129,7 +163,9 @@ for f in etc/sysctl.d/99-node-accelerator.conf etc/sysctl.d/99-na-synproxy.conf 
 done
 gone "снято: logrotate.ceded (снимок чужих станс)" "$STATE/logrotate.ceded"
 gone "снято: logrotate.owned"                       "$STATE/logrotate.owned"
-for f in na-fw-safety.pid safety-fired.last protect.lock fleet-sync.last blocklist.last sysctl.orig rps-orig.tsv thp.orig; do
+kept "protect.lock сохранён" "$STATE/protect.lock"
+kept "optimize.lock сохранён" "$STATE/optimize.lock"
+for f in na-fw-safety.pid safety-fired.last fleet-sync.last blocklist.last sysctl.orig rps-orig.tsv thp.orig; do
     gone "снят маркер: $f" "$STATE/$f"
 done
 kept "оставлен custom-blocklist.txt"       "$CONF/custom-blocklist.txt"
@@ -152,7 +188,7 @@ echo "== 3. повторный откат и откат на пустом хос
 RB all
 check "повторный откат: rc 0" 0 "$rc"
 kept "повторный откат не тронул чужое" "$CONF/custom-blocklist.txt"
-rm -rf "$S"; mkdir -p "$S/etc" "$S/var/lib"
+rm -rf "${S:?}"; mkdir -p "$S/etc" "$S/var/lib"
 for w in all optimize protect; do RB "$w"; check "пустой хост, $w: rc 0" 0 "$rc"; done
 RB bogus; check "неизвестный режим: rc 1" 1 "$rc"
 
@@ -164,21 +200,241 @@ kept "CLI na-diagnose остался (optimize жив)" "$S/usr/local/sbin/na-di
 kept "маркер optimize.installed остался"      "$STATE/optimize.installed"
 gone "маркер protect.installed снят"          "$STATE/protect.installed"
 
-echo "== 5. XanMod: purge → метка снимается =="
-install_all
-echo "linux-xanmod-x64v3" > "$STATE/xanmod.pkg"
+echo "== 5. XanMod: безопасная загрузка, все пакеты, очистка после purge =="
+xanmod_fixture() {
+    install_all
+    echo "linux-xanmod-x64v3" > "$STATE/xanmod.pkg"
+    : > "$S/etc/apt/sources.list.d/xanmod.list"; : > "$S/etc/apt/keyrings/xanmod-archive-keyring.gpg"
+    cat > "$S/packages" <<'PKGS'
+linux-xanmod-x64v3 installed
+linux-image-6.1-xanmod1 installed
+linux-headers-6.1-xanmod1 installed
+linux-image-6.0-xanmod1 config-files
+linux-image-6.1-stock installed
+PKGS
+}
+xanmod_fixture
+touch "$S/boot/vmlinuz-6.1-xanmod1" "$S/boot/initrd.img-6.1-xanmod1" "$S/boot/vmlinuz-6.1-stock"
 NA_REMOVE_XANMOD=1 RB optimize
-grep -q 'apt-get purge.*linux-xanmod-x64v3' "$T/calls" && x=yes || x=no
-check "apt-get purge вызван" yes "$x"
-gone "xanmod.pkg снят после удаления пакета" "$STATE/xanmod.pkg"
-install_all
-echo "linux-xanmod-x64v3" > "$STATE/xanmod.pkg"
-RB optimize
-kept "без NA_REMOVE_XANMOD метка остаётся (удалить можно позже)" "$STATE/xanmod.pkg"
+check "без стокового initrd purge не вызывается" no "$(seen ' purge ')"
+check "отказ объяснён отсутствием стокового initrd" yes "$(seen 'нет стокового ядра с initrd' "$T/out")"
+kept "без стокового initrd сохранена метка" "$STATE/xanmod.pkg"
+
+touch "$S/boot/initrd.img-6.1-stock"
 NA_T_UNAME=6.1.0-xanmod1 NA_REMOVE_XANMOD=1 RB optimize
-kept "грузимся с XanMod — метка остаётся" "$STATE/xanmod.pkg"
-grep -q 'apt-get purge' "$T/calls" && x=yes || x=no
-check "с XanMod-ядра purge не зовётся" no "$x"
+check "с XanMod-ядра purge не вызывается" no "$(seen ' purge ')"
+kept "с XanMod-ядра метка остаётся" "$STATE/xanmod.pkg"
+RB optimize
+check "без NA_REMOVE_XANMOD purge не вызывается" no "$(seen ' purge ')"
+NA_T_PURGE_FAIL=1 NA_REMOVE_XANMOD=1 RB optimize
+check "purge включает установленные образ, заголовки и метапакет" yes \
+    "$(seen 'purge -y -qq linux-image-6.1-xanmod1 linux-headers-6.1-xanmod1 linux-xanmod-x64v3')"
+check "purge обходит стоковое ядро" no "$(seen 'linux-image-6.1-stock')"
+check "purge обходит неустановленный образ" no "$(seen 'linux-image-6.0-xanmod1')"
+kept "после сбоя purge остаётся метка" "$STATE/xanmod.pkg"
+kept "после сбоя purge остаётся список APT" "$S/etc/apt/sources.list.d/xanmod.list"
+kept "после сбоя purge остаётся ключ APT" "$S/etc/apt/keyrings/xanmod-archive-keyring.gpg"
+NA_REMOVE_XANMOD=1 RB optimize
+gone "метка снята после удаления пакетов" "$STATE/xanmod.pkg"
+gone "список APT снят после удаления пакетов" "$S/etc/apt/sources.list.d/xanmod.list"
+gone "ключ APT снят после удаления пакетов" "$S/etc/apt/keyrings/xanmod-archive-keyring.gpg"
+
+echo "== 6. локи: занятость до мутаций, порядок для all и тот же inode =="
+for pair in 'protect protect' 'optimize optimize' 'all protect' 'all optimize'; do
+    install_all
+    read -r mode lock <<<"$pair"
+    exec {held}>"$STATE/$lock.lock"
+    flock -n "$held"
+    inode="$(ls -id "$STATE/$lock.lock" | awk '{print $1}')"
+    RB "$mode"
+    check "$mode при занятом $lock: rc 1" 1 "$rc"
+    check "$mode при занятом $lock: команд мутации нет" "" "$(cat "$T/calls")"
+    check "$mode при занятом $lock: ошибка объясняет занятость" yes "$(seen "$lock занят" "$T/out")"
+    kept "$mode при занятом $lock: protect.installed сохранён" "$STATE/protect.installed"
+    kept "$mode при занятом $lock: optimize.installed сохранён" "$STATE/optimize.installed"
+    if [[ "$mode $lock" == 'all protect' ]]; then
+        gone "all: lock protect берётся прежде optimize" "$STATE/optimize.lock"
+    fi
+    if [[ "$mode $lock" == 'all optimize' ]]; then
+        kept "all: protect.lock взят до отказа из-за optimize" "$STATE/protect.lock"
+    fi
+    exec {held}>&-
+    RB "$mode"
+    check "$mode после освобождения $lock: inode сохранён" "$inode" "$(ls -id "$STATE/$lock.lock" 2>/dev/null | awk '{print $1}' || true)"
+done
+
+echo "== 7. сейфти: живой таймер, чужой PID и старый /tmp =="
+install_all
+sleep 30 & unrelated=$!
+( exec -a na-fw-safety-revert sleep 30 ) & old_timer=$!
+printf '%s\n' "$unrelated" > "$STATE/na-fw-safety.pid"
+printf '%s\n' "$old_timer" > "$S/tmp/na-fw-safety.pid"
+: > "$S/tmp/na-fw-safety.log"
+RB protect
+check "чужой PID в состоянии не получил сигнал" yes "$(kill -0 "$unrelated" 2>/dev/null && echo yes || echo no)"
+check "живой таймер по PID из /tmp не получил сигнал" yes "$(kill -0 "$old_timer" 2>/dev/null && echo yes || echo no)"
+kept "старый /tmp PID-файл не используется и остаётся" "$S/tmp/na-fw-safety.pid"
+kept "старый /tmp лог остаётся" "$S/tmp/na-fw-safety.log"
+gone "протухший PID-файл из состояния удалён" "$STATE/na-fw-safety.pid"
+kill "$unrelated" "$old_timer" 2>/dev/null || true
+wait "$unrelated" "$old_timer" 2>/dev/null || true
+( exec -a na-fw-safety-revert sleep 30 ) & timer=$!
+printf '%s\n' "$timer" > "$STATE/na-fw-safety.pid"
+RB protect
+check "проверенный PID живого таймера остановлен" no "$(kill -0 "$timer" 2>/dev/null && echo yes || echo no)"
+kill "$timer" 2>/dev/null || true
+wait "$timer" 2>/dev/null || true
+
+echo "== 8. sysctl --system не оставляет форвардинг и conntrack заниженными =="
+install_all
+echo 1 > "$S/proc/sys/net/ipv4/ip_forward"
+echo 400 > "$S/proc/sys/net/netfilter/nf_conntrack_max"
+echo 100 > "$S/proc/sys/net/netfilter/nf_conntrack_count"
+NA_T_SYSCTL_RESET=1 RB optimize
+check "ip_forward восстановлен после --system" 1 "$(cat "$S/proc/sys/net/ipv4/ip_forward")"
+check "предупреждение называет ip_forward и причину" yes "$(seen 'net.ipv4.ip_forward возвращён в 1: sysctl --system' "$T/out")"
+check "nf_conntrack_max доведён до 2× счётчика после --system" 200 "$(cat "$S/proc/sys/net/netfilter/nf_conntrack_max")"
+echo 0 > "$S/proc/sys/net/ipv4/ip_forward"
+RB optimize
+check "исходный ip_forward=0 сохраняется" 0 "$(cat "$S/proc/sys/net/ipv4/ip_forward")"
+
+echo "== 9. CrowdSec scope: оставить SSH, вернуть ручной или снять при purge =="
+scope_fixture() {
+    install_all
+    : > "$S/etc/systemd/system/na-crowdsec-scope.service"
+    : > "$CONF/na-crowdsec-scope.nft"
+    printf 'nftables:\n  ipv4:\n    set-only: true\n    table: crowdsec\n  ipv6:\n    set-only: true\n    table: crowdsec6\n' \
+        > "$S/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml"
+}
+scope_fixture
+RB protect
+kept "при сохранении CrowdSec наш scope-юнит остаётся" "$S/etc/systemd/system/na-crowdsec-scope.service"
+kept "при сохранении CrowdSec его nft-файл остаётся" "$CONF/na-crowdsec-scope.nft"
+check "при сохранении scope set-only остаётся true" yes "$(seen 'set-only: true' "$S/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml")"
+check "при сохранении scope bouncer не останавливают" no "$(seen 'stop crowdsec-firewall-bouncer')"
+check "команда возврата на все порты напечатана" yes "$(seen 'CROWDSEC_SCOPE=all' "$T/out")"
+scope_fixture
+: > "$STATE/crowdsec-legacy-scope.disabled"
+NA_T_LEGACY=1 RB protect
+gone "при возврате ручного scope наш юнит снят" "$S/etc/systemd/system/na-crowdsec-scope.service"
+check "ручной scope включён" yes "$(seen 'enable crowdsec-nft-scope.service')"
+check "ручной scope перезапущен" yes "$(seen 'restart crowdsec-nft-scope.service')"
+scope_fixture
+printf 'table ip cs_custom {}\ntable ip6 cs_custom6 {}\n' > "$CONF/na-crowdsec-scope.nft"
+NA_PURGE_CROWDSEC=1 RB protect
+check "purge: удалены обе таблицы из scope-файла" yes/yes "$(seen 'nft delete table ip cs_custom')/$(seen 'nft delete table ip6 cs_custom6')"
+gone "при purge наш scope-юнит снят" "$S/etc/systemd/system/na-crowdsec-scope.service"
+gone "при purge наш scope-файл снят" "$CONF/na-crowdsec-scope.nft"
+check "при purge bouncer не запускается заново" no "$(seen 'start crowdsec-firewall-bouncer')"
+
+echo "== 10. сводный код частичного отката при ошибках nft и APT =="
+for table in na_filter na_ctguard na_mss; do
+    install_all
+    NA_T_NFT_STUCK="inet $table" RB all
+    check "$table осталась: код 1" 1 "$rc"
+    check "$table осталась: ошибка напечатана" yes "$(seen "Таблица inet $table осталась" "$T/out")"
+    gone "$table осталась: очистка всё равно дошла до CLI" "$S/usr/local/sbin/na-diagnose"
+done
+install_all
+NA_T_NFT_DENIED=1 RB protect
+check "нет доступа к nft: проверка не объявлена успехом" 1 "$rc"
+check "нет доступа к nft: причина видна" yes "$(seen 'Не удалось проверить удаление таблицы inet na_filter' "$T/out")"
+install_all
+printf 'crowdsec installed\ncrowdsec-firewall-bouncer-nftables installed\n' > "$S/packages"
+NA_PURGE_CROWDSEC=1 NA_T_PURGE_FAIL=1 RB all
+check "CrowdSec остался после неудачного purge: код 1" 1 "$rc"
+check "CrowdSec остался: нет сообщения об успешном удалении" no "$(seen 'CrowdSec удалён' "$T/out")"
+gone "CrowdSec остался: очистка всё равно дошла до CLI" "$S/usr/local/sbin/na-diagnose"
+NA_PURGE_CROWDSEC=1 RB protect
+check "при фактически пустой базе CrowdSec удалён" yes "$(seen 'CrowdSec удалён' "$T/out")"
+NA_PURGE_CROWDSEC=1 NA_T_PURGE_FAIL=1 RB protect
+check "при ошибке purge уже отсутствующих пакетов rc 0" 0 "$rc"
+
+echo "== 11. zram: старый ExecStop и несколько активных устройств =="
+install_all
+printf '%s\n' '/dev/zram0 partition 200 1 100' '/dev/zram1 partition 200 1 100' >> "$S/proc/swaps"
+RB optimize
+check "старый zram с двумя устройствами: disable без --now" yes "$(seen 'systemctl disable na-zram.service')"
+check "старый zram с двумя устройствами: stop не вызывается" no "$(seen 'systemctl disable --now na-zram.service')"
+check "старый zram: предупреждение о свопе до ребута" yes "$(seen 'своп остаётся до ребута' "$T/out")"
+echo 'ExecStop=/bin/sh -c "swapoff $(cat /run/na-zram.dev)"' > "$S/etc/systemd/system/na-zram.service"
+RB optimize
+check "новый zram с двумя устройствами: disable --now" yes "$(seen 'systemctl disable --now na-zram.service')"
+
+echo "== 12. PAM: по метке владения и без установленного optimize =="
+install_all
+line='session required pam_limits.so'
+printf '%s\n' "$line" > "$S/etc/pam.d/common-session-noninteractive"
+printf '%s\n' "$S/etc/pam.d/common-session-noninteractive" > "$STATE/pam-limits.added"
+RB optimize
+check "PAM: чужая строка сохраняется, даже при установленном optimize" yes "$(seen "$line" "$S/etc/pam.d/common-session")"
+check "PAM: своя строка убрана" no "$(seen "$line" "$S/etc/pam.d/common-session-noninteractive")"
+RB optimize
+check "PAM: без optimize и учёта чужая строка сохраняется" yes "$(seen "$line" "$S/etc/pam.d/common-session")"
+
+echo "== 13. NIC, governor: восстановление из снимков =="
+install_all
+mkdir -p "$S/sys/class/net/eth-example"
+for cpu in cpu0 cpu1; do
+    mkdir -p "$S/sys/devices/system/cpu/$cpu/cpufreq"
+    echo performance > "$S/sys/devices/system/cpu/$cpu/cpufreq/scaling_governor"
+done
+printf 'nic\teth-example\ntxqueuelen\t1000\ntcp-segmentation-offload\toff\ngeneric-segmentation-offload\ton\ngeneric-receive-offload\toff\nlarge-receive-offload\toff\nscatter-gather\ton\n' \
+    > "$STATE/nic-orig.tsv"
+echo schedutil > "$STATE/governor.orig"
+: > "$S/usr/local/sbin/na-nic-setup"
+RB optimize
+check "txqueuelen возвращён из снимка" yes "$(seen 'ip link set dev eth-example txqueuelen 1000')"
+check "sg восстановлен перед tso/gso/gro/lro" $'ethtool -K eth-example sg on\nethtool -K eth-example tso off\nethtool -K eth-example gso on\nethtool -K eth-example gro off\nethtool -K eth-example lro off' "$(awk '/^ethtool -K/' "$T/calls")"
+check "команды изменения колец нет" no "$(seen 'ethtool -G')"
+check "кольца остаются до ребута" yes "$(seen 'кольца — до ребута' "$T/out")"
+for cpu in cpu0 cpu1; do
+    check "$cpu: governor восстановлен" schedutil "$(cat "$S/sys/devices/system/cpu/$cpu/cpufreq/scaling_governor")"
+done
+gone "снят na-nic-setup" "$S/usr/local/sbin/na-nic-setup"
+gone "снят снимок NIC" "$STATE/nic-orig.tsv"
+gone "снят снимок governor" "$STATE/governor.orig"
+RB optimize
+check "без снимка NIC: до ребута" yes "$(seen 'NIC — до ребута (снимка нет)' "$T/out")"
+check "без снимка governor: до ребута" yes "$(seen 'governor — до ребута (снимка нет)' "$T/out")"
+
+echo "== 14. swapfile: активный, неактивный и чужой =="
+swap_fixture() {
+    install_all
+    : > "$S/swapfile"; : > "$STATE/swapfile.created"
+    printf '  %s none swap sw 0 0\n%s.other none swap sw 0 0\n' "$S/swapfile" "$S/swapfile" > "$S/etc/fstab"
+}
+swap_fixture
+RB optimize
+gone "свой выключенный swapfile удалён" "$S/swapfile"
+gone "метка выключенного swapfile снята" "$STATE/swapfile.created"
+check "fstab: удалено только совпадающее первое поле" "$S/swapfile.other none swap sw 0 0" "$(cat "$S/etc/fstab")"
+check "для выключенного swapfile swapoff не нужен" no "$(seen 'swapoff ')"
+swap_fixture
+printf '%s file 100 1 -2\n' "$S/swapfile" >> "$S/proc/swaps"
+RB optimize
+kept "при отказе swapoff активный файл остаётся" "$S/swapfile"
+kept "при отказе swapoff метка остаётся" "$STATE/swapfile.created"
+NA_T_SWAPOFF_RC=0 RB optimize
+gone "свой активный swapfile удалён после swapoff" "$S/swapfile"
+swap_fixture
+rm -f "$STATE/swapfile.created"
+RB optimize
+kept "чужой swapfile остаётся" "$S/swapfile"
+
+echo "== 15. PSI: drop-in и отдельный токен старой установки =="
+install_all
+: > "$S/etc/default/grub.d/99-na-psi.cfg"
+printf 'GRUB_CMDLINE_LINUX_DEFAULT="other=psi=1 quiet"\n' > "$S/etc/default/grub"
+RB optimize
+gone "PSI: drop-in снят" "$S/etc/default/grub.d/99-na-psi.cfg"
+check "PSI: update-grub после drop-in" yes "$(seen update-grub)"
+printf 'psi=1\n' > "$STATE/optimize.installed"
+printf 'GRUB_CMDLINE_LINUX_DEFAULT="psi=1 other=psi=1 quiet psi=1" # keep\n' > "$S/etc/default/grub"
+RB optimize
+check "PSI: удалены только отдельные токены psi=1" \
+    'GRUB_CMDLINE_LINUX_DEFAULT="other=psi=1 quiet" # keep' "$(cat "$S/etc/default/grub")"
+check "PSI: update-grub после удаления токена" yes "$(seen update-grub)"
 
 echo
 echo "  прогон: $PASS ok, $FAIL fail"

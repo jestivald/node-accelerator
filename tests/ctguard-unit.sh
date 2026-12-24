@@ -20,7 +20,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
+trap 'rm -rf "${T:?}"' EXIT
 mkdir -p "$T/bin" "$T/conf" "$T/rec"
 
 SELF_IP='198.51.100.7'      # адрес самой ноды
@@ -121,12 +121,25 @@ bash "$T/na-ctguard" >/dev/null 2>&1 || true
 LOGTXT="$(cat "$REC/logger.txt" 2>/dev/null || true)"
 CTARGV="$(cat "$REC/conntrack.argv" 2>/dev/null || true)"
 
+# Строка evict в журнале оставалась и при пропуске вызова conntrack.
+# Проверяем пару -s IP и флаг удаления независимо от позиции -p tcp.
+deleted_source() {
+    awk -v ip="$1" '{
+        del=src=0
+        for (i=1; i<=NF; i++) {
+            if ($i == "-D") del=1
+            if ($i == "-s" && $(i+1) == ip) src=1
+        }
+        if (del && src) found=1
+    } END { exit !found }' <<<"$CTARGV"
+}
+chk "фантом: conntrack -D действительно вызван" 'deleted_source "$PHANTOM"'
 chk "фантом-холдер попал в эвикт" \
     "grep -q 'evict $PHANTOM' <<<\"\$LOGTXT\""
 chk "собственный адрес ноды НЕ эвиктится (иначе рвёт все проксируемые сессии)" \
     "! grep -q 'evict $SELF_IP' <<<\"\$LOGTXT\""
 chk "conntrack -D НЕ вызывался по своему адресу" \
-    "! grep -q -- '-D -s $SELF_IP' <<<\"\$CTARGV\""
+    '! deleted_source "$SELF_IP"'
 chk "приватный адрес контейнера НЕ эвиктится" \
     "! grep -q 'evict $DOCKER' <<<\"\$LOGTXT\""
 chk "клиент за DNAT (второй тенант) НЕ фантом — его сокеты в netns контейнера (v4.2)" \

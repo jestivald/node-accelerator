@@ -17,7 +17,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
+unset NA_TTY NA_REF NA_REQUIRE_SIG
+trap 'rm -rf "${T:?}"' EXIT
 
 pick_bash() {
     local c
@@ -115,7 +116,13 @@ menu "$T/o1" 9 "" 0
 has "неверный пункт назван, меню не закрылось" "«9» — нет такого пункта" "$T/o1"
 [[ -z "$(calls)" ]] && ok_ "ни один модуль не вызван" || fail_ "вызваны модули: $(calls)"
 menu "$T/o1b"
-[[ "$(cat "$T/o1b.rc")" == 0 ]] && ok_ "EOF на вводе (Ctrl+D) — выход с кодом 0" || fail_ "EOF: код $(cat "$T/o1b.rc")"
+[[ "$(cat "$T/o1b.rc")" == 2 ]] && ok_ "EOF в пустом файле с ответами — код 2" || fail_ "EOF: код $(cat "$T/o1b.rc")"
+rc=0
+"$WBASH" "$SB/install.sh" </dev/null > "$T/o1c" 2>&1 || rc=$?
+[[ "$rc" == 2 ]] && ok_ "install.sh </dev/null — код 2" || fail_ "install.sh </dev/null: код $rc"
+has "на первом EOF напечатан список команд" "install.sh rollback" "$T/o1c"
+menu "$T/o1d" 9
+[[ "$(cat "$T/o1d.rc")" == 0 ]] && ok_ "EOF после ответа — штатный выход" || fail_ "EOF после ответа: код $(cat "$T/o1d.rc")"
 hasnt "не терминал — без escape-кодов в выводе" $'\033' "$T/o1"
 
 echo "== 2. модуль получает ввод меню на stdin; ошибка модуля не закрывает меню =="
@@ -175,11 +182,14 @@ has "свежая нода: защиты нет" "не установлена �
 has "ядро и BBR" "6.18.64-x64v3-xanmod1 · bbr + fq" "$T/o6"
 printf 'installed_at=2026-11-20T12:34:56+03:00\nna_version=4.2\nreboot_needed=1\nboot_id=boot-now\n' > "$SB/state/optimize.installed"
 printf 'installed_at=2026-11-21T10:00:00+03:00\nfw_mode=strict\ncrowdsec=1\ncrowdsec_scope=ssh\n' > "$SB/state/protect.installed"
-STUB_ACTIVE="crowdsec na-fw-safety.timer" menu "$T/o6b" 0
+STUB_ACTIVE="crowdsec crowdsec-firewall-bouncer na-fw-safety.timer" menu "$T/o6b" 0
 has "тюнинг: дата, версия маркера и что делать" "применён 20.11.2026 · v4.2 · пункт 1 обновит до v" "$T/o6b"
 has "та же загрузка, что при установке, — нужна перезагрузка" "нужна перезагрузка" "$T/o6b"
 has "защита работает, CrowdSec с областью" "strict · na_filter работает · CrowdSec (ssh)" "$T/o6b"
 has "взведённый сейфти-таймер виден" "сейфти-таймер взведён" "$T/o6b"
+STUB_ACTIVE=crowdsec menu "$T/o6cs" 0
+has "CrowdSec без bouncer: отдельное предупреждение" "bouncer CrowdSec не запущен — решения не применяются" "$T/o6cs"
+hasnt "CrowdSec без bouncer: нет положительного статуса" "CrowdSec (ssh)" "$T/o6cs"
 printf 'reboot_risk=нет /boot/initrd.img-6.18.64-x64v3-xanmod1\n' >> "$SB/state/optimize.installed"
 menu "$T/o6r" 0
 has "ядро не готово к загрузке — ✘ «НЕ перезагружайся», а не «нужна перезагрузка»" "НЕ перезагружайся" "$T/o6r"
@@ -207,10 +217,10 @@ hasnt "маркер новее: без «обновит до» (ре-ран от
 sed -i.bak 's/^na_version=9.9$/na_version=4.2/' "$SB/state/optimize.installed" && rm -f "$SB/state/optimize.installed.bak"
 # фолбэк-таймер сейфти (pid-файл): наш процесс — «взведён» с подсказкой kill; чужой PID — нет
 ( exec -a "sh -c sleep 30; /usr/local/sbin/na-fw-safety-revert" sleep 30 ) & sp=$!
-echo "$sp" > "$SB/state/na-fw-safety.pid"
+printf "%s\nlegacy-tail\n" "$sp" > "$SB/state/na-fw-safety.pid"
 menu "$T/o6p" 0
 has "pid-файл сейфти с живым процессом сейфти — «взведён»" "сейфти-таймер взведён" "$T/o6p"
-has "…и подсказка для nohup-режима — kill, а не systemctl" "kill \$(cat" "$T/o6p"
+has "…и подсказка для nohup-режима — kill, а не systemctl" "kill $sp" "$T/o6p"
 kill "$sp" 2>/dev/null || true; wait "$sp" 2>/dev/null || true
 sleep 30 & sp=$!
 echo "$sp" > "$SB/state/na-fw-safety.pid"
@@ -294,37 +304,79 @@ if command -v python3 >/dev/null 2>&1; then
     # na_menu_pty.py <колонок> <шаги JSON> <команда…> — терминал заданной ширины; шаги
     # [[ждать_строку|null, отправить|null, пауза_с], …]; вывод — в stdout, код — в «[exit=N]»
     cat > "$T/na_menu_pty.py" <<'PY'
-import os, pty, select, sys, time, fcntl, termios, struct, json
+import os, pty, select, signal, sys, time, fcntl, termios, struct, json
+
 cols = int(sys.argv[1]); steps = json.loads(sys.argv[2]); argv = sys.argv[3:]
 pid, fd = pty.fork()
 if pid == 0:
     fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 40, cols, 0, 0))
     os.execvp(argv[0], argv)
-out = b''; pos = 0; alive = True; t0 = time.time()
-def pump(sec):
+out = b''; pos = 0; alive = True
+deadline = time.monotonic() + float(os.environ.get("NA_PTY_TEST_TIMEOUT", "25"))
+
+def pump(end):
     global out, alive
-    end = time.time() + sec
-    while alive and time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.05)
+    while alive and time.monotonic() < end:
+        r, _, _ = select.select([fd], [], [], min(0.05, max(0, end - time.monotonic())))
         if r:
             try: d = os.read(fd, 65536)
             except OSError: alive = False; break
             if not d: alive = False; break
             out += d
+
 for want, send, pause in steps:
     if want:
         w = want.encode()
-        while alive and w not in out[pos:] and time.time() - t0 < 20: pump(0.1)
-        i = out.find(w, pos); pos = i + len(w) if i >= 0 else pos
-    if pause: pump(pause)
-    if send and alive: os.write(fd, send.encode())
-while alive and time.time() - t0 < 25: pump(0.2)
-try: _, st = os.waitpid(pid, 0); code = os.waitstatus_to_exitcode(st)
-except ChildProcessError: code = -1
+        while alive and w not in out[pos:] and time.monotonic() < deadline:
+            pump(min(deadline, time.monotonic() + 0.1))
+        i = out.find(w, pos)
+        if i < 0:
+            break
+        pos = i + len(w)
+    if pause: pump(min(deadline, time.monotonic() + pause))
+    if send and alive and time.monotonic() < deadline: os.write(fd, send.encode())
+pump(deadline)
+
+# Даже закрытый PTY не гарантирует завершения процесса. Старый блокирующий
+# waitpid подвешивал весь тест, если меню так и не вернулось из чтения.
+def wait_until(end):
+    while True:
+        who, status = os.waitpid(pid, os.WNOHANG)
+        if who: return status
+        if time.monotonic() >= end: return None
+        time.sleep(0.02)
+
+def signal_group(sig):
+    try: os.killpg(pid, sig)
+    except ProcessLookupError: pass
+
+st = wait_until(deadline)
+timed_out = st is None or alive
+if timed_out:
+    signal_group(signal.SIGTERM)
+    if st is None: st = wait_until(time.monotonic() + 0.5)
+    signal_group(signal.SIGKILL)
+    if st is None: st = wait_until(time.monotonic() + 1)
+os.close(fd)
+code = os.waitstatus_to_exitcode(st) if st is not None else -1
 sys.stdout.buffer.write(out + ('\n[exit=%d]\n' % code).encode())
+if timed_out:
+    print("[timeout]", file=sys.stderr)
+    sys.exit(1)
 PY
     P='› '
-    pty_run() { local cols="$1" steps="$2" out="$3"; shift 3; TERM=xterm python3 -I "$T/na_menu_pty.py" "$cols" "$steps" "$@" > "$out" 2>&1 || true; }
+    pty_run() {
+        local cols="$1" steps="$2" out="$3"; shift 3
+        TERM=xterm python3 -I "$T/na_menu_pty.py" "$cols" "$steps" "$@" > "$out" 2>&1 || fail_ "драйвер PTY: $(tail -2 "$out")"
+    }
+    rc=0
+    NA_PTY_TEST_TIMEOUT=0.5 python3 -I "$T/na_menu_pty.py" 80 '[]' "$WBASH" -c \
+        'trap "" TERM; echo PTY-READY; while :; do sleep 1; done' > "$T/o9timeout" 2>&1 || rc=$?
+    [[ "$rc" == 1 ]] && ok_ "зависший PTY-драйвер возвращает ошибку" || fail_ "таймаут PTY: код $rc"
+    has "таймаут PTY отмечен" "[timeout]" "$T/o9timeout"
+    has "процесс, игнорирующий SIGTERM, завершён SIGKILL" "[exit=-9]" "$T/o9timeout"
+    pty_run 100 "[[\"$P\",\"\u0004\",0]]" "$T/o9eof" "$WBASH" "$SB/install.sh"
+    has "Ctrl+D в терминале — штатный выход" "[exit=0]" "$T/o9eof"
     pty_run 100 "[[\"$P\",\"0\r\",0]]" "$T/o9" "$WBASH" "$SB/install.sh"
     n_box="$(grep -c '│' "$T/o9" || true)"
     n_cha="$(grep -c $'\033\\[77G.*│' "$T/o9" || true)"

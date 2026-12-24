@@ -1,23 +1,26 @@
 # Релиз node-accelerator (чеклист)
 
 1. **Версия и changelog.** Поднять `NA_VERSION` в `scripts/lib/common.sh`, добавить секцию
-   в `CHANGELOG.md`, обновить примеры `NA_REF=vX.Y` в `README.md` / `install.sh`.
+   в `CHANGELOG.md`, поднять `NA_RELEASE` в `install.sh` и обновить примеры `NA_REF=vX.Y`
+   в `README.md` и `install.sh`.
 2. **PR → CI зелёный.** Все правки кода едут веткой через PR (shellcheck + smoke-матрица).
 3. **Подписать модули** (ПОСЛЕДНИМ коммитом ветки — любая правка после подписи её ломает):
 
    ```bash
+   V="$(sed -nE 's/^NA_RELEASE="([^"]+)"$/\1/p' install.sh)"
    for f in scripts/lib/common.sh scripts/optimize.sh scripts/protect.sh \
             scripts/diagnose.sh scripts/na-report.sh scripts/rollback.sh; do
        minisign -S -s ~/.config/minisign/node-accelerator.key \
-                -c "node-accelerator $(git describe --tags --abbrev=0 2>/dev/null || echo dev)" \
-                -m "$f"
+                -t "node-accelerator v$V $f" \
+                -m "$f" || exit 1
    done
+   bash tests/release-check.sh || exit 1
    git add scripts/*.minisig scripts/lib/*.minisig && git commit -m "release: sign modules"
    ```
 
-   Проверка: `minisign -V -P "$(awk 'NR==2' ~/.config/minisign/node-accelerator.pub)" -m scripts/protect.sh`.
 4. **Merge** (`--no-ff`) → push main.
-5. **Тег на merge-коммите + релиз:**
+5. **Проверка merge-коммита и тег.** Запустить `bash tests/release-check.sh` на финальном
+   merge-коммите перед созданием тега. Push тега `v*` запускает эту же проверку в CI.
 
    ```bash
    git tag -a vX.Y <merge-sha> -m "vX.Y — <однострочник>" && git push origin vX.Y
