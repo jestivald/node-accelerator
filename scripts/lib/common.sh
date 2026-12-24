@@ -123,7 +123,24 @@ json_escape() {
     local s="$1"
     s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
     s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
-    printf '%s' "$s" | tr -d '\000-\010\013\014\016-\037'
+    # не-ASCII: битый байт (имя файла или строка whois в чужой кодировке) строгий парсер
+    # отвергает вместе со всем документом — выкидываем только его, кириллица остаётся
+    if [[ "$s" == *[![:ascii:]]* ]] && command -v iconv >/dev/null 2>&1; then
+        printf '%s' "$s" | tr -d '\000-\010\013\014\016-\037' | iconv -c -f UTF-8 -t UTF-8 2>/dev/null || true
+    else
+        printf '%s' "$s" | tr -d '\000-\010\013\014\016-\037'
+    fi
+}
+
+# na_int_file <файл> — целое из файла-метки (epoch) или ничего. 10#: «08» из битой метки bash
+# читает как восьмеричное, и ошибка арифметики прерывала весь `--json` — вместо документа
+# мониторинг получал текстовый отчёт с кодом 0.
+na_int_file() {
+    local v
+    [[ -r "$1" ]] || return 0
+    v="$(head -n1 "$1" 2>/dev/null | tr -d '[:space:]')"
+    [[ "$v" =~ ^[0-9]{1,15}$ ]] && echo $(( 10#$v ))
+    return 0
 }
 
 # ─── nft-наборы ──────────────────────────────────────────────────────────────
@@ -172,6 +189,34 @@ ip6_ok() {
     for g in ${a//:/ }; do (( ${#g} <= 4 )) || return 1; n=$((n+1)); done
     if [[ "$a" == *::* ]]; then (( n <= 7 )); else (( n == 8 )); fi
 }
+
+# v6_full_stream — IPv6 → полная форма (8 групп по 4 цифры, нижний регистр), построчно со
+# stdin; не-IPv6 и невалидное пропускает как есть, префикс /N сохраняет. Ядро пишет SRC= в
+# полной форме, `nft list set` — в сжатой, оператор — как придётся: сравнение строк без
+# приведения не узнавало один и тот же адрес (na-report, сверка слоёв whitelist, na-fw del).
+v6_full_stream() {
+    awk '
+        function pad(g) { return substr("0000" g, length(g) + 1) }
+        function norm(a,   n, l, r, nl, nr, i, out, cnt, L, R, sfx) {
+            sfx = ""; if ((i = index(a, "/"))) { sfx = substr(a, i); a = substr(a, 1, i - 1) }
+            a = tolower(a)
+            if (a !~ /^[0-9a-f:]+$/ || a !~ /:/ || a ~ /:::/) return a sfx
+            n = index(a, "::")
+            if (n) { l = substr(a, 1, n - 1); r = substr(a, n + 2)
+                     nl = (l == "" ? 0 : split(l, L, ":")); nr = (r == "" ? 0 : split(r, R, ":")) }
+            else { nl = split(a, L, ":"); nr = 0 }
+            if ((!n && nl != 8) || (n && nl + nr > 7)) return a sfx
+            for (i = 1; i <= nl; i++) if (length(L[i]) > 4) return a sfx
+            for (i = 1; i <= nr; i++) if (length(R[i]) > 4) return a sfx
+            out = ""; cnt = 0
+            for (i = 1; i <= nl; i++) out = out (cnt++ ? ":" : "") pad(L[i])
+            if (n) for (i = nl + nr; i < 8; i++) out = out (cnt++ ? ":" : "") "0000"
+            for (i = 1; i <= nr; i++) out = out (cnt++ ? ":" : "") pad(R[i])
+            return out sfx
+        }
+        { print norm($0) }'
+}
+v6_full() { printf '%s\n' "$1" | v6_full_stream; }
 
 # ver_ge <a> <b> — «a ≥ b» для версий вида X.Y[.Z] (без sort -V: его нет в BSD-coreutils).
 ver_ge() {
@@ -298,8 +343,9 @@ na_apt() {
 }
 # na_dpkg_repair — докрутить то, что прошлый прогон оставил half-configured.
 na_dpkg_repair() { DEBIAN_FRONTEND=noninteractive TERM="$(na_pkg_term)" dpkg --configure -a >/dev/null 2>&1 || true; }
-# pkg_ok <пакет> — стоит и настроен. `dpkg -s` отвечает 0 и про half-configured.
-pkg_ok() { [[ "$(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null || true)" == ii* ]]; }
+# pkg_ok <пакет> — стоит и настроен. `dpkg -s` отвечает 0 и про half-configured, а `ii` не
+# узнаёт удерживаемый пакет (`apt-mark hold` → «hi»): смотрим фактическое состояние.
+pkg_ok() { [[ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || true)" == installed ]]; }
 apt_install() {
     na_apt update -qq 2>/dev/null || true
     if ! na_apt install -y -qq --no-install-recommends "$@" >/dev/null 2>&1; then
@@ -345,6 +391,7 @@ systime_to_s() {
     n="$(printf '%s' "$v" | grep -oE '^[0-9]+')" || true
     [[ -n "$n" ]] || { echo 0; return; }
     u="${v#"$n"}"
+    n=$(( 10#$n ))   # «08min» для systemd — 8 минут, а для bash — ошибка восьмеричного числа
     case "$u" in
         ""|s|sec) echo "$n";;
         m|min)    echo $((n*60));;
@@ -517,6 +564,29 @@ detect_node_port() {
 
 STATE_DIR=/var/lib/node-accelerator
 CONF_DIR=/etc/node-accelerator
+
+# na_safety_pid <pid-файл> — PID живого запасного таймера сейфти (nohup-ветка без systemd-run)
+# или ничего. Файл переживает ребут и аварийный выход, а его номер достаётся постороннему
+# процессу: до v4.4 protect и rollback слали ему SIGTERM, а diagnose пугал «ВЗВЕДЁН».
+# `kill -0 0` к тому же проверяет СВОЮ группу процессов, то есть всегда «жив».
+na_safety_pid() {
+    local p
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    p="$(head -n1 "$1" 2>/dev/null | tr -d '[:space:]')"
+    [[ "$p" =~ ^[1-9][0-9]*$ ]] && kill -0 "$p" 2>/dev/null || return 1
+    [[ "$(ps -o args= -p "$p" 2>/dev/null || true)" == *na-fw-safety-revert* ]] || return 1
+    echo "$p"
+}
+
+# na_lock <optimize|protect> — один исполнитель на модуль: protect, na-fw и rollback меняют одни
+# и те же файлы и таблицы. Файл лока не удаляется никогда: после удаления имени следующий
+# прогон берёт замок на НОВЫЙ inode и идёт параллельно с тем, кто держит старый. rc=1 — занят.
+na_lock() {
+    [[ "${NA_NO_LOCK:-0}" != "1" ]] && command -v flock >/dev/null 2>&1 && mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    local fd
+    { exec {fd}>"$STATE_DIR/$1.lock"; } 2>/dev/null || return 0
+    flock -n "$fd"
+}
 # Куда install.sh кладёт скрипты для постоянных CLI-обёрток (na-diagnose / na-report).
 # curl|bash гоняет модули из временной папки → без персиста на ноде НЕ остаётся
 # стабильной команды для мониторинга/повторного прогона. Снимается rollback'ом.
@@ -630,7 +700,8 @@ save_conf() {
     local f="$1"; shift
     local dir k v tmp _o _n _v _w
     dir="$(dirname "$f")"; mkdir -p "$dir"
-    tmp="$(mktemp "${TMPDIR:-/tmp}/na-conf.XXXXXX")" || return 1
+    # временный файл — рядом: из /tmp на другой ФС `mv` был бы копированием, а не заменой
+    tmp="$(mktemp "$dir/.na-conf.XXXXXX")" || return 1
     {
         echo "# node-accelerator — сохранённый конфиг ноды @ $(date -Is)"
         echo "# na_version=${NA_VERSION:-?}"
@@ -641,8 +712,11 @@ save_conf() {
             case "$v" in
                 # обратный слэш в конце значения экранировал бы закрывающую кавычку — и
                 # load_conf на следующем прогоне падал бы на синтаксисе всего файла
+                # предупреждение — в stderr: stdout этого блока и есть файл, и до v4.4 строка
+                # «[!] … (спецсимволы …)» ложилась в сам conf — следующий прогон падал на нём
+                # с «syntax error near unexpected token `('», пока файл не правили руками
                 *'"'*|*'`'*|*'$'*|*'}'*|*'\'*|*$'\n'*)
-                    warn "node.conf: пропускаю $k (спецсимволы в значении)"; continue;;
+                    warn "$(basename "$f"): пропускаю $k (спецсимволы в значении)" >&2; continue;;
             esac
             printf ': "${%s:=%s}"\n' "$k" "$v"
         done
@@ -659,6 +733,10 @@ save_conf() {
             [[ " $* " == *" $k "* ]] && echo "# explicit: $k"
         done
     } > "$tmp"
+    # этот файл следующий прогон исполнит через `.` — битый не публикуем
+    if ! bash -n "$tmp" 2>/dev/null; then
+        rm -f "$tmp"; err "$(basename "$f"): собранный конфиг не читается bash — прежний оставлен"; return 1
+    fi
     chmod 0600 "$tmp"
     mv -f "$tmp" "$f"
 }
