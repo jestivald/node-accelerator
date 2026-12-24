@@ -111,6 +111,7 @@ sandbox_paths() {
         -e "s#/etc/logrotate.conf#$T/etc/logrotate.conf#g" \
         -e "s#/etc/logrotate.d#$T/etc/logrotate.d#g" \
         -e "s#/etc/os-release#$T/etc/os-release#g" \
+        -e "s#/etc/machine-id#$T/etc/machine-id#g" \
         -e "s#/tmp/na-fw-safety.pid#$T/na-fw-safety.pid#g" \
         -e "s#/etc/letsencrypt#$T/etc/letsencrypt#g" \
         -e "s#/root/.acme.sh#$T/root/.acme.sh#g" \
@@ -1279,6 +1280,15 @@ JSTART_ORIG="$JSTART"; JSTART=$(( $(/bin/date +%s) - 30*3600 )); export JSTART
 env TERM=dumb "$WBASH" "$DIAG" > "$T/o23.txt" 2>/dev/null || true
 grep_not "журнал 30ч при аптайме 2ч — не «≈ аптайму»"  "≈ аптайму" "$T/o23.txt"
 grep_ok  "…а ▲ «менее 48ч» на месте"                   "▲  журнал вмещает менее 48ч (самая старая запись 30ч назад)" "$T/o23.txt"
+# система поставлена вчера, после установки был ребут: журнал ведётся с первой загрузки — не вытеснение
+: > "$T/etc/machine-id"
+env TERM=dumb "$WBASH" "$DIAG" > "$T/o23new.txt" 2>/dev/null || true
+grep_not "новая нода после первого ребута — не ▲"       "журнал вмещает менее 48ч" "$T/o23new.txt"
+grep_ok  "…а справка: журнал с первой загрузки"         "журнал ведётся с её первой загрузки" "$T/o23new.txt"
+touch -t 202601010000 "$T/etc/machine-id"
+env TERM=dumb "$WBASH" "$DIAG" > "$T/o23old.txt" 2>/dev/null || true
+grep_ok  "старая система с той же глубиной — ▲"         "▲  журнал вмещает менее 48ч" "$T/o23old.txt"
+rm -f "${T:?}/etc/machine-id"
 JSTART="$JSTART_ORIG"; export JSTART
 printf '99999.00 88888.00\n' > "$T/proc/uptime"
 
@@ -1446,6 +1456,7 @@ grep_ok "пустая метка блоклистов в тексте: не из
 rm -f "$STATE/"{safety-fired,fleet-sync,blocklist}.last "$NFTD/"set-{na_fleet_v4,blocklist_v4}
 # синк закончился, пока отчёт читал журнал: метка свежая, а не «из будущего». Часы стаба прыгают
 # вперёд, как только прочитан журнал ядра за сутки.
+cp "$BIN/date" "$T/date.44"
 cat > "$BIN/date" <<'DT'
 #!/bin/sh
 if [ "$*" = "+%s" ]; then if [ -f "$NA_TEST_LATE" ]; then echo 1800000020; else echo 1800000000; fi; exit 0; fi
@@ -1458,7 +1469,7 @@ echo 1800000010 > "$STATE/fleet-sync.last"; echo 1800000010 > "$STATE/blocklist.
 NA_TEST_LATE="$T/late" diag44 --json > "$T/o31late.json" 2>/dev/null
 check "синк закончился по ходу отчёта — возраст, а не −1" "10 10" \
     "$(jget "$T/o31late.json" fleet_sync_age_s) $(jget "$T/o31late.json" blocklist_age_s)"
-rm -f "${BIN:?}/date" "${STATE:?}/fleet-sync.last" "${STATE:?}/blocklist.last"; cp "$T/journalctl.44" "$BIN/journalctl"
+rm -f "${STATE:?}/fleet-sync.last" "${STATE:?}/blocklist.last"; cp "$T/date.44" "$BIN/date"; cp "$T/journalctl.44" "$BIN/journalctl"
 # Принудительный сбой до первого printf воспроизводит особое поведение Bash
 # при арифметической ошибке в функции, вызванной из верхнеуровневого if.
 awk '{print} /^emit_json\(\) \{/ { print "    local broken=08; : \"$((broken + 0))\"" }' "$DIAG" > "$T/scripts/diag-broken.sh"
