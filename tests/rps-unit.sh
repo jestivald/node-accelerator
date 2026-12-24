@@ -116,14 +116,21 @@ reset_net; mk_net ens18 1
 ROUTE_AFTER=0 run_rps "$RPS" ens18
 expect "rc=0" test "$rc" -eq 0
 expect "rps_cpus = маска 3 ядер (7)" test "$(mask_of ens18)" = "7"
-expect "rps_flow_cnt проставлен" grep -qx 4096 "$SYS/ens18/queues/rx-0/rps_flow_cnt"
+expect "rps_flow_cnt: одна очередь получает всю таблицу потоков (32768)" grep -qx 32768 "$SYS/ens18/queues/rx-0/rps_flow_cnt"
 expect "xps_cpus НЕ тронут без NA_XPS=1 (раскладка драйвера)" test -z "$(q_of ens18 tx-0/xps_cpus)"
-expect "итоговая строка-маркер напечатана" grep -q '^na-rps: NIC=ens18 mask=7 cpus=3$' "$T/out"
+expect "итоговая строка-маркер напечатана" grep -q '^na-rps: NIC=ens18 mask=7 cpus=3 rxq=1 flow_cnt=32768$' "$T/out"
 expect "таблица маршрутов не опрашивалась вовсе" test "$(ip_calls)" -eq 0
 reset_net; mk_net ens18 1
 NA_XPS=1 ROUTE_AFTER=0 run_rps "$RPS" ens18
 expect "NA_XPS=1 → xps_cpus проставлен" test "$(q_of ens18 tx-0/xps_cpus)" = 7
 expect "NA_XPS=1 → маркер XPS" grep -q '^na-rps: NIC=ens18 xps=7$' "$T/out"
+
+# v4.4: rps_flow_cnt = 32768 / очередей (scaling.rst), вниз до степени двойки
+for qn in 2:16384 3:8192 4:8192 7:4096; do
+    reset_net; mk_queues ens18 "${qn%:*}"
+    NA_TEST_NCPU=16 ROUTE_AFTER=0 run_rps "$RPS" ens18
+    expect "очередей ${qn%:*} → rps_flow_cnt ${qn#*:}" test "$(q_of ens18 rx-0/rps_flow_cnt)" = "${qn#*:}"
+done
 
 # ── Кейс (b): интерфейс переименовался после смены ядра ─────────────────────────
 echo "== (b) вшитого интерфейса нет → автодетект =="

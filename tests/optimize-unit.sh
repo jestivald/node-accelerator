@@ -121,7 +121,7 @@ exit 0
 JC
 printf '#!/bin/sh\nexit 0\n' > "$BIN/systemd-tmpfiles"
 # страница 4K, как на x86_64 (на macOS у getconf 16K — песочница не должна от этого зависеть)
-printf '#!/bin/sh\necho 4096\n' > "$BIN/getconf"
+printf '#!/bin/sh\n[ "$1" = LONG_BIT ] && { echo 64; exit 0; }\necho 4096\n' > "$BIN/getconf"
 # date -Is (GNU) — для маркеров; на BSD date его нет
 cat > "$BIN/date" <<'DT'
 #!/bin/sh
@@ -171,6 +171,15 @@ kset net.ipv4.ip_local_reserved_ports "20000-20010"
 kset net.ipv6.conf.all.forwarding 0
 kset vm.swappiness 60
 kset net.netfilter.nf_conntrack_max 65536
+# потолки Debian 13: systemd поднимает fs.*, 50-default.conf — max_map_count, ядро — optmem_max
+kset fs.file-max 9223372036854775807
+kset fs.nr_open 1073741816
+kset vm.max_map_count 1048576
+kset net.core.optmem_max 131072
+kset fs.inotify.max_user_watches 157776
+kset fs.inotify.max_user_instances 128
+kset kernel.panic 0
+printf 'vm.max_map_count = 1048576\n' > "$T/usr/lib/sysctl.d/50-default.conf"
 # xray слушает 0.0.0.0:443 и API на 127.0.0.1:10085, node-агент — 2222 (ниже диапазона)
 cat > "$T/ss-t" <<'L'
 LISTEN 0 4096 0.0.0.0:443 0.0.0.0:* users:(("xray",pid=10,fd=7))
@@ -206,6 +215,24 @@ expect "сверка: незаписанный ключ — отдельный w
 expect_not "сверка: «действуют» не печатается при расхождении" grep -q 'значения наших файлов действуют' "$T/out"
 expect "в ядре наш резерв" test "$(kget net.ipv4.ip_local_reserved_ports)" = "10085,20000-20010"
 
+echo "== 1a2. потолки — только вверх (v4.4: «оптимизатор» занижал свежие дефолты) =="
+sv() { awk -v k="$1" '$1 == k { sub(/^[^=]*= */, ""); print }' "$F"; }
+expect "fs.file-max — максимум, как ставит systemd" test "$(sv fs.file-max)" = 9223372036854775807
+expect "fs.nr_open не ниже, чем было" test "$(sv fs.nr_open)" = 1073741816
+expect "vm.max_map_count не ниже дистрибутивного" test "$(sv vm.max_map_count)" = 1048576
+expect "optmem_max не ниже дефолта ядра" test "$(sv net.core.optmem_max)" -ge 131072
+expect "inotify: меньшее исходное поднимается до нашего минимума" test "$(sv fs.inotify.max_user_watches)" = 524288
+expect "tcp_rmem: стартовый буфер не ниже дефолта ядра (131072)" test "$(sv net.ipv4.tcp_rmem)" = "4096 131072 33554432"
+expect "kernel.panic = 10 (авторебут после паники)" test "$(sv kernel.panic)" = 10
+# общий сторож: ни один одночисловой «потолок» не опущен ниже исходного
+LOW=""
+while IFS=$'\t' read -r k was; do
+    case "$k" in fs.*|vm.max_map_count|net.core.*max*|net.core.somaxconn|net.ipv4.tcp_max_*|net.netfilter.nf_conntrack_max) ;; *) continue ;; esac
+    now="$(sv "$k")"; [[ "$now" =~ ^[0-9]+$ && "$was" =~ ^[0-9]+$ ]] || continue
+    (( now < was )) && LOW+=" $k:$was→$now"
+done < "$T/state/sysctl.orig"
+expect "ни один потолок не ниже исходного (${LOW:-нет})" test -z "$LOW"
+
 echo "== 1b. ре-ран: снимок не портится, ушедший порт xray снимается =="
 cp "$T/state/sysctl.orig" "$T/orig.first" 2>/dev/null || : > "$T/orig.first"
 "$REAL_SED" -e 's/:10085 /:10086 /' "$T/ss-t" > "$T/ss-t.new" && mv "$T/ss-t.new" "$T/ss-t"
@@ -215,6 +242,23 @@ expect "rc=0" test "$rc" -eq 0
 expect "снимок не перезаписан ре-раном" cmp -s "$T/orig.first" "$T/state/sysctl.orig"
 expect "резерв: 10085 снят, 10086 добавлен, оператор сохранён" grep -qE '^net.ipv4.ip_local_reserved_ports = 10086,20000-20010$' "$F"
 expect "без перебивающего файла и RO-ключей — «действуют»" grep -q 'значения наших файлов действуют' "$T/out"
+
+echo "== 1b1. апгрейд: в ядре уже НАШИ заниженные значения, снимка нового ключа нет =="
+# нода после v4.3: max_map_count опущен нашим же файлом, kernel.panic прежние версии не ставили
+kset vm.max_map_count 262144; kset fs.nr_open 2097152; kset kernel.panic 0
+"$REAL_SED" -i.b -e '/^kernel\.panic/d' "$F" "$T/state/sysctl.orig"; rm -f "$F.b" "$T/state/sysctl.orig.b"
+run_sysctl
+expect "rc=0" test "$rc" -eq 0
+expect "max_map_count возвращается к исходному (снимок и дистрибутивный файл)" test "$(kget vm.max_map_count)" = 1048576
+expect "nr_open — к исходному (снимок)" test "$(kget fs.nr_open)" = 1073741816
+expect "новый ключ дописан в снимок — откат вернёт и его" tsv_has "$T/state/sysctl.orig" kernel.panic 0
+expect "прежние записи снимка целы" tsv_has "$T/state/sysctl.orig" net.core.rmem_max 212992
+run_sysctl
+expect "ре-ран: наше 10 в снимок не попало" test "$(grep -c '^kernel.panic' "$T/state/sysctl.orig")" = 1
+# операторское значение (panic=15 в cmdline или свой sysctl.d) сильнее нашего
+printf 'kernel.panic = 15\n' > "$T/etc/sysctl.d/20-ops.conf"; run_sysctl
+expect "чужой kernel.panic не перебиваем" test "$(sv kernel.panic)" = 15
+rm -f "$T/etc/sysctl.d/20-ops.conf"; cp "$T/state/sysctl.orig" "$T/orig.first"
 
 echo "== 1b2. ядро склеило наш порт с операторским в диапазон — наш не застревает =="
 # прошлый прогон резервировал 10086 (state), оператор — 10087; ядро печатает «10086-10087».

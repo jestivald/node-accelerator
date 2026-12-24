@@ -6,7 +6,7 @@
 # Версия тулкита — ЕДИНСТВЕННЫЙ источник. Пишется в installed-маркеры и отдаётся
 # в na-diagnose/na-report --json, чтобы флот-мониторинг видел version-drift по нодам.
 # shellcheck disable=SC2034
-NA_VERSION="4.3"
+NA_VERSION="4.4"
 
 # Числа — только с десятичной ТОЧКОЙ, сообщения утилит — на C. На ноде с LANG/LC_ALL=
 # de_DE.UTF-8 mawk читал «0.35» из /proc/loadavg как 0 (в JSON уезжал "load1":0), printf
@@ -14,13 +14,15 @@ NA_VERSION="4.3"
 # (аудит флота); локализованный вывод утилит (`free`: «Speicher:» вместо «Mem:») ломал
 # разбор. Явный LC_ALL=C/POSIX/C.UTF-8 уважаем — он и так даёт ровно это. Любой другой
 # LC_ALL перебил бы LC_* — переносим его в LANG: кодировка и кириллица в выводе остаются
-# как были (а с ними и разбор «д/Д» в подтверждениях), фиксируем числа и сообщения.
+# как были (а с ними и разбор «д/Д» в подтверждениях), фиксируем числа, сообщения и порядок
+# сортировки: `sort` в en_US/ru_RU ставит 10.0.0.1 раньше 5.6.7.8 и «ssh.service» после
+# «sshd.service» — списки в отчётах и сравнения строк зависели от локали входа.
 case "${LC_ALL:-}" in
     C|POSIX|C.UTF-8|C.utf8) ;;
     *)
         [[ -n "${LC_ALL:-}" ]] && export LANG="$LC_ALL"
         unset LC_ALL
-        export LC_NUMERIC=C LC_MESSAGES=C ;;
+        export LC_NUMERIC=C LC_MESSAGES=C LC_COLLATE=C ;;
 esac
 
 # Цвета — только в терминал. Под `nohup … > log` / `curl | bash > log` / `na-diagnose > f`
@@ -147,6 +149,30 @@ nft_set_elems() {
       | sort -u
 }
 
+# ip4_ok / ip6_ok <адрес[/префикс]> — настоящий адрес, а не «похоже на адрес». Регэкспа из
+# цифр и точек мало: `1.2.3.400` (опечатка в WHITELIST) уезжал в whitelist CrowdSec раньше,
+# чем `nft -c` успевал отвергнуть прогон, — и CrowdSec не поднимался после перезапуска, хотя
+# protect честно писал «ничего не применено». Октет с ведущим нулём — тоже отказ: одни
+# утилиты читают 010 как 8, другие как 10.
+ip4_ok() {
+    local a="${1%%/*}" o
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] || return 1
+    if [[ "$1" == */* ]]; then (( 10#${1#*/} <= 32 )) || return 1; fi
+    for o in ${a//./ }; do
+        [[ "$o" == 0 || "$o" != 0* ]] && (( o <= 255 )) || return 1
+    done
+    return 0
+}
+ip6_ok() {
+    local a="${1%%/*}" g n=0
+    [[ "$1" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ && "$a" == *:* ]] || return 1
+    if [[ "$1" == */* ]]; then (( 10#${1#*/} <= 128 )) || return 1; fi
+    # не больше одного «::», одиночное двоеточие с краю — обрывок адреса
+    [[ "$a" != *:::* && "$a" != *::*::* && "$a" != :[!:]* && "$a" != *[!:]: ]] || return 1
+    for g in ${a//:/ }; do (( ${#g} <= 4 )) || return 1; n=$((n+1)); done
+    if [[ "$a" == *::* ]]; then (( n <= 7 )); else (( n == 8 )); fi
+}
+
 # ver_ge <a> <b> — «a ≥ b» для версий вида X.Y[.Z] (без sort -V: его нет в BSD-coreutils).
 ver_ge() {
     local -a a b; local i x y
@@ -256,18 +282,34 @@ backup_file() {
 # умирали под set -e на первой же зависимости — при живом репозитории и исправном боксе.
 # 120 с хватает, чтобы дождаться штатного прогона unattended-upgrades.
 NA_APT_LOCK_TIMEOUT="${NA_APT_LOCK_TIMEOUT:-120}"
+# na_pkg_term — TERM для maintainer-скриптов пакетов. postinst баунсера CrowdSec идёт под
+# `set -e` и зовёт `tput setaf`: без TERM (cron, systemd-run, ansible, `ssh host cmd`) или с
+# dumb/vt100 он падал на первой же цветной строке, пакет застревал half-configured — и ломал
+# ВЕСЬ apt на ноде до ручного `dpkg --configure -a`. Терминал с цветом оставляем как есть.
+na_pkg_term() {
+    case "${TERM:-}" in ""|dumb|unknown|vt[0-9]*|linux-m) echo xterm; return 0 ;; esac
+    if command -v tput >/dev/null 2>&1 && ! tput -T "$TERM" setaf 1 >/dev/null 2>&1; then echo xterm
+    else echo "$TERM"; fi
+}
+# na_apt <аргументы apt-get> — неинтерактивно, с ожиданием чужого dpkg-лока и годным TERM.
+na_apt() {
+    DEBIAN_FRONTEND=noninteractive TERM="$(na_pkg_term)" \
+        apt-get -o "DPkg::Lock::Timeout=$NA_APT_LOCK_TIMEOUT" "$@"
+}
+# na_dpkg_repair — докрутить то, что прошлый прогон оставил half-configured.
+na_dpkg_repair() { DEBIAN_FRONTEND=noninteractive TERM="$(na_pkg_term)" dpkg --configure -a >/dev/null 2>&1 || true; }
+# pkg_ok <пакет> — стоит и настроен. `dpkg -s` отвечает 0 и про half-configured.
+pkg_ok() { [[ "$(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null || true)" == ii* ]]; }
 apt_install() {
-    local -a lk=(-o "DPkg::Lock::Timeout=$NA_APT_LOCK_TIMEOUT")
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get "${lk[@]}" update -qq 2>/dev/null || true
-    if ! apt-get "${lk[@]}" install -y -qq --no-install-recommends "$@" >/dev/null 2>&1; then
+    na_apt update -qq 2>/dev/null || true
+    if ! na_apt install -y -qq --no-install-recommends "$@" >/dev/null 2>&1; then
         # Прерванный прошлый прогон / битый dpkg — частый кейс на чужих нодах:
         # dpkg --configure -a + `apt-get -f install` чинят состояние, затем один ретрай.
         warn "apt install $*: первая попытка не прошла — чиню dpkg и повторяю"
-        dpkg --configure -a >/dev/null 2>&1 || true
-        apt-get "${lk[@]}" install -y -qq -f >/dev/null 2>&1 || true
-        apt-get "${lk[@]}" update -qq 2>/dev/null || true
-        apt-get "${lk[@]}" install -y -qq --no-install-recommends "$@" >/dev/null
+        na_dpkg_repair
+        na_apt install -y -qq -f >/dev/null 2>&1 || true
+        na_apt update -qq 2>/dev/null || true
+        na_apt install -y -qq --no-install-recommends "$@" >/dev/null
     fi
 }
 
@@ -283,10 +325,17 @@ confirm() {
 # только для `default via <gw> dev <if> …`. На OpenVZ маршрут без шлюза
 # (`default dev venet0 scope link`) давал «scope», а у multipath (`default proto static
 # … nexthop via … dev eth0 …`) — мусор; дальше это имя шло в RPS, NIC-tune и diagnose.
+# Нода без IPv4 (default route только v6): имя берём оттуда — иначе protect оставался без
+# анти-спуфа и без допуска DHCPv6-ответов, а optimize пропускал настройку карты.
 default_iface() {
-    # awk дочитывает вход до конца (без exit): под pipefail ранний выход дал бы SIGPIPE у ip
-    ip -o -4 route show default 2>/dev/null \
-        | awk '!f { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); f = 1; break } }'
+    local fam dev
+    for fam in -4 -6; do
+        # awk дочитывает вход до конца (без exit): под pipefail ранний выход дал бы SIGPIPE у ip
+        dev="$(ip -o "$fam" route show default 2>/dev/null \
+            | awk '!f { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); f = 1; break } }' || true)"
+        [[ -n "$dev" ]] && { echo "$dev"; return 0; }
+    done
+    return 0
 }
 
 # systemd-интервал ("5min"/"12h"/"90s"/"2d"/"300") → секунды. Для расчёта возраста
@@ -366,6 +415,11 @@ ssh_session_port() {
     p="$(printf '%s' "$p" | awk '{print $4}')"
     [[ "$p" =~ ^[0-9]+$ ]] && (( p>=1 && p<=65535 )) && echo "$p"
 }
+
+# Ключи репозиториев: 5 секунд на соединение не хватало там, где резолвер теряет первый
+# ответ (glibc ждёт повтора ровно 5 с) — `Resolving timed out after 5001 ms` при живом DNS, и
+# ядро с CrowdSec не ставились с первого раза. Запас на повтор резолва + два повтора curl.
+NA_CURL_RETRY=(-fsSL --connect-timeout 15 --max-time 45 --retry 2 --retry-delay 2)
 
 # import_pinned_key <файл-с-ключом> <полный-fpr> <keyring-на-выходе>
 # Кладёт в keyring РОВНО пиненый ключ. Почему не `gpg --dearmor` всего ответа: apt по

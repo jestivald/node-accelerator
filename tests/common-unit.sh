@@ -206,7 +206,37 @@ unset SSH_CONNECTION SSH_CLIENT
 echo "\$(ssh_client_ip) \$(ssh_session_port)"
 ANC
 check "IP и порт сессии найдены у предка" "198.51.100.77 2200" "$("$WBASH" "$T/ancestor.sh" 2>&1)"
-check "без SSH_CONNECTION нигде — пусто, без ошибок" "" "$(env -u SSH_CONNECTION "$WBASH" -c ". '$PCOPY'; ssh_client_ip" 2>&1)"
+check "без SSH_CONNECTION нигде — пусто, без ошибок" "" "$(env -u SSH_CONNECTION -u SSH_CLIENT "$WBASH" -c ". '$PCOPY'; ssh_client_ip" 2>&1)"
+
+echo "== 9b. v4.4: адреса, TERM для пакетов, порядок сортировки, интерфейс без IPv4 =="
+v4() { run "ip4_ok '$1' && echo yes || echo no"; }; v6() { run "ip6_ok '$1' && echo yes || echo no"; }
+for a in 1.2.3.4 1.2.3.4/32 10.0.0.0/8 0.0.0.0/0; do check "ip4_ok $a" yes "$(v4 "$a")"; done
+for a in 1.2.3.400 1.2.3.4/33 1.2.3 01.2.3.4 1.2.3.4.5 '' '1.2.3.4;x'; do check "ip4_ok «$a» — отказ" no "$(v4 "$a")"; done
+for a in ::1 :: 2001:db8::1 2001:db8::/32 1:2:3:4:5:6:7:8 fe80::1; do check "ip6_ok $a" yes "$(v6 "$a")"; done
+for a in 2001:db8::/129 1:2:3:4:5:6:7 1:2:3:4:5:6:7:8:9 1::2::3 :1 1: fe80::12345 g::1 ''; do check "ip6_ok «$a» — отказ" no "$(v6 "$a")"; done
+# postinst баунсера CrowdSec зовёт tput setaf под set -e: без TERM пакет застревал half-configured
+for t in '' dumb unknown vt100 vt220; do check "TERM=«$t» → пакетам xterm" xterm "$(TERM="$t" run na_pkg_term)"; done
+check "TERM с цветом не подменяем" xterm "$(TERM=xterm run na_pkg_term)"
+cat > "$T/bin/apt-get" <<'APT'
+#!/bin/sh
+echo "TERM=$TERM DF=$DEBIAN_FRONTEND $*"
+APT
+chmod +x "$T/bin/apt-get"
+check "na_apt: TERM, неинтерактивность, ожидание лока" "TERM=xterm DF=noninteractive -o DPkg::Lock::Timeout=120 install x" \
+      "$(env -u TERM "$WBASH" -c ". '$REPO_ROOT/scripts/lib/common.sh'; na_apt install x")"
+rm -f "$T/bin/apt-get"
+if locale -a 2>/dev/null | grep -qiE '^en_US\.utf-?8$'; then
+    check "sort не зависит от локали входа" "1.2.3.4 10.0.0.1 5.6.7.8" \
+          "$(LC_ALL=en_US.UTF-8 run 'printf "%s\n" 5.6.7.8 10.0.0.1 1.2.3.4 | sort | paste -sd" " -')"
+fi
+cat > "$T/bin/ip" <<'IPS'
+#!/bin/sh
+case "$*" in *"-6 route show default"*) echo "default via fe80::1 dev ens3 proto ra metric 100" ;; *"-4 route show default"*) [ -z "$NA_T_V4" ] || echo "default via 10.0.0.1 dev $NA_T_V4" ;; esac
+IPS
+chmod +x "$T/bin/ip"
+check "default_iface: нода без IPv4 — по v6-маршруту" ens3 "$(run default_iface)"
+check "default_iface: IPv4 главнее" eth7 "$(NA_T_V4=eth7 run default_iface)"
+rm -f "$T/bin/ip"
 
 NA_V="$(run 'echo "$NA_VERSION"')"
 echo "== 10. подтверждения: «д/Д» в любой локали, «нет» — не «да» (v4.3) =="

@@ -57,6 +57,9 @@ SS
 chmod +x "$T/bin/ss"
 # cscli намеренно НЕ стабим → CrowdSec-тело пропускается (его хардкод-пути не трогаем).
 
+# Сессия того, кто гоняет тесты, не должна попадать в правила: по SSH-терминалу протекали
+# SSH_CONNECTION/SSH_CLIENT (в т.ч. из environ предков), и порт 22 вставал рядом с заданным.
+unset SSH_CONNECTION SSH_CLIENT SSH_TTY
 # Глушим root/os/iface-детекты и переносим CONF_DIR/STATE_DIR.
 cat >> "$T/scripts/lib/common.sh" <<STUB
 require_root(){ :; }
@@ -64,6 +67,7 @@ detect_os(){ OS_ID=debian; OS_VER=12; OS_CODENAME=bookworm; }
 default_iface(){ echo eth0; }
 detect_ssh_port(){ echo 22; }
 ssh_client_ip(){ echo "203.0.113.9"; }
+ssh_conn_env(){ [ -n "\${SSH_CONNECTION:-}" ] && printf '%s' "\$SSH_CONNECTION"; }
 apt_install(){ :; }
 backup_dir(){ echo "$T/backup"; }
 CONF_DIR="$T/conf"

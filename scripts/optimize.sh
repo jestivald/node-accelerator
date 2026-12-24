@@ -4,7 +4,8 @@
 #   • XanMod-ядро (BBRv3) — авто-выбор сборки по psABI, пропуск на контейнерах/ARM
 #   • sysctl: BBR + fq, большие буферы, conntrack, anti-spoof, syncookies
 #   • RPS/RFS/XPS — размазывает обработку пакетов по всем ядрам (главное на virtio-VPS)
-#   • лимиты nofile/nproc, swap, journald cap, THP off, CPU governor=performance, NIC tune
+#   • лимиты nofile/nproc, swap, journald cap, THP off, CPU governor=performance
+#   • сетевая карта: кольца до максимума карты, GRO; TSO решает драйвер
 #
 # Идемпотентно. Откат: scripts/rollback.sh optimize
 #
@@ -19,6 +20,8 @@
 #   NA_JOURNAL_MAX_USE=300M  потолок journald (публичную ноду 300M держат <суток)
 #   ENABLE_PSI=0      дописать psi=1 в cmdline → /proc/pressure (нужен reboot; 1 = вкл)
 #   NA_XPS=0          XPS (раскладка TX-очередей по CPU): 0 — не трогать, её задаёт драйвер
+#   NA_TSO=           TSO сетевой карты: пусто — как решил драйвер (на Realtek r8169 — выкл.,
+#                     там он роняет карту), off/on — явно (off лечит «Hardware Unit Hang» e1000e)
 #   NA_IPV6_FORWARD=  net.ipv6.conf.all.forwarding: пусто — авто (оставить, если нода уже
 #                     маршрутизирует v6: WireGuard/relay), 1 — ставить, 0 — не ставить
 #   NA_BOOT_MIN_MB=200  минимум свободного места в /boot для установки ядра XanMod
@@ -126,9 +129,9 @@ xanmod_import_key() {
     local keyring="$1" tmpkey
     mkdir -p /etc/apt/keyrings
     tmpkey="$(mktemp)" || return 1
-    if ! curl -fsSL --connect-timeout 5 --max-time 20 https://dl.xanmod.org/archive.key -o "$tmpkey"; then
+    if ! curl "${NA_CURL_RETRY[@]}" https://dl.xanmod.org/archive.key -o "$tmpkey"; then
         warn "dl.xanmod.org недоступен (обычно CF-403 на хостингах) — пробую Ubuntu keyserver…"
-        if ! curl -fsSL --connect-timeout 5 --max-time 20 \
+        if ! curl "${NA_CURL_RETRY[@]}" \
                 "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x${XANMOD_FP: -16}" -o "$tmpkey"; then
             warn "Ключ XanMod недоступен ни напрямую, ни с keyserver"; rm -f "$tmpkey"; return 1
         fi
@@ -357,7 +360,7 @@ install_xanmod() {
         tty_tput civis
         # APT::Status-Fd=1 → машинный прогресс в stdout; stdbuf -oL снимает буферизацию пайпа.
         # pkg НЕ трогаем в subshell справа от пайпа (там только отрисовка) — ставим в родителе.
-        if DEBIAN_FRONTEND=noninteractive stdbuf -oL \
+        if DEBIAN_FRONTEND=noninteractive TERM="$(na_pkg_term)" stdbuf -oL \
                 apt-get -o APT::Status-Fd=1 "${APT_LOCK[@]}" install -y "$p" 2>"$err_log" \
                 | while IFS=: read -r f1 f2 f3 f4 _r; do
                     case "$f1" in
@@ -531,6 +534,62 @@ SYSCTL_ORIG="$STATE_DIR/sysctl.orig"
 SYSCTL_FIRST=0
 [[ ! -f "$SYSCTL_FILE" && ! -f "$SYSCTL_ORIG" ]] && SYSCTL_FIRST=1
 
+# sysctl_keys <файл…> — «ключ<TAB>значение» по строкам sysctl-файла (комментарии мимо).
+sysctl_keys() {
+    awk '
+        /^[[:space:]]*([#;]|$)/ { next }
+        { line = $0; sub(/^[[:space:]]*-/, "", line); i = index(line, "="); if (!i) next
+          k = substr(line, 1, i - 1); gsub(/[[:space:]]/, "", k); gsub(/\//, ".", k)
+          v = substr(line, i + 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+          print k "\t" v }' "$@" 2>/dev/null
+}
+
+# ─── Потолки — только вверх ──────────────────────────────────────────────────
+# Наши константы писались под ядра и дистрибутивы, где эти пределы были тесными. С тех пор
+# их подняли: systemd сам ставит fs.file-max в максимум, Debian 13 и Ubuntu 24.04+ держат
+# vm.max_map_count = 1048576, ядро — optmem_max = 128К. До v4.4 «оптимизатор» такие значения
+# ОПУСКАЛ (max_map_count вчетверо, fs.nr_open в 512 раз). Теперь берём большее из нашего
+# минимума и того, что было на хосте до нас.
+# sysctl_known <ключ> — все известные значения ключа помимо наших файлов: снимок первого
+# применения, чужие файлы sysctl.d, текущее значение ядра.
+sysctl_known() {
+    local k="$1" f
+    awk -F'\t' -v k="$k" '$1 == k { print $2 }' "$SYSCTL_ORIG" 2>/dev/null || true
+    for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf; do
+        [[ -f "$f" && "$f" != "$SYSCTL_FILE" && "$f" != "$SYSCTL_CT_FILE" ]] || continue
+        sysctl_keys "$f" | awk -F'\t' -v k="$k" '$1 == k { print $2 }' || true
+    done
+    sysctl -n "$k" 2>/dev/null || true
+}
+# sysctl_ceil <ключ> <наш минимум> → большее из минимума и известных значений
+sysctl_ceil() {
+    local best="$2" v
+    while IFS= read -r v; do
+        # {1,19}: больше 2^63−1 арифметика bash не держит (fs.file-max старых ядер)
+        [[ "$v" =~ ^[0-9]{1,19}$ ]] || continue
+        (( v > best )) && best="$v"
+    done < <(sysctl_known "$1")
+    echo "$best"
+}
+# fs.file-max: systemd (240+, то есть все поддерживаемые ОС) при старте ставит 2^63−1 — счёт
+# файлов всей системы больше не предел, работает RLIMIT_NOFILE процесса. Пишем то же самое:
+# наше прежнее 2097152 было понижением и к тому же слетало при `systemctl daemon-reexec`.
+FILE_MAX=2097152
+[[ "$(getconf LONG_BIT 2>/dev/null || true)" == 64 ]] && FILE_MAX=9223372036854775807
+NR_OPEN="$(sysctl_ceil fs.nr_open 2097152)"
+MAP_COUNT="$(sysctl_ceil vm.max_map_count 262144)"
+OPTMEM_MAX="$(sysctl_ceil net.core.optmem_max 131072)"
+INOTIFY_WATCHES="$(sysctl_ceil fs.inotify.max_user_watches 524288)"
+INOTIFY_INST="$(sysctl_ceil fs.inotify.max_user_instances 8192)"
+# kernel.panic: 0 (дефолт ядра) — после паники висеть вечно. У ноды без консоли это простой до
+# тикета хостеру, поэтому перезагрузка через 10 с. Значение, уже заданное кем-то (sysctl.d,
+# `panic=15` в cmdline), не трогаем.
+KPANIC=10
+while IFS= read -r _v; do
+    [[ "$_v" =~ ^-?[0-9]+$ && "$_v" != 0 ]] && { KPANIC="$_v"; break; }
+done < <(sysctl_known kernel.panic)
+unset _v
+
 # ─── Порты ноды в эфемерном диапазоне ────────────────────────────────────────
 # ip_local_port_range ниже = 10000-65535, и в него попадают порты самой ноды: API xray
 # на 127.0.0.1:10085, inbound'ы на высоких портах. Исходящее соединение может занять такой
@@ -646,7 +705,7 @@ net.core.rmem_default             = $SOCK_DEF
 net.core.wmem_default             = $SOCK_DEF
 net.core.rmem_max                 = $SOCK_MAX
 net.core.wmem_max                 = $SOCK_MAX
-net.core.optmem_max               = 65536
+net.core.optmem_max               = $OPTMEM_MAX
 # netdev_budget: сколько пакетов softirq дренирует за цикл (дефолт 300) — поднимаем под высокий PPS
 net.core.netdev_budget            = 600
 net.core.netdev_budget_usecs      = 8000
@@ -677,7 +736,9 @@ net.ipv4.tcp_no_metrics_save      = 1
 net.ipv4.tcp_rfc1337              = 1
 net.ipv4.tcp_sack                 = 1
 net.ipv4.tcp_window_scaling       = 1
-net.ipv4.tcp_rmem                 = 4096 87380 $SOCK_MAX
+# 131072 — дефолт ядра с 4.20 (первое окно 64К). Прежнее 87380 из старых гайдов сужало
+# стартовое окно приёма на каждом соединении.
+net.ipv4.tcp_rmem                 = 4096 131072 $SOCK_MAX
 net.ipv4.tcp_wmem                 = 4096 65536 $SOCK_MAX
 net.ipv4.tcp_notsent_lowat        = 131072
 net.ipv4.tcp_ecn                  = $TCP_ECN_MODE
@@ -728,13 +789,16 @@ vm.swappiness                = 10
 vm.dirty_ratio               = 10
 vm.dirty_background_ratio    = 5
 vm.overcommit_memory         = $OVERCOMMIT
-vm.max_map_count             = 262144
+vm.max_map_count             = $MAP_COUNT
 
-# --- Файловые дескрипторы ---
-fs.file-max                   = 2097152
-fs.nr_open                    = 2097152
-fs.inotify.max_user_watches   = 524288
-fs.inotify.max_user_instances = 8192
+# --- Файловые дескрипторы (потолки — не ниже, чем было на хосте) ---
+fs.file-max                   = $FILE_MAX
+fs.nr_open                    = $NR_OPEN
+fs.inotify.max_user_watches   = $INOTIFY_WATCHES
+fs.inotify.max_user_instances = $INOTIFY_INST
+
+# --- Паника ядра: перезагрузиться самой, а не висеть до тикета хостеру ---
+kernel.panic                  = $KPANIC
 SYSCTL
 if [[ -n "$NA_RESV_LIST" ]]; then
     cat >> "$SYSCTL_NEW" <<SYSCTL
@@ -768,14 +832,14 @@ info "conntrack: max=$CT_MAX buckets=$CT_BUCKETS (под ~$(( _mem_kb / 1024 )) 
 modprobe tcp_bbr 2>/dev/null || true
 modprobe nf_conntrack 2>/dev/null || true
 
-# sysctl_keys <файл…> — «ключ<TAB>значение» по строкам sysctl-файла (комментарии мимо).
-sysctl_keys() {
-    awk '
-        /^[[:space:]]*([#;]|$)/ { next }
-        { line = $0; sub(/^[[:space:]]*-/, "", line); i = index(line, "="); if (!i) next
-          k = substr(line, 1, i - 1); gsub(/[[:space:]]/, "", k); gsub(/\//, ".", k)
-          v = substr(line, i + 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-          print k "\t" v }' "$@" 2>/dev/null
+# sysctl_snapshot — «ключ<TAB>текущее значение» для ключей со stdin
+sysctl_snapshot() {
+    local k v
+    while IFS= read -r k; do
+        [[ -n "$k" && -e "/proc/sys/${k//.//}" ]] || continue
+        v="$(sysctl -n "$k" 2>/dev/null)" || continue
+        printf '%s\t%s\n' "$k" "$v"
+    done
 }
 if [[ "$SYSCTL_FIRST" == 1 ]]; then
     mkdir -p "$STATE_DIR"
@@ -783,13 +847,17 @@ if [[ "$SYSCTL_FIRST" == 1 ]]; then
         # ip_local_reserved_ports — всегда: даже если сейчас нечего резервировать, ре-ран
         # может начать его писать, а откат должен вернуть значение оператора
         { sysctl_keys "$SYSCTL_NEW" "$SYSCTL_CT_NEW" | cut -f1; echo net.ipv4.ip_local_reserved_ports; } \
-            | sort -u | while IFS= read -r _k; do
-                [[ -e "/proc/sys/${_k//.//}" ]] || continue
-                _v="$(sysctl -n "$_k" 2>/dev/null)" || continue
-                printf '%s\t%s\n' "$_k" "$_v"
-            done
+            | sort -u | sysctl_snapshot
     } > "$SYSCTL_ORIG.tmp" 2>/dev/null && mv -f "$SYSCTL_ORIG.tmp" "$SYSCTL_ORIG" || rm -f "$SYSCTL_ORIG.tmp"
     [[ -s "$SYSCTL_ORIG" ]] && info "снимок исходных значений sysctl: $SYSCTL_ORIG (для отката без ребута)"
+elif [[ -s "$SYSCTL_ORIG" ]]; then
+    # Новая версия начала ставить ключ, которого не было ни в снимке, ни в прежних наших
+    # файлах: в ядре ещё исходное значение — дописываем, иначе откат вернул бы всё, кроме него.
+    comm -23 <(sysctl_keys "$SYSCTL_NEW" "$SYSCTL_CT_NEW" | cut -f1 | sort -u) \
+             <({ cut -f1 "$SYSCTL_ORIG"; sysctl_keys "$SYSCTL_FILE" "$SYSCTL_CT_FILE" | cut -f1; } | sort -u) \
+        | sysctl_snapshot > "$SYSCTL_ORIG.add" 2>/dev/null || true
+    [[ -s "$SYSCTL_ORIG.add" ]] && cat "$SYSCTL_ORIG.add" >> "$SYSCTL_ORIG"
+    rm -f "$SYSCTL_ORIG.add"
 fi
 chmod 0644 "$SYSCTL_NEW" "$SYSCTL_CT_NEW"
 mv -f "$SYSCTL_NEW" "$SYSCTL_FILE"
@@ -975,9 +1043,12 @@ else
     i=0
     while [ "$i" -lt 20 ]; do
         # токен после `dev`, а не $5: `default dev venet0 scope link` (OpenVZ) и multipath
-        nics="$(ip -o -4 route show default 2>/dev/null \
-                | awk '!f { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); f = 1; break } }')"
-        if [ -n "$nics" ]; then break; fi
+        # (нода без IPv4 — default route только v6)
+        for fam in -4 -6; do
+            nics="$(ip -o "$fam" route show default 2>/dev/null \
+                    | awk '!f { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); f = 1; break } }')"
+            [ -n "$nics" ] && break 2
+        done
         i=$((i + 1))
         sleep 1
     done
@@ -1015,13 +1086,18 @@ for NIC in $nics; do
         # Маркер успеха: RPS сознательно не включён (а не «не применился»).
         echo "na-rps: NIC=$NIC rps=off rxq=$rxq cpus=$ncpu (RSS/1 CPU — RPS не нужен)"
     else
+        # RFS: таблица потоков делится между очередями (Documentation/networking/scaling.rst:
+        # rps_flow_cnt = rps_sock_flow_entries / N, при одной очереди — вся). Прежние 4096 на
+        # одну очередь virtio давали восьмую часть таблицы: на тысячах соединений записи
+        # вытесняли друг друга, и пакеты уезжали не на то ядро. Степень двойки — вниз.
+        cnt=32768; while [ "$cnt" -gt 256 ] && [ $((cnt * rxq)) -gt 32768 ]; do cnt=$((cnt / 2)); done
         for q in "$sysdir/$NIC"/queues/rx-*; do
             [ -e "$q/rps_cpus" ] && echo "$mask" > "$q/rps_cpus" 2>/dev/null || true
-            [ -e "$q/rps_flow_cnt" ] && echo 4096 > "$q/rps_flow_cnt" 2>/dev/null || true
+            [ -e "$q/rps_flow_cnt" ] && echo "$cnt" > "$q/rps_flow_cnt" 2>/dev/null || true
         done
         # Эта строка — маркер успеха в журнале: её отсутствие в `journalctl -u na-rps`
         # означает, что RPS не применён, чем бы ни рапортовал статус юнита.
-        echo "na-rps: NIC=$NIC mask=$mask cpus=$ncpu"
+        echo "na-rps: NIC=$NIC mask=$mask cpus=$ncpu rxq=$rxq flow_cnt=$cnt"
     fi
     if [ "${NA_XPS:-0}" = 1 ]; then
         for q in "$sysdir/$NIC"/queues/tx-*; do
@@ -1081,31 +1157,183 @@ else
 fi
 
 # ─── 6. NIC tuning ───────────────────────────────────────────────────────────
-title "NIC tuning (ring buffer, offloads)"
+title "Сетевая карта (кольца, offload'ы, qdisc)"
+NA_TSO="${NA_TSO:-}"
+[[ -z "$NA_TSO" || "$NA_TSO" =~ ^(on|off)$ ]] || { warn "NA_TSO='$NA_TSO' — ожидается on|off|пусто, беру пусто (решает драйвер)"; NA_TSO=""; }
+# Снимок исходных настроек карты — при ПЕРВОМ применении (юнита ещё нет), для отката.
+NIC_ORIG="$STATE_DIR/nic-orig.tsv"
+if [[ -n "$NIC" && ! -f "$NIC_ORIG" && ! -f /etc/systemd/system/na-nic-tune.service ]]; then
+    mkdir -p "$STATE_DIR"
+    {
+        printf 'nic\t%s\n' "$NIC"
+        printf 'txqueuelen\t%s\n' "$(cat "/sys/class/net/$NIC/tx_queue_len" 2>/dev/null || true)"
+        ethtool -k "$NIC" 2>/dev/null \
+            | awk '$1 ~ /^(tcp-segmentation-offload|generic-segmentation-offload|generic-receive-offload|large-receive-offload|scatter-gather):$/ && $0 !~ /\[fixed\]/ { sub(/:$/, "", $1); print $1 "\t" $2 }' || true
+    } > "$NIC_ORIG.tmp" 2>/dev/null && mv -f "$NIC_ORIG.tmp" "$NIC_ORIG" || rm -f "$NIC_ORIG.tmp"
+fi
+cat > /usr/local/sbin/na-nic-setup <<'NICS'
+#!/usr/bin/env bash
+# na-nic-setup [<NIC>] — кольца, offload'ы и txqueuelen основного интерфейса (ставит
+# optimize.sh, снимает rollback). Идемпотентно: уже настроенную карту не трогает — смена
+# размера колец на многих драйверах роняет линк на пару секунд.
+#
+# TSO/GSO/SG НЕ включаем: по умолчанию их уже включил драйвер — везде, где они работают. До
+# v4.4 тут стояло безусловное `ethtool -K … gso on tso on`, а драйвер r8169 (Realtek) держит
+# SG/TSO выключенными нарочно: на части карт с ними зависает передача («NETDEV WATCHDOG:
+# transmit queue timed out»). Боевой дедик ловил 20–45 таких сбросов в сутки, пока карта не
+# зависла совсем, — нода пропала из сети до жёсткой перезагрузки. На r8169 возвращаем то, что
+# ставит сам драйвер. NA_TSO=off|on — явный выбор оператора (off лечит «Detected Hardware
+# Unit Hang» у части Intel e1000e).
+set -u
+want="${1:-}"
+sysdir=/sys/class/net
+
+nics=""
+if [ -n "$want" ] && [ -d "$sysdir/$want" ]; then
+    nics="$want"
+else
+    # имя с момента optimize могло измениться вместе с ядром (eth0→ens18); default route на
+    # буте появляется позже network-online.target — та же гонка, что у na-rps-setup
+    [ -n "$want" ] && echo "na-nic: интерфейс '$want' не найден — автодетект" >&2
+    i=0
+    while [ "$i" -lt 20 ]; do
+        for fam in -4 -6; do
+            nics="$(ip -o "$fam" route show default 2>/dev/null \
+                    | awk '!f { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); f = 1; break } }')"
+            [ -n "$nics" ] && break 2
+        done
+        i=$((i + 1)); sleep 1
+    done
+fi
+
+# ring_vals <NIC> <rx|tx> → «сейчас максимум» (пусто — драйвер кольца не отдаёт)
+ring_vals() {
+    ethtool -g "$1" 2>/dev/null | awk -v w="$2:" '
+        /^Pre-set maximums/          { s = 1; next }
+        /^Current hardware settings/ { s = 2; next }
+        tolower($1) == w && $2 ~ /^[0-9]+$/ { if (s == 1) m = $2; else if (s == 2) c = $2 }
+        END { if (c != "" && m != "") print c, m }'
+}
+# feat <NIC> <имя> → on|off|«on [fixed]»|«off [fixed]»
+feat() { ethtool -k "$1" 2>/dev/null | awk -v f="$2:" '$1 == f { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }'; }
+# set_feat <NIC> <короткое имя> <полное имя> <on|off> — только если отличается и не [fixed]
+set_feat() {
+    local cur; cur="$(feat "$1" "$3")"
+    case "$cur" in "$4"|"$4 "*|*"[fixed]"*|"") return 0 ;; esac
+    ethtool -K "$1" "$2" "$4" >/dev/null 2>&1 || echo "na-nic: NIC=$1 $2 $4 — драйвер отказал" >&2
+}
+
+RING=4096
+applied=0
+for NIC in $nics; do
+    [ -d "$sysdir/$NIC" ] || continue
+    drv="$(readlink "$sysdir/$NIC/device/driver" 2>/dev/null)"; drv="${drv##*/}"
+    # Кольца: до 4096, но не выше максимума карты и никогда не вниз. `-G rx 4096 tx 4096`
+    # одной командой карта с меньшим максимумом (virtio 256/1024, ena tx 1024, tg3 2047/511)
+    # отвергала ЦЕЛИКОМ, и кольца оставались дефолтными.
+    args=""
+    for w in rx tx; do
+        set -- $(ring_vals "$NIC" "$w")
+        [ $# -eq 2 ] || continue
+        t="$RING"; [ "$2" -lt "$t" ] && t="$2"
+        [ "$1" -lt "$t" ] && args="$args $w $t"
+    done
+    # shellcheck disable=SC2086  # список аргументов — нарочно словами
+    [ -n "$args" ] && { ethtool -G "$NIC" $args >/dev/null 2>&1 || echo "na-nic: NIC=$NIC ethtool -G$args — драйвер отказал" >&2; }
+    set_feat "$NIC" gro generic-receive-offload on
+    set_feat "$NIC" lro large-receive-offload off
+    case "${NA_TSO:-}" in
+        on|off) set_feat "$NIC" tso tcp-segmentation-offload "$NA_TSO" ;;
+        *) if [ "$drv" = r8169 ]; then
+               set_feat "$NIC" tso tcp-segmentation-offload off
+               set_feat "$NIC" sg scatter-gather off
+           fi ;;
+    esac
+    [ "$(cat "$sysdir/$NIC/tx_queue_len" 2>/dev/null || echo 0)" = 10000 ] || ip link set dev "$NIC" txqueuelen 10000 2>/dev/null || true
+    r=""
+    for w in rx tx; do set -- $(ring_vals "$NIC" "$w"); [ $# -eq 2 ] && r="$r $w=$1/$2"; done
+    # строка-маркер: факты ПОСЛЕ настройки, а не то, что собирались сделать
+    echo "na-nic: NIC=$NIC driver=${drv:-?}${r:- ring=н/д} gro=$(feat "$NIC" generic-receive-offload) tso=$(feat "$NIC" tcp-segmentation-offload) lro=$(feat "$NIC" large-receive-offload) txqueuelen=$(cat "$sysdir/$NIC/tx_queue_len" 2>/dev/null)"
+    applied=1
+done
+if [ "$applied" -ne 1 ]; then
+    echo "na-nic: основной интерфейс не найден (default route нет) — карта не настроена" >&2
+    exit 1
+fi
+NICS
+chmod +x /usr/local/sbin/na-nic-setup
+
 if [[ -n "${NIC:-}" ]]; then
     cat > /etc/systemd/system/na-nic-tune.service <<EOF
 [Unit]
-Description=node-accelerator NIC tuning ($NIC)
+Description=node-accelerator NIC tuning
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c '\
-    ethtool -G $NIC rx 4096 tx 4096 2>/dev/null || true; \
-    ethtool -K $NIC gro on gso on tso on 2>/dev/null || true; \
-    ethtool -K $NIC lro off 2>/dev/null || true; \
-    ip link set $NIC txqueuelen 10000 2>/dev/null || true'
+Environment=NA_TSO=${NA_TSO}
+ExecStart=/usr/local/sbin/na-nic-setup $NIC
+Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable --now na-nic-tune.service >/dev/null 2>&1 || true
-    ok "NIC=$NIC: ring 4096, GRO/GSO/TSO on, LRO off, txqueuelen 10000"
+    # restart, а не `enable --now`: уже активный oneshot он повторно не запускает, и на
+    # ре-ране новые настройки карты доезжали бы только с ребутом. Хелпер меняет лишь то, что
+    # отличается, — на настроенной ноде линк не мигает.
+    systemctl enable na-nic-tune.service >/dev/null 2>&1 || true
+    if systemctl restart na-nic-tune.service >/dev/null 2>&1; then
+        # второй прогон ничего не меняет — берём у него строку с фактами
+        _nl="$(NA_TSO="$NA_TSO" /usr/local/sbin/na-nic-setup "$NIC" 2>/dev/null | tail -n1 || true)"
+        ok "${_nl:-NIC=$NIC: настройка применена}"
+        [[ "$_nl" == *"driver=r8169"* && -z "$NA_TSO" ]] \
+            && info "Realtek r8169: TSO/SG выключены, как задумал драйвер, — с ними карта зависает (NETDEV WATCHDOG)"
+        unset _nl
+    else
+        warn "na-nic-tune.service: карта не настроена — journalctl -u na-nic-tune.service"
+    fi
 else
     warn "Основной интерфейс не определён — NIC tuning пропущен"
+fi
+
+# net.core.default_qdisc действует только на НОВЫЕ qdisc: на уже поднятом интерфейсе до ребута
+# остаётся прежний (fq_codel/pfifo_fast), а отчёт показывает «default_qdisc = fq ✔». Меняем на
+# ходу — линк при этом не падает. Только qdisc, который повесило само ядро (handle «0:»):
+# заданный руками шейпер (cake с полосой, htb) имеет свой handle, и его не трогаем.
+# nic_root_qdisc <NIC> → «вид handle [вид дочерних через запятую]»
+nic_root_qdisc() {
+    tc qdisc show dev "$1" 2>/dev/null | awk '
+        $1 == "qdisc" && / root/       { k = $2; h = $3 }
+        $1 == "qdisc" && / parent [0-9a-f]*:/ && !s[$2]++ { c = c (c == "" ? "" : ",") $2 }
+        END { if (k != "") print k, h, c }'
+}
+if [[ -n "${NIC:-}" ]] && command -v tc >/dev/null 2>&1; then
+    read -r _qk _qh _qc <<<"$(nic_root_qdisc "$NIC")" || true
+    _qnow="$_qk"; [[ "$_qk" == mq ]] && _qnow="${_qc:-?}"
+    if [[ -z "$_qk" || "$_qk" == noqueue ]]; then
+        : # виртуальный интерфейс без очереди — менять нечего
+    elif [[ "$_qnow" == "$QDISC" ]]; then
+        ok "qdisc на $NIC: $_qk${_qc:+ ($_qc)}"
+    elif [[ "$_qh" != "0:" ]]; then
+        info "qdisc на $NIC: $_qk ($_qh) задан вручную — не трогаю (default_qdisc = $QDISC)"
+    else
+        # свой корень → удалить его: ядро само вешает дефолтные qdisc'и, уже с новым
+        # default_qdisc, — ровно то состояние, которое было бы после ребута
+        _qn="$QDISC"; [[ "$_qk" == mq ]] && _qn=mq
+        if tc qdisc replace dev "$NIC" root handle 1: "$_qn" 2>/dev/null; then tc qdisc del dev "$NIC" root 2>/dev/null || true; fi
+        read -r _qk _qh _qc <<<"$(nic_root_qdisc "$NIC")" || true
+        _qnow="$_qk"; [[ "$_qk" == mq ]] && _qnow="${_qc:-?}"
+        if [[ "$_qnow" == "$QDISC" ]]; then ok "qdisc на $NIC: $_qk${_qc:+ ($_qc)} — применён на ходу"
+        else warn "qdisc на $NIC сейчас ${_qnow:-?} — $QDISC встанет после ребута"; fi
+        unset _qn
+    fi
+    unset _qk _qh _qc _qnow
 fi
 
 # ─── 6b. MSS clamp к PMTU (opt-in, для routed/WireGuard-VPN) ──────────────────
@@ -1496,7 +1724,17 @@ LRC
         warn "все заданные пути уже покрыты чужими стансами — свою НЕ создаю: ротацию логов ноды держат они (см. выше, есть ли там maxsize); таймер ниже гоняет весь /etc/logrotate.conf, т.е. и их"
     fi
 
-    cat > /etc/systemd/system/na-logrotate.service <<'EOF'
+    # Один исполнитель на оба таймера. До v4.4 у нашего таймера был свой сервис с тем же
+    # `logrotate /etc/logrotate.conf`, что и у системного logrotate.service, — а logrotate
+    # берёт замок на state-файл и второй экземпляр выходит с ошибкой («state file … is already
+    # locked»). В полночь срабатывают оба таймера, и один из сервисов оставался failed (на
+    # флоте — системный logrotate.service). Теперь наш таймер запускает САМ системный сервис:
+    # одновременный запуск одного юнита systemd склеивает. Нет его (cron.daily, образ без
+    # юнитов) или замаскирован — свой сервис, как раньше.
+    LR_UNIT=logrotate.service
+    if ! systemctl cat "$LR_UNIT" >/dev/null 2>&1 || [[ "$(systemctl is-enabled "$LR_UNIT" 2>/dev/null || true)" == masked* ]]; then
+        LR_UNIT=na-logrotate.service
+        cat > /etc/systemd/system/na-logrotate.service <<'EOF'
 [Unit]
 Description=node-accelerator hourly log rotation
 Documentation=https://github.com/jestivald/node-accelerator
@@ -1506,10 +1744,15 @@ Nice=10
 IOSchedulingClass=idle
 ExecStart=/usr/sbin/logrotate /etc/logrotate.conf
 EOF
+    elif [[ -f /etc/systemd/system/na-logrotate.service ]]; then
+        rm -f /etc/systemd/system/na-logrotate.service
+        systemctl reset-failed na-logrotate.service >/dev/null 2>&1 || true
+    fi
     cat > /etc/systemd/system/na-logrotate.timer <<EOF
 [Unit]
 Description=node-accelerator log rotation timer
 [Timer]
+Unit=$LR_UNIT
 OnCalendar=$NA_LOG_INTERVAL
 # Ноды флота не должны просыпаться в одну и ту же секунду.
 RandomizedDelaySec=300
@@ -1518,9 +1761,13 @@ Persistent=true
 WantedBy=timers.target
 EOF
     systemctl daemon-reload
-    systemctl enable --now na-logrotate.timer >/dev/null 2>&1 \
-        && ok "na-logrotate.timer: прогон $NA_LOG_INTERVAL" \
+    # restart: `enable --now` активный таймер не перечитывает, и Unit= остался бы прежним
+    systemctl enable na-logrotate.timer >/dev/null 2>&1 || true
+    systemctl restart na-logrotate.timer >/dev/null 2>&1 \
+        && ok "na-logrotate.timer: прогон $NA_LOG_INTERVAL ($LR_UNIT)" \
         || warn "na-logrotate.timer не включился"
+    # след гонки прежних версий: failed держался бы до полуночи и светился в диагностике
+    systemctl reset-failed "$LR_UNIT" >/dev/null 2>&1 || true
 fi
 
 # ─── 9. THP off ──────────────────────────────────────────────────────────────
@@ -1584,7 +1831,11 @@ WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
     systemctl enable --now na-cpu-perf.service >/dev/null 2>&1 || true
-    ok "governor → performance"
+    # ✔ — по факту: на части VPS cpufreq виден, но governor задаёт гипервизор
+    _gov="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true)"
+    if [[ "$_gov" == performance ]]; then ok "governor → performance"
+    else warn "governor не переключился (сейчас: ${_gov:-?}) — systemctl status na-cpu-perf.service"; fi
+    unset _gov
 else
     info "cpufreq недоступен (обычная VPS) — пропуск"
 fi
@@ -1634,7 +1885,7 @@ save_conf "$CONF_DIR/optimize.conf" \
     ENABLE_XANMOD XANMOD_FLAVOR REMNAWAVE_SWAP_SIZE \
     DISABLE_TFO TCP_ECN_MODE ENABLE_MSS_CLAMP SETUP_NO_ZRAM CT_EST_TIMEOUT QDISC \
     ENABLE_LOGROTATE NA_LOG_PATHS NA_LOG_MAXSIZE NA_LOG_ROTATE NA_LOG_INTERVAL \
-    ENABLE_PSI NA_JOURNAL_MAX_USE NA_XPS NA_IPV6_FORWARD
+    ENABLE_PSI NA_JOURNAL_MAX_USE NA_XPS NA_TSO NA_IPV6_FORWARD
 
 title "ГОТОВО"
 ok "Оптимизатор применён."

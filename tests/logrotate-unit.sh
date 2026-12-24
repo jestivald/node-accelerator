@@ -64,6 +64,11 @@ STATE="$T/state"
 # ── Стабы ───────────────────────────────────────────────────────────────────────
 cat > "$T/bin/systemctl" <<'ST'
 #!/bin/sh
+echo "$*" >> "$REC/systemctl.argv"
+case "$*" in
+  "cat logrotate.service")        [ "${NA_TEST_NO_LR_UNIT:-0}" = 1 ] && exit 1 ;;
+  "is-enabled logrotate.service") [ "${NA_TEST_LR_MASKED:-0}" = 1 ] && { echo masked; exit 1; }; echo static ;;
+esac
 exit 0
 ST
 # Эмуляция «logrotate -d <conf>»: дедуп по РАСКРЫТЫМ файлам, как у настоящего.
@@ -121,8 +126,24 @@ expect "станса создана" test -f "$STANZA"
 expect "глоб nginx в стансе КАК ЗАДАН (не раскрыт по живым файлам)" grep -qF "$T/var/log/nginx/*.log" "$STANZA"
 expect "глоб remnanode в стансе" grep -qF "$T/var/log/remnanode/*.log" "$STANZA"
 expect_not "явных раскрытых путей в стансе нет" grep -qF "access.log" "$STANZA"
-expect "сервис-юнит записан" test -f "$T/systemd/na-logrotate.service"
 expect "таймер-юнит записан" test -f "$T/systemd/na-logrotate.timer"
+# v4.4: свой сервис с тем же logrotate.conf дрался с системным за замок state-файла
+expect "таймер запускает СИСТЕМНЫЙ logrotate.service" grep -qx 'Unit=logrotate.service' "$T/systemd/na-logrotate.timer"
+expect_not "второго исполнителя (na-logrotate.service) нет" test -e "$T/systemd/na-logrotate.service"
+expect "таймер перезапускается (иначе остался бы прежний Unit=)" grep -qx 'restart na-logrotate.timer' "$REC/systemctl.argv"
+
+echo "== апгрейд с ≤4.3 и системы без logrotate.service =="
+printf '[Service]\nExecStart=/usr/sbin/logrotate /etc/logrotate.conf\n' > "$T/systemd/na-logrotate.service"
+expect "секция отработала (rc=0)" run_section
+expect_not "старый na-logrotate.service снят" test -e "$T/systemd/na-logrotate.service"
+export NA_TEST_NO_LR_UNIT=1
+expect "нет системного юнита: rc=0" run_section
+expect "…свой сервис записан" grep -q 'ExecStart=/usr/sbin/logrotate' "$T/systemd/na-logrotate.service"
+expect "…и таймер ведёт на него" grep -qx 'Unit=na-logrotate.service' "$T/systemd/na-logrotate.timer"
+unset NA_TEST_NO_LR_UNIT; export NA_TEST_LR_MASKED=1
+expect "системный юнит замаскирован: rc=0" run_section
+expect "…тоже свой сервис" grep -qx 'Unit=na-logrotate.service' "$T/systemd/na-logrotate.timer"
+unset NA_TEST_LR_MASKED
 
 # ── Кейс 2: ре-ран на настроенной ноде (issue #24) ──────────────────────────────
 echo "== ре-ран (станса уже существует — #24) =="
