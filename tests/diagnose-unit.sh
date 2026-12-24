@@ -1751,6 +1751,14 @@ NA_TEST_CS_TABLE=1 diag44 --json > "$T/o37old.json" 2>/dev/null
 check "CS allowlist: старый cscli, остаётся сверка с парсером" 1 "$(jget "$T/o37old.json" whitelist_drift_crowdsec)"
 rm -rf "${T:?}/etc/crowdsec"
 
+echo "== 38. v4.4: мусор из одной утилиты не роняет весь документ =="
+for t in sysctl wc cat; do
+    [[ ! -f "$BIN/$t" ]] || cp "$BIN/$t" "$T/$t.44"
+    printf '#!/bin/sh\necho "a\\"b 010 -"\n' > "$BIN/$t"; chmod +x "$BIN/$t"
+    diag44 --fast --json > "$T/o38.json" 2>/dev/null
+    if [[ -f "$T/$t.44" ]]; then cp "$T/$t.44" "$BIN/$t"; else rm -f "${BIN:?}/$t"; fi
+    check "$t печатает мусор — документ валиден" true "$(jget "$T/o38.json" xanmod | tr 'TF' 'tf')"
+done
 
 fi
 

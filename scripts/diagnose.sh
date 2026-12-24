@@ -1008,7 +1008,8 @@ emit_json() {
     cc="$(val net.ipv4.tcp_congestion_control)"; qd="$(val net.core.default_qdisc)"
     ctmax="$(val net.netfilter.nf_conntrack_max)"; ctmax="${ctmax:-0}"
     ctcnt="$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)"
-    ctpct=0; [[ "${ctmax:-0}" -gt 0 ]] && ctpct=$(( ctcnt * 100 / ctmax ))
+    [[ "$ctmax" =~ ^[1-9][0-9]*$ ]] || ctmax=0; [[ "$ctcnt" =~ ^(0|[1-9][0-9]*)$ ]] || ctcnt=0
+    ctpct=0; (( ctmax > 0 )) && ctpct=$(( ctcnt * 100 / ctmax ))
     uln="$(ulimit -n 2>/dev/null || echo 0)"; [[ "$uln" =~ ^[0-9]+$ ]] || uln=0   # RLIMIT=infinity → "unlimited" сломал бы JSON-число
     minsnd="$(val net.ipv4.tcp_min_snd_mss)"; minsnd="${minsnd:-0}"
     mtuprobe="$(val net.ipv4.tcp_mtu_probing)"; mtuprobe="${mtuprobe:-0}"
@@ -1200,6 +1201,16 @@ emit_json() {
     psist="$(json_escape "$psist")"; certf="$(json_escape "$certf")"
     dnp="$(json_escape "$dnp")";     xmu="$(json_escape "$xmu")"
     csscope="$(json_escape "$csscope")"
+    # Последний рубеж: одно нечисло из сломанной утилиты делало невалидным ВЕСЬ документ, и мониторинг
+    # терял ноду целиком. Не число (или с ведущим нулём — JSON их не допускает) — «не измерено», −1.
+    local _v
+    for _v in steal rtxpct ctmax ctcnt ctpct uln minsnd mtuprobe collapsed ab4 ab6 susp bl4 bl6 fl4 fl6 \
+              sfa fwboot up load1 mempct wanrx wantx udperr rnrc rnse fsa bla certd dsp din logmax dklogmax lrt \
+              mcpi jsp psl wdc csd lrcn dsf dsnt D_UDPERR D_SNDROP D_SQZ D_LOVF DW stealb csl csc wdcs dng \
+              ps24 psh CERT_STALE tx24 dpkg_broken; do
+        [[ "${!_v:-}" =~ ^-?(0|[1-9][0-9]*)(\.[0-9]+)?$ ]] || printf -v "$_v" '%s' -1
+    done
+    [[ "$tso" == on || "$tso" == off ]] || tso=""
 
     printf '{'
     printf '"kernel":"%s","xanmod":%s,"virt":"%s","cpu_steal_pct":%s,"tcp_retrans_pct":%s,' "$kern" "$xanmod" "$virt" "$steal" "$rtxpct"
