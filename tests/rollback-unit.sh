@@ -133,14 +133,18 @@ install_all() {
     done
     for u in na-logrotate na-fleet-sync na-blocklist na-ctguard; do : > "$S/etc/systemd/system/$u.timer"; done
     for f in na-rps-setup na-zram-setup na-fw-status na-fw-top-talkers na-fw na-fleet-sync na-blocklist-update \
-             na-ctguard na-fw-safety-revert na-diagnose na-report; do : > "$S/usr/local/sbin/$f"; done
+             na-ctguard na-fw-safety-revert na-fw-safety-guard na-nic-setup na-diagnose na-report; do : > "$S/usr/local/sbin/$f"; done
     : > "$S/usr/local/lib/node-accelerator/na-report.sh"
     : > "$CONF/na_filter.nft"; : > "$CONF/na_mss.nft"; : > "$CONF/optimize.conf"; : > "$CONF/protect.conf"
     : > "$CONF/ctguard.conf"; : > "$CONF/fleet.env"
     for f in optimize.installed protect.installed sysctl.orig rps-orig.tsv thp.orig reserved-ports.na journald.persistent \
-             logrotate.ceded logrotate.owned na-fw-safety.pid safety-fired.last protect.lock fleet-sync.last blocklist.last; do
+             logrotate.ceded logrotate.owned na-fw-safety.pid safety-fired.last protect.lock fleet-sync.last blocklist.last \
+             safety.pending safety.confirmed fleet.nft fleet-names blocklist.nft; do
         : > "$STATE/$f"
     done
+    mkdir -p "$STATE/blocklist.d" "$S/etc/crowdsec/parsers/s02-enrich" "$S/etc/crowdsec/acquis.d"; : > "$STATE/blocklist.d/firehol.v4"
+    : > "$S/etc/crowdsec/parsers/s02-enrich/na-whitelist.yaml"; : > "$S/etc/crowdsec/acquis.d/na-sshd.yaml"
+    : > "$S/etc/default/grub.d/98-na-xanmod.cfg"; : > "$S/etc/default/grub.d/50-cloudimg-settings.cfg"
     printf 'nic=none\n' > "$STATE/optimize.installed"
     : > "$S/etc/fstab"
     printf '# stock\n* soft core 0\n# === node-accelerator ===\n* soft nofile 1048576\n# === /node-accelerator ===\n# tail\n' > "$S/etc/security/limits.conf"
@@ -165,9 +169,18 @@ gone "снято: logrotate.ceded (снимок чужих станс)" "$STATE/
 gone "снято: logrotate.owned"                       "$STATE/logrotate.owned"
 kept "protect.lock сохранён" "$STATE/protect.lock"
 kept "optimize.lock сохранён" "$STATE/optimize.lock"
-for f in na-fw-safety.pid safety-fired.last fleet-sync.last blocklist.last sysctl.orig rps-orig.tsv thp.orig; do
+for f in na-fw-safety.pid safety-fired.last fleet-sync.last blocklist.last sysctl.orig rps-orig.tsv thp.orig \
+         safety.pending safety.confirmed fleet.nft fleet-names blocklist.nft blocklist.d; do
     gone "снят маркер: $f" "$STATE/$f"
 done
+gone "снят сторож сейфти" "$S/usr/local/sbin/na-fw-safety-guard"
+gone "GRUB: «XanMod первым» снят" "$S/etc/default/grub.d/98-na-xanmod.cfg"
+kept "GRUB: чужой drop-in облачного образа на месте" "$S/etc/default/grub.d/50-cloudimg-settings.cfg"
+check "GRUB: меню пересобрано один раз" 1 "$(grep -c '^update-grub' "$T/calls")"
+# до v4.4 «CrowdSec оставлен работать» — но без источника журнала sshd и без whitelist: слепой и
+# способный забанить адрес самого админа
+kept "оставленному CrowdSec оставлен whitelist" "$S/etc/crowdsec/parsers/s02-enrich/na-whitelist.yaml"
+kept "оставленному CrowdSec оставлен журнал sshd" "$S/etc/crowdsec/acquis.d/na-sshd.yaml"
 kept "оставлен custom-blocklist.txt"       "$CONF/custom-blocklist.txt"
 kept "оставлен na_filter.d/local.nft"      "$CONF/na_filter.d/local.nft"
 kept "оставлен чужой logrotate nginx"      "$S/etc/logrotate.d/nginx"
@@ -326,6 +339,8 @@ check "purge: удалены обе таблицы из scope-файла" yes/ye
 gone "при purge наш scope-юнит снят" "$S/etc/systemd/system/na-crowdsec-scope.service"
 gone "при purge наш scope-файл снят" "$CONF/na-crowdsec-scope.nft"
 check "при purge bouncer не запускается заново" no "$(seen 'start crowdsec-firewall-bouncer')"
+gone "при purge снят наш whitelist CrowdSec" "$S/etc/crowdsec/parsers/s02-enrich/na-whitelist.yaml"
+gone "при purge снят наш источник журнала" "$S/etc/crowdsec/acquis.d/na-sshd.yaml"
 
 echo "== 10. сводный код частичного отката при ошибках nft и APT =="
 for table in na_filter na_ctguard na_mss; do

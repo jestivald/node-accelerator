@@ -238,6 +238,16 @@ check "default_iface: нода без IPv4 — по v6-маршруту" ens3 "$
 check "default_iface: IPv4 главнее" eth7 "$(NA_T_V4=eth7 run default_iface)"
 rm -f "$T/bin/ip"
 
+echo "== 9b. склейка auto-merge: a-b — один элемент (v4.4) =="
+cat > "$T/bin/nft" <<'NFTR'
+#!/bin/sh
+printf 'table inet na_filter {\n\tset s {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 198.51.100.4-198.51.100.6, 203.0.113.0/24,\n\t\t\t     2001:db8::4-2001:db8::8, 2001:db8:1::/48 }\n\t}\n}\n'
+NFTR
+chmod +x "$T/bin/nft"
+check "диапазон считается одним элементом, а не двумя концами" 4 "$(run 'nft_set_count inet na_filter s')"
+check "…и показан диапазоном" "198.51.100.4-198.51.100.6 2001:db8:1::/48 2001:db8::4-2001:db8::8 203.0.113.0/24" "$(run 'nft_set_elems inet na_filter s' | paste -sd' ' -)"
+rm -f "$T/bin/nft"
+
 NA_V="$(run 'echo "$NA_VERSION"')"
 echo "== 10. подтверждения: «д/Д» в любой локали, «нет» — не «да» (v4.3) =="
 # В C-локали `[[ $a =~ ^[yYдД] ]]` — набор байтов: «д» кладёт в него 0xD0, с которого

@@ -41,7 +41,7 @@ hasnt() { if grep -qF -- "$2" "$3"; then fail_ "$1 — лишнее «$2» в в
 SB="$T/sb"
 mkdir -p "$SB/bin" "$SB/state" "$SB/conf" "$SB/sbin" "$SB/scripts/lib"
 sed -e "s#/usr/local/sbin/#$SB/sbin/#g" "$REPO_ROOT/install.sh" > "$SB/install.sh"
-sed -e "s#/proc/sys/kernel/random/boot_id#$SB/boot_id#g" "$REPO_ROOT/scripts/lib/common.sh" > "$SB/scripts/lib/common.sh"
+sed -e "s#/proc/sys/kernel/random/boot_id#$SB/boot_id#g" -e "s#/usr/local/sbin/#$SB/sbin/#g" "$REPO_ROOT/scripts/lib/common.sh" > "$SB/scripts/lib/common.sh"
 cat >> "$SB/scripts/lib/common.sh" <<STUB
 require_root(){ :; }
 detect_os(){ OS_ID=debian; OS_VER=12; NAME="Debian GNU/Linux"; VERSION_ID=12; VERSION_CODENAME=bookworm; }
@@ -187,6 +187,12 @@ has "тюнинг: дата, версия маркера и что делать"
 has "та же загрузка, что при установке, — нужна перезагрузка" "нужна перезагрузка" "$T/o6b"
 has "защита работает, CrowdSec с областью" "strict · na_filter работает · CrowdSec (ssh)" "$T/o6b"
 has "взведённый сейфти-таймер виден" "сейфти-таймер взведён" "$T/o6b"
+has "…protect прежней версии: подсказка — systemctl stop" "подтвердить доступ: systemctl stop na-fw-safety.timer" "$T/o6b"
+cp "$SB/sbin/na-fw" "$T/na-fw.stub"
+printf '#!/bin/sh\ncase "$1" in\n    confirm) ;;\nesac\n' > "$SB/sbin/na-fw"
+STUB_ACTIVE="crowdsec crowdsec-firewall-bouncer na-fw-safety.timer" menu "$T/o6bc" 0
+has "…protect 4.4: подсказка — na-fw confirm" "подтвердить доступ: na-fw confirm" "$T/o6bc"
+cp "$T/na-fw.stub" "$SB/sbin/na-fw"
 STUB_ACTIVE=crowdsec menu "$T/o6cs" 0
 has "CrowdSec без bouncer: отдельное предупреждение" "bouncer CrowdSec не запущен — решения не применяются" "$T/o6cs"
 hasnt "CrowdSec без bouncer: нет положительного статуса" "CrowdSec (ssh)" "$T/o6cs"

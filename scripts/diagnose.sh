@@ -920,6 +920,11 @@ qdisc_live() {
             print (list ? list : root)
         }' <<<"$out"
 }
+# qdisc_foreign <интерфейс> — корневой планировщик поставлен явно (handle не 0:), а не ядром по
+# умолчанию: свой htb/cake оператора default_qdisc не касается, и «встанет после ребута» — неправда
+qdisc_foreign() {
+    tc qdisc show dev "$1" 2>/dev/null | awk '$1=="qdisc" && $4=="root" { h=$3 } END { exit !(h != "" && h != "0:") }'
+}
 nic_driver() {
     [[ -n "$1" ]] || return 0
     local out
@@ -946,14 +951,15 @@ kernel_events_24h() {
         !fast && line ~ /netdev watchdog|transmit queue .* timed out/ { tx++ }
         END {print oom+0, (fast ? -1 : tx+0)}'
 }
+# Прошивку грузят на старте, а журнал ядра с логом скана бывает в сотни мегабайт: читаем потоком
+# и только начало загрузки (awk выходит — journalctl получает SIGPIPE, это не ошибка).
 nic_firmware_missing() {
-    local out
-    out="$(_to 10 journalctl -q --no-pager -k -b 2>/dev/null)" || return 0
-    awk '
+    { _to 10 journalctl -q --no-pager -k -b 2>/dev/null || true; } | awk '
+        NR > 20000 { exit }
         tolower($0) ~ /firmware: failed to load|unable to load firmware|direct firmware load for .* failed/ &&
         match($0, /[[:alnum:]_.\/-]*(rtl_nic|bnx2x?|tg3|ice|qed)[\/_][[:alnum:]_.\/-]+/) {
             print substr($0,RSTART,RLENGTH)
-        }' <<<"$out" | sort -u
+        }' | sort -u
 }
 
 # После прерванного postinst пакет может числиться установленным, хотя настройка
@@ -1067,6 +1073,8 @@ emit_json() {
     # сейфти УЖЕ срабатывал (−1 = не срабатывал): значение ≥0 = таблица снята и
     # автозагрузка выключена, т.е. защиты СЕЙЧАС нет до повторного прогона protect
     sfa="$(mark_age safety-fired "$nowsec")" || sfa=-1
+    # файл есть, а метка битая: −1 читался бы как «не срабатывал»
+    [[ "$sfa" == -1 && -f "$STATE_DIR/safety-fired.last" ]] && sfa=0
     # переживут ли правила ребут (na-firewall.service в автозагрузке)
     fwboot=0
     systemctl is-enabled --quiet na-firewall.service 2>/dev/null && fwboot=1
@@ -1422,8 +1430,13 @@ AVAIL="$(val net.ipv4.tcp_available_congestion_control)"
 NIC="$(default_iface)"
 QD="$(val net.core.default_qdisc)"
 QD_LIVE="$(qdisc_live "$NIC")"
-if [[ -n "$QD_LIVE" && "$QD_LIVE" != "$QD" && -n "$QD" ]]; then
-    wrn "default_qdisc = $QD, а на $NIC сейчас $QD_LIVE — встанет после ребута или ре-рана optimize"
+# noqueue — у туннелей и интерфейсов контейнеров очереди нет вовсе, default_qdisc на них не действует
+if [[ -n "$QD_LIVE" && "$QD_LIVE" != "$QD" && "$QD_LIVE" != noqueue && -n "$QD" ]]; then
+    if qdisc_foreign "$NIC"; then
+        info "default_qdisc = $QD, а на $NIC — свой $QD_LIVE (поставлен вручную или другой программой): optimize его не меняет"
+    else
+        wrn "default_qdisc = $QD, а на $NIC сейчас $QD_LIVE — встанет после ребута или ре-рана optimize"
+    fi
 elif [[ "$QD" == fq || "$QD" == fq_codel || "$QD" == cake ]]; then
     pass "default_qdisc = $QD${QD_LIVE:+ (на $NIC сейчас $QD_LIVE)}"
 else
@@ -1984,7 +1997,7 @@ fi
 # Взведённый сейфти-таймер: protect в неинтерактиве оставляет na-fw-safety активным.
 # Если не снять — na_filter САМОУДАЛИТСЯ через SAFETY_DELAY. Ловим это громко.
 if safety_armed; then
-    bad "ВЗВЕДЁН сейфти-таймер na-fw-safety — na_filter СКОРО САМОУДАЛИТСЯ! Сними после проверки доступа: systemctl stop na-fw-safety.timer"
+    bad "ВЗВЕДЁН сейфти-таймер na-fw-safety — na_filter СКОРО САМОУДАЛИТСЯ! Подтверди после проверки доступа: $(na_confirm_cmd)"
 fi
 # Сейфти УЖЕ сработал: таблица снята И автозагрузка правил выключена (иначе локаут-руллсет
 # вернулся бы после ребута уже без подстраховки). Значит защиты сейчас нет — это не шум.
@@ -1992,7 +2005,8 @@ if [[ -f "$STATE_DIR/safety-fired.last" ]]; then
     if _sfd="$(mark_age safety-fired "$(date +%s)")"; then
         bad "СЕЙФТИ СРАБАТЫВАЛ $(( _sfd/60 )) мин назад: na_filter снята, автозагрузка выключена — защиты НЕТ. Проверь SSH_PORT/WHITELIST и прогони protect заново."
     else
-        info "время срабатывания сейфти: не измерено"
+        # когда именно — не разобрать, но сам файл уже говорит, что правила сняты
+        bad "СЕЙФТИ СРАБАТЫВАЛ (время: не измерено): na_filter снята, автозагрузка выключена — защиты НЕТ. Проверь SSH_PORT/WHITELIST и прогони protect заново."
     fi
 fi
 # Таблица есть, а автозагрузки нет → после ребута нода останется без правил.
@@ -2205,13 +2219,15 @@ fi
 # маркере. Смотрим и локальные фрагменты: имя набора cc4_* для них необязательно.
 NP_DET="$(detect_node_port || true)"
 if [[ -n "$NP_DET" ]]; then
-    if [[ -n "$NA_CHAIN" ]]; then
+    # только strict: в open правил на порт агента нет намеренно — все порты и так открыты
+    if [[ -n "$NA_CHAIN" && "$FW_POLICY_NOW" != drop ]]; then
+        info "node-agent порт(ы): $NP_DET (политика input — ${FW_POLICY_NOW:-не прочитана}, сверка с файрволом делается в strict)"
+    elif [[ -n "$NA_CHAIN" ]]; then
         NP_FW="$(mark_val node_port)"; NP_TCPP="$(mark_val tcp_ports)"
         NP_MISS=""; NP_MARK_MISS=""
         for _np in ${NP_DET//,/ }; do
             input_has_dport "$_np" || NP_MISS+="${NP_MISS:+,}$_np"
-            if [[ -f "$STATE_DIR/protect.installed" && "$FW_POLICY_NOW" == drop &&
-                  ",$NP_FW,$NP_TCPP," != *",$_np,"* ]]; then
+            if [[ -f "$STATE_DIR/protect.installed" && ",$NP_FW,$NP_TCPP," != *",$_np,"* ]]; then
                 NP_MARK_MISS+="${NP_MARK_MISS:+,}$_np"
             fi
         done

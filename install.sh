@@ -562,7 +562,7 @@ menu_status() {
             :
         elif systemctl is-active --quiet na-fw-safety.timer 2>/dev/null; then
             M_ST+=("WARN||сейфти-таймер взведён — na_filter снимется сама")
-            M_ST+=("||подтвердить доступ: systemctl stop na-fw-safety.timer")
+            M_ST+=("||подтвердить доступ: $(na_confirm_cmd)")
         elif safety_pid="$(na_safety_pid "$STATE_DIR/na-fw-safety.pid")"; then
             M_ST+=("WARN||сейфти-таймер взведён — na_filter снимется сама")
             M_ST+=("||подтвердить доступ: kill $safety_pid")

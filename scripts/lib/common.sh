@@ -151,19 +151,19 @@ na_int_file() {
 # списки, и «строка = адрес» не выполняется вовсе (issue #32/#36). Понимает v4, v6 и
 # интервалы (CIDR). Регэксп v6 требует ≥2 двоеточий — иначе матчились бы «1d»/«608ms»
 # из timeout/expires (hex-буквы).
+# Соседние адреса auto-merge склеивает, и склейку, не выровненную в сеть, nft печатает как a-b:
+# это ОДИН элемент (до v4.4 считались оба конца, а середина не была видна вовсе).
 nft_set_count() {
     local n
-    n="$(nft list set "$1" "$2" "$3" 2>/dev/null | sed -n '/elements = {/,/^[[:space:]]*}/p' \
-         | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]+)?|[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}(/[0-9]+)?' \
-         | sort -u | wc -l | tr -d ' ')"
+    n="$(nft_set_elems "$1" "$2" "$3" | wc -l | tr -d ' ')"
     echo "${n:-0}"
 }
 # nft_set_elems <family> <table> <set> — сами адреса (по одному на строку), тем же срезом:
 # оператору важно не «сколько», а «кто».
 nft_set_elems() {
+    local v4='([0-9]{1,3}\.){3}[0-9]{1,3}' v6='[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}'
     nft list set "$1" "$2" "$3" 2>/dev/null | sed -n '/elements = {/,/^[[:space:]]*}/p' \
-      | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]+)?|[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}(/[0-9]+)?' \
-      | sort -u
+      | grep -oE "$v4(/[0-9]+|-$v4)?|$v6(/[0-9]+|-$v6)?" | sort -u
 }
 
 # ip4_ok / ip6_ok <адрес[/префикс]> — настоящий адрес, а не «похоже на адрес». Регэкспа из
@@ -576,6 +576,13 @@ na_safety_pid() {
     [[ "$p" =~ ^[1-9][0-9]*$ ]] && kill -0 "$p" 2>/dev/null || return 1
     [[ "$(ps -o args= -p "$p" 2>/dev/null || true)" == *na-fw-safety-revert* ]] || return 1
     echo "$p"
+}
+
+# na_confirm_cmd — чем подтвердить доступ на ЭТОЙ ноде: `na-fw confirm` есть с v4.4, а диагностика
+# и меню бывают новее поставленного protect.
+na_confirm_cmd() {
+    if grep -q '^    confirm)' /usr/local/sbin/na-fw 2>/dev/null; then echo "na-fw confirm"
+    else echo "systemctl stop na-fw-safety.timer"; fi
 }
 
 # na_lock <optimize|protect> — один исполнитель на модуль: protect, na-fw и rollback меняют одни

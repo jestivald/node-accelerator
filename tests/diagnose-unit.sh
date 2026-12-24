@@ -1424,12 +1424,13 @@ printf '999999999999999\n' > "$STATE/fleet-sync.last"
 : > "$STATE/blocklist.last"
 printf 'boot_id=boot-current\nepoch=999999999999999999999\n' > "$STATE/diag-counters.last"
 diag44 --fast --json > "$T/o31bad.json" 2>/dev/null
-check "пустая, будущая и переполненная метки: JSON -1" "-1 -1 -1 -1" \
+# у сейфти сам файл — уже факт: −1 читался бы мониторингом как «не срабатывал»
+check "пустая, будущая и переполненная метки: JSON -1 (сейфти — 0: файл есть)" "0 -1 -1 -1" \
     "$(jget "$T/o31bad.json" safety_fired_age_s) $(jget "$T/o31bad.json" fleet_sync_age_s) $(jget "$T/o31bad.json" blocklist_age_s) $(jget "$T/o31bad.json" delta_window_s)"
 set_fixture na_fleet_v4 ''
 set_fixture blocklist_v4 ''
 diag44 > "$T/o31bad.txt" 2>/dev/null
-grep_ok "битая метка сейфти в тексте: не измерено" "время срабатывания сейфти: не измерено" "$T/o31bad.txt"
+grep_ok "битая метка сейфти: время не измерено, но ✘ остаётся" "✘  СЕЙФТИ СРАБАТЫВАЛ (время: не измерено)" "$T/o31bad.txt"
 grep_ok "будущая метка fleet-sync в тексте: не измерено" "последний fleet-sync: не измерено" "$T/o31bad.txt"
 grep_ok "пустая метка блоклистов в тексте: не измерено" "последнее обновление блоклистов: не измерено" "$T/o31bad.txt"
 rm -f "$STATE/"{safety-fired,fleet-sync,blocklist}.last "$NFTD/"set-{na_fleet_v4,blocklist_v4}
@@ -1473,6 +1474,11 @@ grep_ok "node-agent: маркер верен, живого dport нет → ✘"
 awk '{print} /iif "lo"/ {print "\t\ttcp dport { 443, 2220-2224 } accept"}' "$T/chain.44" > "$NFTD/chain-input"
 diag44 > "$T/o33operator.txt" 2>/dev/null
 grep_ok "node-agent: учитывается dport из фрагмента оператора" "✔  node-agent порт(ы) 2222 согласованы с живой цепочкой" "$T/o33operator.txt"
+# FW_MODE=open: правил на порт агента нет намеренно — порты и так открыты, ✘ здесь ложный
+sed 's/policy drop/policy accept/' "$T/chain.44" > "$NFTD/chain-input"
+diag44 > "$T/o33open.txt" 2>/dev/null
+grep_not "node-agent при policy accept — не ✘" "node-agent слушает" "$T/o33open.txt"
+grep_ok "…а справка, что сверка — только в strict" "node-agent порт(ы): 2222 (политика input — accept" "$T/o33open.txt"
 cp "$T/chain.44" "$NFTD/chain-input"
 if [[ -f "$T/listen.44" ]]; then cp "$T/listen.44" "$SSD/listen-tp"; else rm -f "$SSD/listen-tp"; fi
 
@@ -1576,6 +1582,10 @@ esac
 ETH
 cat > "$BIN/tc" <<'TC'
 #!/bin/sh
+case "$*:${NA_TEST_QDROOT:-}" in
+    "qdisc show dev eth0:htb") echo 'qdisc htb 1: root refcnt 3 r2q 10 default 0x30 direct_packets_stat 0'; exit 0 ;;
+    "qdisc show dev eth0:noqueue") echo 'qdisc noqueue 0: root refcnt 2'; exit 0 ;;
+esac
 case "$*" in
     "qdisc show dev eth0")
         printf 'qdisc mq 0: root\nqdisc %s 0: parent :1 limit 1000p\nqdisc %s 0: parent :2 limit 1000p\nqdisc ingress ffff: parent ffff:fff1\n' "${NA_TEST_QD:-fq_codel}" "${NA_TEST_QD:-fq_codel}" ;;
@@ -1619,6 +1629,12 @@ grep_ok "qdisc: живой не совпал с default" "default_qdisc = fq, а
 grep_ok "dpkg: предупреждение содержит имена и команду" "▲  пакеты в сломанном состоянии: crowdsec-firewall-bouncer-nftables example:amd64 — TERM=xterm dpkg --configure -a" "$T/o36.txt"
 grep_ok "fs.file-max: максимальный signed-64 sysctl проходит" "✔  fs.file-max = 9223372036854775807" "$T/o36.txt"
 NA_TEST_QD=fq NA_TEST_FILEMAX=18446744073709551615 diag44 > "$T/o36same.txt" 2>/dev/null
+# свой htb оператора и очередь-пустышка туннеля — не «встанет после ребута»
+NA_TEST_QDROOT=htb diag44 > "$T/o36htb.txt" 2>/dev/null
+grep_not "qdisc: свой htb оператора — не ▲" "встанет после ребута" "$T/o36htb.txt"
+grep_ok "…а справка: optimize его не меняет" "свой htb (поставлен вручную" "$T/o36htb.txt"
+NA_TEST_QDROOT=noqueue diag44 > "$T/o36nq.txt" 2>/dev/null
+grep_not "qdisc: noqueue (туннель, контейнер) — не ▲" "встанет после ребута" "$T/o36nq.txt"
 grep_ok "qdisc: совпадение подтверждено на устройстве" "✔  default_qdisc = fq (на eth0 сейчас fq)" "$T/o36same.txt"
 grep_ok "fs.file-max: unsigned-64 не переполняет сравнение" "✔  fs.file-max = 18446744073709551615" "$T/o36same.txt"
 printf 'FIN-WAIT-1 0 0 10.0.0.5:443 192.0.2.9:50000\n\t cubic mss:120\n' > "$SSD/other-mss"

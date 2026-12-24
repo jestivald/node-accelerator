@@ -276,6 +276,14 @@ rollback_optimize() {
     fi
     rm -f "$nic_snap" "$STATE_DIR/governor.orig"
 
+    # «XanMod первым» — наш drop-in: без него первым в меню снова ядро со старшим номером. Меню
+    # пересобираем один раз: если ниже снимается ещё и psi, это сделает он.
+    if [[ -f /etc/default/grub.d/98-na-xanmod.cfg ]]; then
+        rm -f /etc/default/grub.d/98-na-xanmod.cfg
+        [[ -f /etc/default/grub.d/99-na-psi.cfg ]] || update-grub >/dev/null 2>&1 || warn "Не удалось обновить GRUB после снятия 98-na-xanmod.cfg"
+        rt+="порядок ядер в GRUB — снова по номеру версии; "
+    fi
+
     # psi=1 в GRUB_CMDLINE_LINUX_DEFAULT принадлежит нам только по старой метке.
     # Замена подстроки ломала соседний параметр вроде other=psi=1.
     if [[ -f /etc/default/grub.d/99-na-psi.cfg ]]; then
@@ -307,12 +315,13 @@ rollback_optimize() {
 
 rollback_protect() {
     title "Откат: 🛡 protect"
-    systemctl stop na-fw-safety.timer 2>/dev/null || true
+    systemctl stop na-fw-safety.timer na-fw-safety-guard.service 2>/dev/null || true
+    systemctl reset-failed na-fw-safety.service na-fw-safety-guard.service 2>/dev/null || true
     local safety_pid
     if safety_pid="$(na_safety_pid "$STATE_DIR/na-fw-safety.pid")"; then
         kill "$safety_pid" 2>/dev/null || true
     fi
-    rm -f "$STATE_DIR/na-fw-safety.pid" "$STATE_DIR/na-fw-safety.log"
+    rm -f "$STATE_DIR/na-fw-safety.pid" "$STATE_DIR/na-fw-safety.log" "$STATE_DIR/safety.pending" "$STATE_DIR/safety.confirmed"
 
     # v3.0 модули: fleet-sync / blocklists / ctguard — снимаем таймеры/сервисы
     # Таймер — ПЕРВЫМ: снятый раньше сервис он успевает запустить заново (OnUnitActiveSec),
@@ -334,7 +343,7 @@ rollback_protect() {
     rm -f "$CONF_DIR/na_filter.nft" "$CONF_DIR/na_filter.nft.rejected" "$CONF_DIR"/.na_filter.nft.*
     rm -f /usr/local/sbin/na-fw-status /usr/local/sbin/na-fw-top-talkers /usr/local/sbin/na-fw \
           /usr/local/sbin/na-fleet-sync /usr/local/sbin/na-blocklist-update /usr/local/sbin/na-ctguard \
-          /usr/local/sbin/na-fw-safety-revert
+          /usr/local/sbin/na-fw-safety-revert /usr/local/sbin/na-fw-safety-guard
     rm -f "$STATE_DIR"/.bans.* 2>/dev/null || true
     [[ -d "$CONF_DIR/na_filter.d" ]] && info "оставлен $CONF_DIR/na_filter.d (локальные правила оператора)"
     # SYNPROXY: свой sysctl снимаем и возвращаем дефолт ядра
@@ -382,7 +391,9 @@ rollback_protect() {
     rm -f /etc/modules-load.d/na-synproxy.conf "$STATE_DIR/.synproxy-degraded"
     # конфиги: persisted protect.conf, ctguard.conf, токен панели fleet.env (custom-blocklist.txt — данные оператора, оставляем)
     rm -f "$STATE_DIR/protect.installed" "$CONF_DIR/protect.conf" "$CONF_DIR/ctguard.conf" "$CONF_DIR/fleet.env"
-    rm -f "$STATE_DIR/fleet-sync.last" "$STATE_DIR/blocklist.last"
+    rm -f "$STATE_DIR/fleet-sync.last" "$STATE_DIR/fleet.nft" "$STATE_DIR/fleet-names" \
+          "$STATE_DIR/blocklist.last" "$STATE_DIR/blocklist.nft"
+    rm -rf "${STATE_DIR:?}/blocklist.d"
     [[ -f "$CONF_DIR/custom-blocklist.txt" ]] && info "оставлен $CONF_DIR/custom-blocklist.txt (данные оператора)"
     if (( tables_removed )); then ok "na_filter/na_ctguard удалены, сервисы и таймеры сняты"; fi
 
@@ -403,9 +414,10 @@ rollback_protect() {
             ok "CrowdSec удалён"
         fi
     else
-        info "CrowdSec оставлен работать (NA_PURGE_CROWDSEC=1 чтобы удалить)."
-        rm -f /etc/crowdsec/parsers/s02-enrich/na-whitelist.yaml /etc/crowdsec/acquis.d/na-sshd.yaml 2>/dev/null || true
-        systemctl reload crowdsec >/dev/null 2>&1 || true
+        # Остаётся — значит, с тем, без чего он бесполезен или опасен. До v4.4 откат забирал его
+        # источник журнала sshd (на Debian 12+ без rsyslog другого нет — CrowdSec «работал» вслепую) и
+        # whitelist, после чего мог забанить адрес самого админа.
+        info "CrowdSec оставлен работать вместе со своим whitelist (na-whitelist.yaml, allowlist node-accelerator) и чтением журнала sshd (NA_PURGE_CROWDSEC=1 — удалить всё)."
     fi
 }
 

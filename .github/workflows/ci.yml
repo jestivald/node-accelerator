@@ -17,7 +17,7 @@ jobs:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Install minisign
         run: sudo apt-get update -qq && sudo apt-get install -y -qq minisign
       - name: Проверка версии и подписей релиза
@@ -28,8 +28,8 @@ jobs:
     if: github.ref_type != 'tag'
     runs-on: ubuntu-latest
     steps:
-      # SHA-пин: плавающий тег v4 может быть перенесён на другой коммит
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      # SHA-пин: плавающий тег v7 может быть перенесён на другой коммит
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Install shellcheck
         run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
       - name: Gate (severity=error — блокирует merge)
@@ -45,6 +45,10 @@ jobs:
         # Секреты не в argv, уходят через -H @file, URL в логе без userinfo,
         # редиректы при токене заблокированы, fail-safe last-known-good работает.
         run: bash tests/fleet-sync-unit.sh
+      - name: blocklist unit (ИСПОЛНЯЕТ сгенерированный хелпер против стабов)
+        # v4.4: недоступный фид не вычищает свои записи, вложенные сети схлопнуты (nft 0.9.x
+        # отвергал весь список), v4 и v6 независимы, опечатка /0 не блокирует интернет.
+        run: bash tests/blocklist-unit.sh
       - name: ctguard unit (ИСПОЛНЯЕТ сгенерированный хелпер против стабов)
         # Свой адрес и приватные диапазоны не попадают в кандидаты на эвикт, а
         # v4-mapped пиры (`[::ffff:…]` от ss) находятся в live-lookup: обе ошибки
@@ -141,8 +145,8 @@ jobs:
     if: github.ref_type != 'tag'
     runs-on: ubuntu-latest
     steps:
-      # SHA-пин: плавающий тег v4 может быть перенесён на другой коммит
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      # SHA-пин: плавающий тег v7 может быть перенесён на другой коммит
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Install nftables
         run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables iproute2 python3
       - name: real nft in netns (timeout у наборов, fail-open на полном наборе, rate-limit)
@@ -158,8 +162,8 @@ jobs:
     if: github.ref_type != 'tag'
     runs-on: ubuntu-latest
     steps:
-      # SHA-пин: плавающий тег v4 может быть перенесён на другой коммит
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      # SHA-пин: плавающий тег v7 может быть перенесён на другой коммит
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Install CrowdSec + nftables bouncer (packagecloud any/any, ключ — в keyring)
         run: |
           curl -fsSL https://packagecloud.io/crowdsec/crowdsec/gpgkey | sudo gpg --dearmor -o /usr/share/keyrings/crowdsec.gpg
@@ -213,8 +217,8 @@ jobs:
     steps:
       - name: Install git (нужен checkout) + базовые сертификаты
         run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates
-      # SHA-пин: плавающий тег v4 может быть перенесён на другой коммит
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      # SHA-пин: плавающий тег v7 может быть перенесён на другой коммит
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Prep container + runtime-зависимости
         run: |
           # Запрещаем запуск сервисов из postinst (в контейнере нет systemd как PID1)
