@@ -810,7 +810,7 @@ for try in 1 2 3; do
     /usr/sbin/nft delete table inet na_filter 2>/dev/null
     systemctl disable na-firewall.service >/dev/null 2>&1
     left=""
-    /usr/sbin/nft list tables 2>/dev/null | grep -q 'inet na_filter$' && left="таблица na_filter"
+    [ "$(/usr/sbin/nft list tables 2>/dev/null | grep -c 'inet na_filter$')" = 0 ] || left="таблица na_filter"
     [ "$(systemctl is-enabled na-firewall.service 2>/dev/null)" != enabled ] || left="${left:+$left, }автозагрузка правил"
     [ -n "$left" ] || break
     sleep 1

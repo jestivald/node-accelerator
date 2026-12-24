@@ -862,8 +862,8 @@ grep_not "текст: про QUIC/Hysteria2 без UDP-слушателя ни �
 grep_ok  "текст: softnet-дропы за окно — ▲"            "softnet: +4 пакетов отброшено" "$T/o11b.txt"
 grep_ok  "текст: ListenOverflows за окно — ▲"          "ListenOverflows +7" "$T/o11b.txt"
 # окно <30 с: дельты нет, а старый снимок НЕ затирается (копим окно — частый опрос)
-mk_snap boot-current 10 5040 100600 0 0 0
-env TERM=dumb "$WBASH" "$DIAG" --json > "$T/o11c.json" 2>/dev/null || true
+mk_snap boot-current 0 5040 100600 0 0 0   # --fast и свежий снимок: на загруженной машине полный отчёт сам шёл дольше 20 с
+env TERM=dumb "$WBASH" "$DIAG" --fast --json > "$T/o11c.json" 2>/dev/null || true
 check "json: окно <30 с → delta_window_s=-1" -1 "$(jget "$T/o11c.json" delta_window_s)"
 check "окно <30 с → старый снимок сохранён" "udp_err=5040" "$(grep '^udp_err=' "$STATE/diag-counters.last")"
 # другая загрузка: дельт нет, снимок переписан
