@@ -373,7 +373,10 @@ initrd_ok() {
     [[ -s "/boot/initrd.img-$1" ]] || return 1
     command -v lsinitramfs >/dev/null 2>&1 || return 0
     # первый архив в initrd — микрокод процессора: файл из него одного читается без ошибок, а /init в нём нет
-    timeout 60 lsinitramfs "/boot/initrd.img-$1" 2>/dev/null | awk '$0 ~ /^(\.?\/)?init$/ { f = 1 } END { exit !f }'
+    # Код lsinitramfs — отдельно: у обрезанного архива /init в списке бывает, а читается он не до конца.
+    local list
+    list="$(timeout 60 lsinitramfs "/boot/initrd.img-$1" 2>/dev/null)" || return 1
+    awk '$0 ~ /^(\.?\/)?init$/ { f = 1 } END { exit !f }' <<<"$list"
 }
 
 backup_dir() {

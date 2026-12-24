@@ -93,7 +93,7 @@ done
 # lsinitramfs: содержимое TRUNC — обрезанный архив, UCODE — один микрокод без /init
 cat > "$BIN/lsinitramfs" <<'LSI'
 #!/bin/sh
-grep -q TRUNC "$1" && exit 1
+grep -q TRUNC "$1" && { echo init; exit 1; }   # /init в начале архива виден, а дальше он оборван
 grep -q UCODE "$1" && { echo kernel/x86/microcode/GenuineIntel.bin; exit 0; }
 printf 'bin\ninit\nlib/modules\n'
 LSI
