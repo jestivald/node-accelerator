@@ -1930,6 +1930,8 @@ lost_rules() {
     awk '
         # DHCP генератор ставит, только если нашёл внешний интерфейс, — без него это не ручные правила
         BEGIN { k = split("порт 67|порт 68|порт 546|порт 547|адрес fe80::/10", a, "|"); for (i = 1; i <= k; i++) base[a[i]] = 1 }
+        # без /etc/protocols (образ без netbase) старый nft печатает номер протокола вместо имени
+        BEGIN { proto[1] = "icmp"; proto[6] = "tcp"; proto[17] = "udp"; proto[58] = "ipv6-icmp" }
         # refs: на что ссылается строка — в T[1..n]; комментарии и префиксы лога — не ссылки
         function refs(s, T,  n, l, m, a, i, k) {
             n = 0; gsub(/(comment|prefix) "[^"]*"/, "", s); sub(/#.*$/, "", s)
@@ -1942,7 +1944,7 @@ lost_rules() {
             while (match(l, /(ip protocol|ip6 nexthdr|meta l4proto) (\{[^}]*\}|[a-z0-9-]+)/)) {
                 m = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH)
                 sub(/^(ip protocol|ip6 nexthdr|meta l4proto) /, "", m); gsub(/[{},]/, " ", m)
-                k = split(m, a, " "); for (i = 1; i <= k; i++) T[++n] = "протокол " a[i]
+                k = split(m, a, " "); for (i = 1; i <= k; i++) T[++n] = "протокол " (a[i] in proto ? proto[a[i]] : a[i])
             }
             l = s
             if (l ~ /(accept|return|jump|goto)/) while (match(l, /[io]if(name)? (\{[^}]*\}|"[^"]*"|[A-Za-z0-9_.*-]+)/)) {
@@ -1981,7 +1983,14 @@ lost_rules() {
             if (bare !~ /(^|[ \t}])(accept|drop|reject|return|masquerade|notrack|queue|(jump|goto|dnat|snat|redirect)( .*)?|(mark|dscp|size) set .*|vmap .*|flow (add|offload) .*)[ \t;]*$/) next
             # одно правило из файла и из живой таблицы — один раз; похожие, но разные (ct state) — оба
             n = refs(bare, T); lost = 0; id = chain "|" bare; gsub(/[ \t]+/, " ", id); sub(/ counter /, " ", id); sub(/[ ;]+$/, "", id)
-            for (i = 1; i <= n; i++) { if (!(T[i] in base) && !(T[i] ~ /^@/ && (substr(T[i], 2) in known || ours(substr(T[i], 2))))) lost = 1 }
+            # Настройку выключили — и ссылок её правил в новом файле нет: порты отражателей (UDP_PORTS=none,
+            # UDP_AMP_DROP=0), «весь tcp/udp» режима open (возврат в strict). Лишний порт или адрес в них — ручной
+            amp = bare ~ /^udp sport .* counter name "?c_udp_amp"? drop$/; lim = bare ~ /(meter |@)o(cc|syn|udp)[46] /
+            for (i = 1; i <= n; i++) {
+                if (amp && T[i] ~ /^порт (17|19|53|123|389|1900|11211)$/) continue
+                if (lim && T[i] ~ /^протокол (tcp|udp)$/) continue
+                if (!(T[i] in base) && !(T[i] ~ /^@/ && (substr(T[i], 2) in known || ours(substr(T[i], 2))))) lost = 1
+            }
             if (lost && !seen[id]++) print (chain == "" ? "?" : chain) "\t" line
         }
     ' "$@" old=1 "$prev"

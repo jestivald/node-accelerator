@@ -238,6 +238,10 @@ jobs:
         # v4.4: удаление сети из whitelist на nft 1.0.2–1.0.6 стирало и отдельные адреса внутри неё,
         # а nft 0.9.3 отвергал каждое обновление блок-листов после первого — заглушка nft этого не видит.
         run: bash tests/lists-nft.sh
+      - name: выключенная настройка уходит без остановки (nft этой ОС)
+        # v4.4 принимала за ручные свои же правила: open → strict и UDP_PORTS=none кончались кодом 4 (#51).
+        # Как nft печатает живую таблицу, зависит от версии — заглушка этого не видит.
+        run: bash tests/toggle-nft.sh
       - name: protect.sh DRY_RUN (дефолты — генерация + nft -c)
         run: DRY_RUN=1 REMNAWAVE_NONINTERACTIVE=1 bash scripts/protect.sh
       - name: protect.sh DRY_RUN (full-feature — blocklists/fleet/whitelist-only/ban-once → nft -c)
@@ -378,4 +382,5 @@ jobs:
           test ! -e /usr/local/sbin/na-report   || { echo "na-report не снят rollback'ом"; exit 1; }
           echo "ok: rollback убрал CLI"
       - name: XanMod репозиторий+ключ+кандидат резолвятся (без установки ядра)
-        run: XANMOD_PROBE=1 ENABLE_XANMOD=1 bash scripts/optimize.sh
+        # Отказ чужого сервера отдельному раннеру — предупреждение, пропавший suite или пакет — провал
+        run: bash tests/xanmod-probe.sh
