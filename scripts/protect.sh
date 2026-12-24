@@ -650,6 +650,18 @@ _cs_to_all() {   # bouncer снова сам ставит правила (на �
     nft delete table ip6 "$t6" 2>/dev/null || true
     systemctl start crowdsec-firewall-bouncer >/dev/null 2>&1 || true
 }
+# Коллекции уже стоят — в сеть не ходим: `install` сперва обновляет индекс Hub, а он отвечает не отовсюду, и
+# ре-ран молча ждал его две минуты. Не поставились — говорим: без них CrowdSec не видит перебор паролей SSH.
+cs_collections() {
+    local c have missing=()
+    have="$(timeout 10 cscli collections list -o raw 2>/dev/null | cut -d, -f1 || true)"
+    for c in crowdsecurity/sshd crowdsecurity/linux; do
+        grep -qxF "$c" <<<"$have" || missing+=("$c")
+    done
+    (( ${#missing[@]} )) || return 0
+    timeout 90 cscli collections install "${missing[@]}" >/dev/null 2>&1 \
+        || warn "CrowdSec: коллекции не поставились (${missing[*]}) — Hub не ответил? Повторить: cscli hub update && cscli collections install ${missing[*]}"
+}
 crowdsec_scope_apply() {
     local want="$CROWDSEC_SCOPE" t4 t6 s4 s6 wl4 wl6 legacy=crowdsec-nft-scope.service was_ssh=0
     if [[ -f "$CS_SCOPE_UNIT" ]] || systemctl is-enabled --quiet "$legacy" 2>/dev/null; then was_ssh=1; fi
@@ -1035,7 +1047,7 @@ if [[ "$ENABLE_CROWDSEC" == "1" && "$DRY_RUN" != "1" ]]; then
     if command -v cscli >/dev/null 2>&1; then
         systemctl enable --now crowdsec >/dev/null 2>&1 || true
         sleep 2
-        cscli collections install crowdsecurity/sshd crowdsecurity/linux >/dev/null 2>&1 || true
+        cs_collections
 
         # whitelist админа/панели в самом CrowdSec — чтобы IPS их не банил.
         # Ключи ip:/cidr: пишем ТОЛЬКО при наличии записей (пустые ключи валят парсер).

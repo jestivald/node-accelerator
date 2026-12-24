@@ -420,6 +420,11 @@ na_dpkg_repair() { DEBIAN_FRONTEND=noninteractive TERM="$(na_pkg_term)" dpkg --c
 # узнаёт удерживаемый пакет (`apt-mark hold` → «hi»): смотрим фактическое состояние.
 pkg_ok() { [[ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || true)" == installed ]]; }
 apt_install() {
+    # Всё стоит — в сеть не ходим: если хоть один репозиторий ноды не отвечает, `apt-get update` ждёт его по две
+    # минуты, и так на каждом ре-ране. Заодно ре-ран не обновляет пакеты, о которых его не просили.
+    local p all=1
+    for p in "$@"; do pkg_ok "$p" || { all=0; break; }; done
+    [[ "$all" == 0 ]] || return 0
     na_apt update -qq 2>/dev/null || true
     if ! na_apt install -y -qq --no-install-recommends "$@" >/dev/null 2>&1; then
         # Прерванный прошлый прогон / битый dpkg — частый кейс на чужих нодах:

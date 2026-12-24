@@ -411,6 +411,8 @@ echo "\$*" >> "$CS/cscli.log"
 case "\$*" in
     "allowlists create"*) exit 1 ;;   # уже есть
     "allowlists inspect"*) printf 'expiration,comment,value\n,,198.51.100.0/29\n,,192.0.2.200\n' ;;
+    "collections list"*) printf 'name,status,version,description\n'; for c in \${NA_TEST_COLL:-}; do echo "\$c,enabled,0.4,x"; done ;;
+    "collections install"*) exit "\${NA_TEST_COLL_RC:-0}" ;;
 esac
 exit 0
 CSCLI
@@ -429,6 +431,22 @@ cs_allowlist_sync" 2>&1
           "$rc|$(grep -oE '(add|remove) node-accelerator .*' "$CS/cscli.log" | sort | paste -sd';' -)"
     rc=0; OUT="$(NA_TEST_CS_OLD=1 al_run)" || rc=$?
     check "allowlist: старый CrowdSec без этой команды — тихо пропускаем" "0|0" "$rc|$(grep -c 'allowlists add' "$CS/cscli.log")"
+
+    # коллекции: установка обновляет индекс Hub из сети — на ре-ране это две минуты ожидания, если Hub не отвечает
+    co_run() {
+        : > "$CS/cscli.log"
+        PATH="$CS/bin:$PATH" "$WBASH" -c "set -euo pipefail
+. '$REPO_ROOT/scripts/lib/common.sh'
+CONF_DIR='$CS/conf'; BACKUP='$CS/backup'; CROWDSEC_SCOPE=ssh; WL4=''; WL6=''
+. '$CS/scope.sh'
+cs_collections" 2>&1
+    }
+    rc=0; OUT="$(NA_TEST_COLL='crowdsecurity/linux crowdsecurity/sshd' co_run)" || rc=$?
+    check "коллекции стоят — в сеть не ходим" "0|0" "$rc|$(grep -c 'collections install' "$CS/cscli.log")"
+    rc=0; OUT="$(NA_TEST_COLL='crowdsecurity/linux crowdsecurity/sshd-extra' co_run)" || rc=$?
+    check "коллекции: ставим только недостающую" "0|collections install crowdsecurity/sshd" "$rc|$(grep 'collections install' "$CS/cscli.log")"
+    rc=0; OUT="$(NA_TEST_COLL_RC=1 co_run)" || rc=$?
+    check "коллекции не поставились — прогон идёт дальше, но об этом сказано" "0|1" "$rc|$(grep -c 'коллекции не поставились (crowdsecurity/sshd crowdsecurity/linux)' <<<"$OUT")"
 
     sed -i.bak '/set-only/d' "$CS/bouncer.yaml"; rm -f "$CS/bouncer.yaml.bak"
     OUT="$(cs_run ssh)"

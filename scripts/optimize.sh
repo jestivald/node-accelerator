@@ -175,6 +175,8 @@ xanmod_import_key() {
 
 # Готовим репозиторий XanMod (ключ + sources.list + apt update). Идемпотентно;
 # вызывается и при установке, и для уже стоящего ядра (чтобы не заморозить обновления).
+# setup_xanmod_repo own — обновить только свой список: ставить ничего не будем, а общий `apt-get update` ждал бы
+# чужие репозитории, которые не отвечают.
 setup_xanmod_repo() {
     local keyring=/etc/apt/keyrings/xanmod-archive-keyring.gpg
     local list=/etc/apt/sources.list.d/xanmod-release.list
@@ -231,7 +233,7 @@ setup_xanmod_repo() {
         fi
     fi
     # общий кэш (чтобы apt-cache/install видели пакеты); чужие битые источники не фатальны
-    apt-get "${APT_LOCK[@]}" update -qq 2>/dev/null || true
+    [[ "${1:-}" == own ]] || apt-get "${APT_LOCK[@]}" update -qq 2>/dev/null || true
     return 0
 }
 
@@ -565,7 +567,7 @@ if [[ "$ENABLE_XANMOD" == "1" ]]; then
         fi
     elif [[ "$(uname -r)" == *xanmod* ]]; then
         ok "XanMod уже стоит ($(uname -r)) — обновляю только репозиторий (чтобы шли апдейты ядра)"
-        setup_xanmod_repo || warn "репозиторий XanMod не обновлён (само ядро не тронуто)"
+        setup_xanmod_repo own || warn "репозиторий XanMod не обновлён (само ядро не тронуто)"
         xanmod_grub_first   # штатное ядро могло обновиться до старшего номера
     elif xanmod_preflight; then
         install_xanmod || warn "XanMod не установлен — продолжаю с текущим ядром"

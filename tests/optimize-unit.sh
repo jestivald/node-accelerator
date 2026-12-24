@@ -651,10 +651,10 @@ OS_CODENAME=trixie
 # как настоящий import_pinned_key: при ЛЮБОМ отказе удаляет файл назначения
 import_pinned_key() { if [ "\${NA_TEST_KEY_OK:-1}" = 1 ]; then echo pinned > "\$3"; return 0; fi; rm -f "\$3"; return 1; }
 . "$T/xm-repo.sh"
-rc=0; setup_xanmod_repo || rc=\$?
+rc=0; setup_xanmod_repo \${1:-} || rc=\$?
 echo "RC=\$rc FLAVOR=\$XANMOD_FLAVOR"
 WRAP
-xmrepo() { rc=0; "$WBASH" "$T/wrap-xmrepo.sh" > "$T/out" 2>&1 || rc=$?; return 0; }
+xmrepo() { rc=0; "$WBASH" "$T/wrap-xmrepo.sh" "$@" > "$T/out" 2>&1 || rc=$?; return 0; }
 XKR="$T/etc/apt/keyrings/xanmod-archive-keyring.gpg"; XL="$T/etc/apt/sources.list.d/xanmod-release.list"
 mkdir -p "$T/etc/apt/keyrings" "$T/etc/apt/sources.list.d"
 printf 'deb [signed-by=/etc/apt/keyrings/xanmod-archive-keyring.gpg] https://deb.xanmod.org trixie main\n' > "$XL"
@@ -676,6 +676,13 @@ expect "первая установка + сбой репо: list не оста�
 xmrepo
 expect "первая установка: list записан" grep -q 'deb.xanmod.org trixie main' "$XL"
 expect "…и ключ из проверки на месте" grep -qx pinned "$XKR"
+# общий update ждёт все репозитории ноды: один не отвечает — две минуты на каждом ре-ране
+gen_upd() { grep ' update ' "$REC/apt-xm" | grep -vc 'Dir::Etc::sourcelist=' || true; }
+: > "$REC/apt-xm"; xmrepo
+expect "установка ядра: общий список пакетов обновлён" test "$(gen_upd)" -eq 1
+: > "$REC/apt-xm"; xmrepo own
+expect "ядро уже стоит: обновлён только список XanMod" test "$(gen_upd)|$(grep -c 'Dir::Etc::sourcelist=' "$REC/apt-xm")" = "0|1"
+expect "…и ре-ран зовёт именно так" grep -q 'setup_xanmod_repo own || warn' "$OPT"
 
 echo "== 5c. ре-ран до перезагрузки: ядро XanMod прошлого прогона всё ещё ждёт ребута =="
 # Исполняем сам блок выбора ядра (секция 2) поверх его хелперов. Прошлый прогон поставил
@@ -891,6 +898,13 @@ case "$*" in *" install "*) [ "${NA_TEST_APT_FAIL_ONCE:-0}" = 1 ] && [ ! -e "$RE
 exit 0
 AG
 printf '#!/bin/sh\nexit 0\n' > "$BIN/dpkg"; chmod +x "$BIN/apt-get" "$BIN/dpkg"
+# dpkg-query: пакеты из NA_TEST_HAVE стоят, остальных нет
+printf '#!/bin/sh\nfor p in $NA_TEST_HAVE; do [ "$p" = "$3" ] && { printf installed; exit 0; }; done\nexit 1\n' > "$BIN/dpkg-query"; chmod +x "$BIN/dpkg-query"
+: > "$REC/apt"
+rc=0; NA_TEST_HAVE="foo bar" "$WBASH" "$T/wrap-common.sh" apt > "$T/out" 2>&1 || rc=$?
+expect "всё стоит — apt-get не зовём (мёртвый репозиторий не держит ре-ран)" test "$rc|$(wc -l < "$REC/apt" | tr -d ' ')" = "0|0"
+rc=0; NA_TEST_HAVE="foo" "$WBASH" "$T/wrap-common.sh" apt > "$T/out" 2>&1 || rc=$?
+expect "не хватает одного — ставим" test "$rc|$(grep -c ' install -y -qq --no-install-recommends foo bar' "$REC/apt")" = "0|1"
 : > "$REC/apt"
 rc=0; "$WBASH" "$T/wrap-common.sh" apt > "$T/out" 2>&1 || rc=$?
 expect "apt_install rc=0" test "$rc" -eq 0
