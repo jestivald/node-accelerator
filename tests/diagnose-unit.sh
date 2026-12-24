@@ -42,6 +42,21 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Полных прогонов diagnose здесь больше сотни, поэтому набор идёт шестью независимыми частями
+# параллельно: каждая строит свою песочницу с нуля. NA_TEST_PART=1..6 — только одна часть.
+if [[ -z "${NA_TEST_PART:-}" ]]; then
+    L="$(mktemp -d)"; trap 'rm -rf "${L:?}"' EXIT
+    pids=(); rc=0
+    for p in 1 2 3 4 5 6; do NA_TEST_PART="$p" bash "${BASH_SOURCE[0]}" > "$L/$p" 2>&1 & pids+=("$!"); done
+    for i in "${pids[@]}"; do wait "$i" || rc=1; done
+    # часть, оборванная посередине, итога не печатает — считаем её провалом, а не нулём проверок
+    for p in 1 2 3 4 5 6; do sed '/^  прогон: /d' "$L/$p"; done
+    awk '/^  прогон: / { ok += $2; bad += $4; n++ } END { printf "\n  прогон: %d ok, %d fail\n", ok, bad; exit !(n == 6) }' "$L"/[1-6] || { echo "  часть набора оборвалась"; rc=1; }
+    if [[ "$rc" -ne 0 ]]; then echo "DIAGNOSE-UNIT: FAIL"; exit 1; fi
+    echo "DIAGNOSE-UNIT: OK (--json валиден и честен, датчики меряют тот же срез, что и правила)"
+    exit 0
+fi
 T="$(mktemp -d)"
 trap 'rm -rf "${T:?}"' EXIT
 
@@ -555,6 +570,26 @@ PY
 
 command -v python3 >/dev/null 2>&1 || { echo "[x] нужен python3 для валидации JSON"; exit 1; }
 
+# ── Общее для частей ──
+OPTM="$T/var/lib/node-accelerator/optimize.installed"
+STATE="$T/var/lib/node-accelerator"
+PROT="$STATE/protect.installed"
+cp "$PROT" "$T/protect.installed.orig"
+cp "$T/proc/net/snmp" "$T/snmp.orig"
+NOW_S="$(/bin/date +%s)"
+mk_elems() { local n="$1" i out=""; for ((i=1; i<=n; i++)); do out+="${out:+, }198.18.$((i/250)).$((i%250+1))"; done; printf '%s' "$out"; }
+mk_set() {   # mk_set <имя> <size> <flags> <timeout|""> <число элементов> <set|meter>
+    local to_line=""; [[ -n "$4" ]] && to_line="\t\ttimeout $4\n"
+    printf "table inet na_filter {\n\t%s %s {\n\t\ttype ipv4_addr\n\t\tsize %s\n\t\tflags %s\n${to_line}\t\telements = { %s }\n\t}\n}\n" \
+        "$6" "$1" "$2" "$3" "$(mk_elems "$5")" > "$NFTD/$6-$1"
+}
+mk_snap() { # mk_snap <boot_id> <возраст, с> <udp_err> <udp_in> <sn_drop> <squeeze> <listen_ovf>
+    printf 'boot_id=%s\nepoch=%s\nudp_err=%s\nudp_in=%s\nsn_drop=%s\nsn_squeeze=%s\nlisten_ovf=%s\nlisten_drops=0\nsteal=0\ncpu_total=1050\n' \
+        "$1" "$(( NOW_S - $2 ))" "$3" "$4" "$5" "$6" "$7" > "$STATE/diag-counters.last"
+}
+diag44() { TERM=dumb "$WBASH" "$DIAG" "$@"; }
+
+if [[ "$NA_TEST_PART" == 1 ]]; then
 echo "== 1. --json: контракт мониторинга (#27 #31 #32 #34 #35 #37 #38 #39) =="
 env "$SSHENV" TERM=dumb "$WBASH" "$DIAG" --json > "$T/out.json" 2>"$T/err.json" || true
 if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$T/out.json" 2>/dev/null; then
@@ -660,12 +695,6 @@ env TERM=dumb NA_TEST_LR_DUP=1 "$WBASH" "$DIAG" > "$T/out8.txt" 2>/dev/null || t
 grep_ok "дубликат в большом выводе logrotate -d найден" "logrotate: дубликат путей" "$T/out8.txt"
 
 echo "== 9. наборы-лимитеры: без timeout копят адреса, на 100% режут клиентов (v4.1.3) =="
-mk_elems() { local n="$1" i out=""; for ((i=1; i<=n; i++)); do out+="${out:+, }198.18.$((i/250)).$((i%250+1))"; done; printf '%s' "$out"; }
-mk_set() {   # mk_set <имя> <size> <flags> <timeout|""> <число элементов> <set|meter>
-    local to_line=""; [[ -n "$4" ]] && to_line="\t\ttimeout $4\n"
-    printf "table inet na_filter {\n\t%s %s {\n\t\ttype ipv4_addr\n\t\tsize %s\n\t\tflags %s\n${to_line}\t\telements = { %s }\n\t}\n}\n" \
-        "$6" "$1" "$2" "$3" "$(mk_elems "$5")" > "$NFTD/$6-$1"
-}
 # nft 1.1.3, правила ≤4.1.2: syn4_443 — бывший meter, виден как набор БЕЗ timeout (85 из 100);
 # autoban_v4 — dynamic,timeout БЕЗ строки timeout (срок на каждой записи) и почти полон:
 # это НЕ лимитер, его считать нельзя; cc4_443 — ct count, ядро чистит само.
@@ -762,7 +791,6 @@ env TERM=dumb "$WBASH" "$DIAG" --json > "$T/out9c.json" 2>/dev/null || true
 check "json: наборов нет → dynset_fill_max_pct=-1" -1 "$(jget "$T/out9c.json" dynset_fill_max_pct)"
 
 echo "== 10. reboot_needed — по факту загрузки, а не вечный маркер (v4.1.3) =="
-OPTM="$T/var/lib/node-accelerator/optimize.installed"
 printf 'installed_at=2026-10-03T10:00:00+00:00\nreboot_needed=1\nboot_id=boot-current\n' > "$OPTM"
 env TERM=dumb "$WBASH" "$DIAG" --json > "$T/out10.json" 2>/dev/null || true
 check "тот же boot_id → ребута не было → true" true "$(jget "$T/out10.json" reboot_needed)"
@@ -780,14 +808,13 @@ env TERM=dumb "$WBASH" "$DIAG" --json > "$T/out10d.json" 2>/dev/null || true
 check "маркер без дат → как раньше, true" true "$(jget "$T/out10d.json" reboot_needed)"
 rm -f "$OPTM"
 
+fi
+
+if [[ "$NA_TEST_PART" == 2 ]]; then
+rm -f "$OPTM"   # первая часть заканчивается без маркера optimize — и здесь начинаем так же
 # ════════════════════════════════════════════════════════════════════════════
 #  v4.2 — сенсоры по аудиту флота
 # ════════════════════════════════════════════════════════════════════════════
-STATE="$T/var/lib/node-accelerator"
-PROT="$STATE/protect.installed"
-cp "$PROT" "$T/protect.installed.orig"
-cp "$T/proc/net/snmp" "$T/snmp.orig"
-NOW_S="$(/bin/date +%s)"
 
 echo "== 11. дельты счётчиков между запусками вместо накопленного с загрузки (v4.2) =="
 # С загрузки ошибок много (накопились давно), за окно — ни одной: ▲ быть не должно.
@@ -800,10 +827,6 @@ SNMP
 printf 'Udp6InDatagrams                 2000\nUdp6RcvbufErrors                100\n' > "$T/proc/net/snmp6"
 printf '00000100 00000002 00000003 0 0 0 0 0 0 0 0\n00000200 00000002 0000000a 0 0 0 0 0 0 0 0\n' > "$T/proc/net/softnet_stat"
 printf 'TcpExt: SyncookiesSent ListenOverflows ListenDrops\nTcpExt: 0 7 9\n' > "$T/proc/net/netstat"
-mk_snap() { # mk_snap <boot_id> <возраст, с> <udp_err> <udp_in> <sn_drop> <squeeze> <listen_ovf>
-    printf 'boot_id=%s\nepoch=%s\nudp_err=%s\nudp_in=%s\nsn_drop=%s\nsn_squeeze=%s\nlisten_ovf=%s\nlisten_drops=0\nsteal=0\ncpu_total=1050\n' \
-        "$1" "$(( NOW_S - $2 ))" "$3" "$4" "$5" "$6" "$7" > "$STATE/diag-counters.last"
-}
 mk_snap boot-current 600 5100 102000 4 13 7
 env TERM=dumb "$WBASH" "$DIAG" > "$T/o11.txt" 2>/dev/null || true
 grep_ok  "текст: рост за окно 0 → ✔ «не растут»"                "UDP RcvbufErrors не растут" "$T/o11.txt"
@@ -996,6 +1019,10 @@ env TERM=dumb "$WBASH" "$DIAG" --json > "$T/o16b.json" 2>/dev/null || true
 check "json: адрес прикрыт CIDR'ом allowlist → 0" 0 "$(jget "$T/o16b.json" whitelist_drift_crowdsec)"
 rm -rf "${T:?}/etc/crowdsec"
 
+fi
+
+if [[ "$NA_TEST_PART" == 3 ]]; then
+rm -f "$OPTM"
 echo "== 17. DNAT мимо na_filter, слушатели вне файрвола (v4.2) =="
 printf '0.0.0.0:80->80/tcp, [::]:80->80/tcp, 127.0.0.1:9000->9000/tcp\n\n' > "$NFTD/docker-ports"
 cat > "$NFTD/ruleset" <<'RS'
@@ -1225,6 +1252,10 @@ print("ok" if k[i+1:]==new and k[0]=="kernel" else "keys after tail: %s" % k[i+1
 PYK
 )"
 
+fi
+
+if [[ "$NA_TEST_PART" == 4 ]]; then
+rm -f "$OPTM"   # первая часть заканчивается без маркера optimize — и здесь начинаем так же
 # ════════════════════════════════════════════════════════════════════════════
 #  v4.3 — ложные ✔/▲/✘, найденные охотой на баги diagnose
 # ════════════════════════════════════════════════════════════════════════════
@@ -1374,10 +1405,13 @@ env "$SSHENV" TERM=dumb "$WBASH" "$DIAG" > "$T/o30.txt" 2>/dev/null || true
 grep_ok "три v6-адреса в одной строке — v6=3" "whitelist: v4=3 v6=3 адрес(ов)" "$T/o30.txt"
 cp "$T/wl6.saved" "$NFTD/set-whitelist_v6"
 
+fi
+
+if [[ "$NA_TEST_PART" == 5 ]]; then
+rm -f "$OPTM"   # первая часть заканчивается без маркера optimize — и здесь начинаем так же
 echo "== 31. v4.4: десятичные метки и завершение JSON при сбое =="
 for marker in safety-fired fleet-sync blocklist; do printf '0000000008\n' > "$STATE/$marker.last"; done
 printf 'boot_id=boot-current\nepoch=08\nudp_err=0\n' > "$STATE/diag-counters.last"
-diag44() { TERM=dumb "$WBASH" "$DIAG" "$@"; }
 diag44 --fast --json > "$T/o31.json" 2>"$T/o31.err"
 check "прошлый epoch=08: снимок даёт интервал" yes \
     "$(if [[ "$(jget "$T/o31.json" delta_window_s)" -gt 30 ]]; then echo yes; fi)"
@@ -1487,6 +1521,10 @@ cp "$T/chain.44" "$NFTD/chain-input"; cp "$T/ports.44" "$SSD/estab-ports"
 cp "$T/wl4.44" "$NFTD/set-whitelist_v4"; cp "$T/wl6.44" "$NFTD/set-whitelist_v6"
 rm -f "$NFTD/"set-{na_fleet_v4,na_fleet_v6,na_nodeport_wl_v4}
 
+fi
+
+if [[ "$NA_TEST_PART" == 6 ]]; then
+rm -f "$OPTM"
 echo "== 35. v4.4: лимитеры, ctguard и сейфти =="
 for name in spsyn4 spsyn6 sshs4 sshs6 ssh4; do
     printf 'table inet na_filter {\n\tset %s {\n\t\tsize 2\n\t\tflags dynamic,timeout\n\t}\n}\n' "$name" > "$NFTD/terse"
@@ -1612,7 +1650,8 @@ check "CS allowlist: старый cscli, остаётся сверка с пар
 rm -rf "${T:?}/etc/crowdsec"
 
 
+fi
+
 echo
 echo "  прогон: $PASS ok, $FAIL fail"
-if [[ "$FAIL" -ne 0 ]]; then echo "DIAGNOSE-UNIT: FAIL"; exit 1; fi
-echo "DIAGNOSE-UNIT: OK (--json валиден и честен, датчики меряют тот же срез, что и правила)"
+[[ "$FAIL" -eq 0 ]]
