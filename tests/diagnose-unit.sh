@@ -329,6 +329,7 @@ SSS
 
 cat > "$BIN/cscli" <<'CS'
 #!/bin/sh
+[ -n "${NA_TEST_CSCALLS:-}" ] && printf '%s\n' "$*" >> "$NA_TEST_CSCALLS"
 # `decisions list -o raw` печатает CSV С ЗАГОЛОВКОМ — он и завышал счёт на 1 (#32)
 # `-a` — вместе с CAPI/списками: NA_TEST_CAPI решений origin=CAPI и NA_TEST_LISTS — lists
 case "$*" in
@@ -350,6 +351,8 @@ case "$*" in
         done
     fi ;;
   "allowlists list -o json")
+    # cscli 1.8 отдаёт адреса прямо в списке, старые — только имена
+    [ "${NA_TEST_CS_NATIVE:-0}" = 2 ] && { printf '[{"name":"fixture trusted","items":[{"value":"2001:db8::1"},{"value":"198.51.100.0/28"}]}]\n'; exit 0; }
     [ "${NA_TEST_CS_NATIVE:-0}" = 1 ] || exit 1
     printf '[{"name":"fixture trusted","description":"value: unused"}]\n' ;;
   "allowlists inspect fixture trusted -o json")
@@ -377,7 +380,11 @@ case "$*" in
           denied) printf 'Permission denied\n' >&2; exit 1 ;;
           partial) printf 'partial\n'; exit 2 ;;
           timeout) exit 124 ;;
-          *) printf 'a\nb\nc\n'; exit 0 ;;
+          # файл журнала, недописанный при жёсткой перезагрузке: journalctl предупреждает и читает дальше
+          trunc) echo 'Journal file /var/log/journal/x/system@6.journal~ is truncated, ignoring file.' >&2; exit 1 ;;
+          trunc3) echo 'Journal file /var/log/journal/x/system@6.journal~ is truncated, ignoring file.' >&2
+                  printf 'kernel: [na portscan] a\nkernel: [na portscan] b\nkernel: [na portscan] c\n'; exit 0 ;;
+          *) printf 'kernel: [na portscan] a\nkernel: [na portscan] b\nkernel: [na portscan] c\n'; exit 0 ;;
       esac ;;
   *"-k -b"*)
       [ "${NA_TEST_FIRMWARE:-0}" = 1 ] && cat "$NA_TEST_PROC/firmware"; exit 0 ;;
@@ -399,7 +406,7 @@ cat > "$BIN/systemctl" <<'SC'
 case "$*" in
   "is-active --quiet na-rps.service")                exit 0 ;;   # active (exited)
   "is-active --quiet na-logrotate.timer")            exit 0 ;;   # таймер активен — станса отдельно (#40)
-  "is-active --quiet crowdsec")                      exit 0 ;;
+  "is-active --quiet crowdsec")                      exit "${NA_TEST_CSDOWN:-0}" ;;
   "is-active --quiet crowdsec-firewall-bouncer")     exit 0 ;;
   "is-enabled --quiet na-firewall.service")          exit 0 ;;
   "show -p DefaultLimitNOFILE --value")              echo 524288; exit 0 ;;
@@ -1058,6 +1065,9 @@ check "DNAT: живой jump даёт JSON 1" 1 "$(jget "$T/o17live.json" dnat_g
 rm -f "$NFTD/chain-forward"
 NA_TEST_NO_TABLE=1 TERM=dumb "$WBASH" "$DIAG" --fast --json > "$T/o17none.json"
 check "DNAT: таблицы нет, JSON -1" -1 "$(jget "$T/o17none.json" dnat_guard)"
+NA_TEST_NO_TABLE=1 TERM=dumb "$WBASH" "$DIAG" > "$T/o17none.txt" 2>/dev/null || true
+grep_not "DNAT: таблицы нет (FW_MODE=skip, не root) — не ▲" "опубликованы через DNAT мимо na_filter" "$T/o17none.txt"
+grep_ok "…а справка" "na_filter не стоит или не прочитана, она их не стережёт" "$T/o17none.txt"
 cp "$T/protect.installed.orig" "$PROT"
 rm -f "$NFTD/docker-ports" "$NFTD/ruleset"
 cat > "$SSD/listen-tp" <<'LTP'
@@ -1434,6 +1444,21 @@ grep_ok "битая метка сейфти: время не измерено, �
 grep_ok "будущая метка fleet-sync в тексте: не измерено" "последний fleet-sync: не измерено" "$T/o31bad.txt"
 grep_ok "пустая метка блоклистов в тексте: не измерено" "последнее обновление блоклистов: не измерено" "$T/o31bad.txt"
 rm -f "$STATE/"{safety-fired,fleet-sync,blocklist}.last "$NFTD/"set-{na_fleet_v4,blocklist_v4}
+# синк закончился, пока отчёт читал журнал: метка свежая, а не «из будущего». Часы стаба прыгают
+# вперёд, как только прочитан журнал ядра за сутки.
+cat > "$BIN/date" <<'DT'
+#!/bin/sh
+if [ "$*" = "+%s" ]; then if [ -f "$NA_TEST_LATE" ]; then echo 1800000020; else echo 1800000000; fi; exit 0; fi
+exec /usr/bin/date "$@"
+DT
+cp "$BIN/journalctl" "$T/journalctl.44"
+{ echo '#!/bin/sh'; echo 'case "$*" in *_TRANSPORT=kernel*) : > "$NA_TEST_LATE" ;; esac'; sed 1d "$T/journalctl.44"; } > "$BIN/journalctl"
+chmod +x "$BIN/date" "$BIN/journalctl"
+echo 1800000010 > "$STATE/fleet-sync.last"; echo 1800000010 > "$STATE/blocklist.last"
+NA_TEST_LATE="$T/late" diag44 --json > "$T/o31late.json" 2>/dev/null
+check "синк закончился по ходу отчёта — возраст, а не −1" "10 10" \
+    "$(jget "$T/o31late.json" fleet_sync_age_s) $(jget "$T/o31late.json" blocklist_age_s)"
+rm -f "${BIN:?}/date" "${STATE:?}/fleet-sync.last" "${STATE:?}/blocklist.last"; cp "$T/journalctl.44" "$BIN/journalctl"
 # Принудительный сбой до первого printf воспроизводит особое поведение Bash
 # при арифметической ошибке в функции, вызванной из верхнеуровневого if.
 awk '{print} /^emit_json\(\) \{/ { print "    local broken=08; : \"$((broken + 0))\"" }' "$DIAG" > "$T/scripts/diag-broken.sh"
@@ -1458,8 +1483,9 @@ grep_not "systemd: отказ не даёт ✔" "упавших systemd-юни�
 grep_not "conntrack: отказ не даёт ✔" "conntrack без дропов" "$T/o32.txt"
 diag44 > "$T/o32ok.txt" 2>/dev/null
 grep_ok "conntrack: успешно прочитанные нули дают ✔" "✔  conntrack без дропов" "$T/o32ok.txt"
-for sample in empty denied partial timeout; do
-    expected=-1; [[ "$sample" != empty ]] || expected=0
+for sample in empty denied partial timeout trunc trunc3; do
+    expected=-1
+    case "$sample" in empty|trunc) expected=0 ;; trunc3) expected=3 ;; esac
     NA_TEST_PSCAN="$sample" diag44 --json > "$T/o32.json" 2>/dev/null
     check "portscan rc: $sample → boot и 24h" "$expected $expected" \
         "$(jget "$T/o32.json" portscan_log_lines_boot) $(jget "$T/o32.json" portscan_log_lines_24h)"
@@ -1474,6 +1500,15 @@ grep_ok "node-agent: маркер верен, живого dport нет → ✘"
 awk '{print} /iif "lo"/ {print "\t\ttcp dport { 443, 2220-2224 } accept"}' "$T/chain.44" > "$NFTD/chain-input"
 diag44 > "$T/o33operator.txt" 2>/dev/null
 grep_ok "node-agent: учитывается dport из фрагмента оператора" "✔  node-agent порт(ы) 2222 согласованы с живой цепочкой" "$T/o33operator.txt"
+# …и если в маркере порта нет: правило держит фрагмент, ре-ран protect его сохранит
+cp "$PROT" "$T/prot.44"; sed 's/^node_port=.*/node_port=/' "$T/prot.44" > "$PROT"
+diag44 > "$T/o33mark.txt" 2>/dev/null
+grep_ok "node-agent: порта нет ни в маркере, ни во фрагментах — ✘" "✘  node-agent слушает :2222, а в маркере node_port=" "$T/o33mark.txt"
+mkdir -p "$T/etc/node-accelerator/na_filter.d/input"
+echo 'tcp dport { 443, 2222 } accept' > "$T/etc/node-accelerator/na_filter.d/input/agent.nft"
+diag44 > "$T/o33frag.txt" 2>/dev/null
+grep_ok "node-agent: порт держит na_filter.d/input — ✔" "✔  node-agent порт(ы) 2222 согласованы с живой цепочкой" "$T/o33frag.txt"
+rm -rf "${T:?}/etc/node-accelerator/na_filter.d"; cp "$T/prot.44" "$PROT"
 # FW_MODE=open: правил на порт агента нет намеренно — порты и так открыты, ✘ здесь ложный
 sed 's/policy drop/policy accept/' "$T/chain.44" > "$NFTD/chain-input"
 diag44 > "$T/o33open.txt" 2>/dev/null
@@ -1489,16 +1524,34 @@ check "whitelist JSON: сумма v4 и v6, разные формы IPv6 сов�
 diag44 > "$T/o33.txt" 2>/dev/null
 grep_ok "whitelist_v6: живой адрес пропадёт после ребута" "в живом whitelist_v6 на 1 адрес(ов) больше" "$T/o33.txt"
 grep_ok "whitelist_v6: не переживёт ре-ран" "нет 1 адрес(ов) — 2001:0db8:0000:0000:0000:0000:0000:0008" "$T/o33.txt"
+# auto-merge: соседние адреса ядро отдаёт диапазоном или префиксом — это те же адреса, а не дрейф
+PCONF="$T/etc/node-accelerator/protect.conf"; cp "$PCONF" "$T/pconf.44"
+wl6conf() { sed "s#^: \"\${WHITELIST:=.*#: \"\${WHITELIST:=203.0.113.5,192.0.2.0/24,$1}\"#" "$T/pconf.44" > "$PCONF"; }
+v6drift() { diag44 --fast --json > "$T/o33r.json" 2>/dev/null; echo $(( $(jget "$T/o33r.json" whitelist_drift_conf) - 1 )); }   # −1: v4-адрес фикстуры
+wl6conf '2001:db8::4,2001:db8::5,2001:db8::6,2001:db8::7,2001:db8::8'
 set_fixture whitelist_v6 '2001:db8::4-2001:db8::8'
+check "whitelist_v6: диапазон покрыт адресами conf — дрейфа нет" 0 "$(v6drift)"
 diag44 > "$T/o33range.txt" 2>/dev/null
-grep_ok "whitelist_v6: диапазон авто-merge не сверяется с conf" "whitelist_v6 и protect.conf: не сверено" "$T/o33range.txt"
-grep_not "whitelist_v6: диапазон не считается дрейфом" "в живом whitelist_v6 на" "$T/o33range.txt"
-diag44 --fast --json > "$T/o33range.json" 2>/dev/null
-check "whitelist JSON: диапазон не увеличивает v4-дрейф" 1 "$(jget "$T/o33range.json" whitelist_drift_conf)"
-set_fixture whitelist_v6 '2001:db8::4-2001:db8::8, 2001:db8::9'
-diag44 --fast --json > "$T/o33mix.json" 2>/dev/null
-check "whitelist JSON: отдельный IPv6-дрейф рядом с диапазоном виден" 2 "$(jget "$T/o33mix.json" whitelist_drift_conf)"
+grep_not "…и в тексте" "нет 2 адрес(ов)" "$T/o33range.txt"
+wl6conf '2001:db8::4,2001:db8::5,2001:db8::7,2001:db8::8'
+check "whitelist_v6: в conf нет адреса из середины диапазона — дрейф" 1 "$(v6drift)"
+wl6conf '2001:db8::2,2001:db8::3'; set_fixture whitelist_v6 '2001:db8::2/127'
+check "whitelist_v6: ::2 и ::3 ядро склеило в ::2/127 — дрейфа нет" 0 "$(v6drift)"
+wl6conf '2001:db8::ffff,2001:db8::1:0'; set_fixture whitelist_v6 '2001:db8::ffff-2001:db8::1:0'
+check "whitelist_v6: соседство через границу группы" 0 "$(v6drift)"
+wl6conf '2001:db8::/33,2001:db8:8000::/33'; set_fixture whitelist_v6 '2001:db8::/32'
+check "whitelist_v6: две половины сети покрывают целую" 0 "$(v6drift)"
+wl6conf '2001:db8::192.0.2.44'; set_fixture whitelist_v6 '2001:db8::c000:22c'
+check "whitelist_v6: запись с хвостом из IPv4 — тот же адрес" 0 "$(v6drift)"
+wl6conf '2001:db8::/64'; set_fixture whitelist_v6 '2001:db8::4-2001:db8::8, 2001:db8:1::9'
+check "whitelist_v6: чужой адрес рядом с покрытым диапазоном виден" 1 "$(v6drift)"
+cp "$T/pconf.44" "$PCONF"
 cp "$T/wl6.44" "$NFTD/set-whitelist_v6"
+# комментарии — не адреса, хотя в них есть точки; скобка в комментарии не обрывает набор
+cp "$NFTD/set-whitelist_v4" "$T/wl4.33"
+set_fixture whitelist_v4 '203.0.113.5 comment "hub.example.net }", 192.0.2.0/24 comment "до 10.12"'
+check "комментарии в живом наборе не считаются адресами" -1 "$(v6drift)"
+cp "$T/wl4.33" "$NFTD/set-whitelist_v4"
 
 echo "== 34. v4.4: максимум на порт и интервальные исключения =="
 cp "$NFTD/chain-input" "$T/chain.44"
@@ -1506,16 +1559,17 @@ cp "$SSD/estab-ports" "$T/ports.44"
 cp "$NFTD/set-whitelist_v4" "$T/wl4.44"
 awk '{print} /meter cc4_443/ {print "\t\ttcp dport 8445 ct state new meter cc4_8445 { ip saddr ct count over 8192 } drop"}' "$T/chain.44" > "$NFTD/chain-input"
 set_fixture whitelist_v4 '198.51.100.3-198.51.100.9'
-set_fixture whitelist_v6 '2001:db8:2::/64'
+set_fixture whitelist_v6 '2001:db8:2::/64, 2001:db8:9::1-2001:db8:9::4'
 set_fixture na_fleet_v4 '203.0.113.0/28'
 set_fixture na_fleet_v6 '2001:db8:3::/48'
 set_fixture na_nodeport_wl_v4 '198.51.100.77'
 {
     awk 'BEGIN{for(i=1;i<=5;i++){print "0 0 10.0.0.5:443 198.51.100.77:" 50000+i; print "0 0 10.0.0.5:8445 198.51.100.77:" 51000+i}}'
-    awk 'BEGIN{split("198.51.100.6 203.0.113.5 [2001:db8:2::5] [2001:db8:3:8::14]",a," "); for(k in a) for(i=1;i<=20;i++) print "0 0 10.0.0.5:443 " a[k] ":" 52000+i}'
+    awk 'BEGIN{for(i=1;i<=2;i++) print "0 0 [::ffff:10.0.0.5]:443 [::ffff:198.51.100.77]:" 53000+i}'
+    awk 'BEGIN{split("198.51.100.6 203.0.113.5 [::ffff:198.51.100.6] [2001:db8:2::5] [2001:db8:3:8::14] [2001:db8:9::3]",a," "); for(k in a) for(i=1;i<=20;i++) print "0 0 10.0.0.5:443 " a[k] ":" 52000+i}'
 } > "$SSD/estab-ports"
 diag44 --fast --json > "$T/o34.json" 2>/dev/null
-check "conn_per_ip: максимум 5, порт отдельно; whitelist и fleet исключены" 5 "$(jget "$T/o34.json" max_conn_per_ip)"
+check "conn_per_ip: 5 + 2 через ::ffff:, порт отдельно; whitelist (и диапазон v6) и fleet исключены" 7 "$(jget "$T/o34.json" max_conn_per_ip)"
 # Ровно этих 4000 пиров должен прикрыть /16. Запас оставляем даже медленному CI.
 set_fixture whitelist_v4 '198.18.0.0/16'
 awk 'BEGIN{for(i=1;i<=4000;i++) printf "0 0 10.0.0.5:443 198.18.%d.%d:%d\n",int(i/256),i%256,40000+i}' > "$SSD/estab-ports"
@@ -1548,6 +1602,15 @@ NA_TEST_CTGUARD=1 diag44 > "$T/o35ct.txt" 2>/dev/null
 grep_ok "ctguard: таблица есть, таймер остановлен" "▲  na-ctguard.timer не active — фантомы не снимаются" "$T/o35ct.txt"
 grep_ok "ctguard: в observe остались фантомы v6" "▲  ctguard в observe-режиме, но остались действующие блокировки: v4=0 v6=1" "$T/o35ct.txt"
 rm -f "$NFTD/set-phantom_v6"
+NA_TEST_CTGUARD=1 NA_TEST_CTTIMER=1 diag44 > "$T/o35ok.txt" 2>/dev/null
+grep_not "ctguard: таймер работает — не ▲" "na-ctguard.timer не active" "$T/o35ok.txt"
+grep_ok "ctguard: observe без фантомов — справка, а не ▲" "[*] ctguard в observe-режиме (только лог" "$T/o35ok.txt"
+echo 'NA_CTG_ENFORCE=1' > "$T/etc/node-accelerator/ctguard.conf"
+NA_TEST_CTGUARD=1 NA_TEST_CTTIMER=1 diag44 > "$T/o35enf.txt" 2>/dev/null
+grep_ok "ctguard: ENFORCE с таймером — ✔" "✔  ctguard ENFORCE активен" "$T/o35enf.txt"
+NA_TEST_CTGUARD=1 diag44 > "$T/o35dead.txt" 2>/dev/null
+grep_not "ctguard: ENFORCE без таймера — не ✔" "✔  ctguard ENFORCE активен" "$T/o35dead.txt"
+rm -f "${T:?}/etc/node-accelerator/ctguard.conf"
 cat > "$BIN/ps" <<'PS'
 #!/bin/sh
 case "$*" in
@@ -1575,7 +1638,7 @@ echo "== 36. v4.4: NIC, qdisc, dpkg и кадр retrans =="
 cat > "$BIN/ethtool" <<'ETH'
 #!/bin/sh
 case "$1" in
-    -i) echo 'driver: r8169' ;;
+    -i) echo "driver: ${NA_TEST_DRV:-r8169}" ;;
     -k) printf 'tcp-segmentation-offload: on\ngeneric-receive-offload: on\n' ;;
     -S) printf 'eth\n' >> "${NA_TEST_ORDER:-/dev/null}"; echo '     tx_drops: 0' ;;
 esac
@@ -1607,6 +1670,8 @@ TX
 cat > "$T/proc/firmware" <<'FW'
 host kernel: r8169: firmware: failed to load rtl_nic/rtl8168h-2.fw (-2)
 host kernel: ice: Direct firmware load for intel/ice/ddp/ice.pkg failed with error -2
+host kernel: tg3 0000:02:00.0: firmware: failed to load tigon/tg3.bin (-2)
+host kernel: acme: Direct firmware load for vendor/device/fixture.bin failed with error -2
 host kernel: amdgpu: Unable to load firmware amdgpu/fixture.bin
 FW
 NA_TEST_V6_ONLY=1 NA_TEST_TX=1 NA_TEST_DPKG=1 diag44 --json > "$T/o36.json" 2>/dev/null
@@ -1624,7 +1689,11 @@ grep_ok "TX: подсказка optimize NA_TSO=off" "NA_TSO=off" "$T/o36.txt"
 grep_ok "r8169 и TSO: ▲" "▲  Realtek r8169 с включённым TSO" "$T/o36.txt"
 grep_ok "firmware: файл rtl_nic и пакет названы" "rtl_nic/rtl8168h-2.fw (Debian: пакет firmware-realtek, компонент non-free-firmware)" "$T/o36.txt"
 grep_ok "firmware: сохранён полный путь файла ice" "не загружена сетевая прошивка intel/ice/ddp/ice.pkg" "$T/o36.txt"
+grep_ok "firmware: tigon (tg3)" "tigon/tg3.bin" "$T/o36.txt"
 grep_not "firmware: ошибка видеокарты исключена" "amdgpu/fixture.bin" "$T/o36.txt"
+grep_not "firmware: «device/» — не драйвер ice" "device/fixture.bin" "$T/o36.txt"
+NA_TEST_DRV=igb diag44 > "$T/o36igb.txt" 2>/dev/null
+grep_not "TSO включён, а карта не r8169 — не ▲" "Realtek r8169 с включённым TSO" "$T/o36igb.txt"
 grep_ok "qdisc: живой не совпал с default" "default_qdisc = fq, а на eth0 сейчас fq_codel" "$T/o36.txt"
 grep_ok "dpkg: предупреждение содержит имена и команду" "▲  пакеты в сломанном состоянии: crowdsec-firewall-bouncer-nftables example:amd64 — TERM=xterm dpkg --configure -a" "$T/o36.txt"
 grep_ok "fs.file-max: максимальный signed-64 sysctl проходит" "✔  fs.file-max = 9223372036854775807" "$T/o36.txt"
@@ -1656,6 +1725,12 @@ whitelist:
 YAML
 NA_TEST_CS_NATIVE=1 NA_TEST_CS_TABLE=1 diag44 --json > "$T/o37.json" 2>/dev/null
 check "CS allowlist: парсеры ∪ native, включая IPv6" 0 "$(jget "$T/o37.json" whitelist_drift_crowdsec)"
+NA_TEST_CS_NATIVE=2 NA_TEST_CS_TABLE=1 NA_TEST_CSCALLS="$T/cscalls" diag44 --json > "$T/o37v18.json" 2>/dev/null
+check "CS allowlist: адреса взяты прямо из списка, inspect не нужен" "0 0" \
+    "$(jget "$T/o37v18.json" whitelist_drift_crowdsec) $(grep -c 'allowlists inspect' "$T/cscalls")"
+: > "$T/cscalls"
+NA_TEST_CSDOWN=3 NA_TEST_CS_NATIVE=1 NA_TEST_CS_TABLE=1 NA_TEST_CSCALLS="$T/cscalls" diag44 --fast --json > "$T/o37down.json" 2>/dev/null
+check "CS остановлен: cscli allowlists не зовём (ждал бы LAPI до таймаута)" 0 "$(grep -c 'allowlists' "$T/cscalls")"
 NA_TEST_CS_NATIVE=1 NA_TEST_CS_TABLE=1 diag44 > "$T/o37.txt" 2>/dev/null
 grep_ok "CS allowlist: parser-only адреса не защищены от CAPI при scope all" \
     "whitelist прикрыт только парсером CrowdSec: 192.0.2.0/24 203.0.113.5 — решения CAPI действуют на все порты" "$T/o37.txt"

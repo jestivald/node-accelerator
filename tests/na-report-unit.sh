@@ -53,10 +53,13 @@ printf '%s\n' "$*" >> "$NA_T/journal.calls"
 case "$*" in
   *"-u ssh "*|--since*)
       [ "${NA_TEST_REPORT_SSH:-0}" = 1 ] || exit 0
-      cat <<'SSH'
+      # `-o cat` — только текст сообщения, без «host sshd[…]: »
+      case "$*" in *"-o cat"*) strip='s/^.*sshd[^:]*: //' ;; *) strip='' ;; esac
+      sed "$strip" <<'SSH'
 Aug 01 00:01:00 host sshd-session[5]: Invalid user guest from 192.0.2.6 port 45000
 Aug 01 00:01:01 host sshd-session[5]: Failed password for invalid user guest from 192.0.2.6 port 45000 ssh2
 Aug 01 00:01:02 host sshd-session[6]: Failed password for root from 2001:db8::1 port 45001 ssh2
+Aug 01 00:01:03 host sshd-session[7]: Invalid user a from 8.8.8.8 from 192.0.2.66 port 45002
 SSH
       ;;
   *"-k -b all"*) cat "${NA_TEST_KLOG:-$NA_T/klog}" ;;
@@ -237,6 +240,15 @@ check "журнал: предупреждение в тексте" 'журнал
     "$(grep -oF 'журнал не читается — пустой отчёт не значит, что атак нет' "$T/a.out")"
 check "CS: текст отмечает отказ LAPI" 'с CAPI/списками: не измерено' "$(grep -oF 'с CAPI/списками: не измерено' "$T/a.out")"
 
+# LAPI лежит: cscli повторяет запросы минутами. Секунды таймаута в стабе — сотые доли.
+cp "$BIN/cscli" "$T/cscli.keep"; printf '#!/bin/sh\nexec sleep 30\n' > "$BIN/cscli"
+printf '#!/bin/sh\ncase "$1" in [0-9]*) n="$1"; shift; exec "%s" "0.0$n" "$@" ;; esac\nexec "%s" "$@"\n' "$(command -v timeout)" "$(command -v timeout)" > "$T/timeout.stub"
+cp "$T/timeout.stub" "$BIN/timeout"; chmod +x "$BIN/timeout"; s0=$SECONDS
+argrc --json >/dev/null
+check "CS: LAPI лежит — отчёт не ждёт cscli, счёт −1" "-1 -1 быстро" \
+    "$(jget "$T/a.out" drops_by_reason.crowdsec) $(jget "$T/a.out" crowdsec_decisions_all) $( (( SECONDS - s0 < 20 )) && echo быстро || echo "$((SECONDS - s0)) с")"
+rm -f "${BIN:?}/timeout"; cp "$T/cscli.keep" "$BIN/cscli"
+
 echo "== 8. v4.4: пивоты по адресу и порту =="
 cat > "$BIN/conntrack" <<'CT'
 #!/bin/sh
@@ -273,6 +285,7 @@ for target in 203.0.113.1 2001:db8::5; do
     check "conntrack: ровно одна сессия для $target" 'активных conntrack-сессий: 1' \
         "$(grep -oE 'активных conntrack-сессий: [0-9]+' "$T/a.out")"
 done
+check "conntrack: при IPv4 — ipv4" '-L -f ipv4' "$(head -1 "$T/conntrack.calls")"
 check "conntrack: при IPv6 запрошено семейство ipv6" '-L -f ipv6' "$(tail -1 "$T/conntrack.calls")"
 cp "$T/klog" "$T/klog-port"
 printf '%s.000001 node kernel: [na portscan] SRC=192.0.2.9 DPT=443 ACK
@@ -299,11 +312,13 @@ echo "== 9. v4.4: SSH и полное окно алертов =="
 printf '#!/bin/sh\nexit 0\n' > "$BIN/systemctl"; chmod +x "$BIN/systemctl"
 : > "$T/journal.calls"
 NA_TEST_REPORT_SSH=1 argrc >/dev/null
-check "SSH: sshd-session, дубль invalid user исключён" 'всего попыток: 2' "$(grep -oE 'всего попыток: [0-9]+' "$T/a.out")"
+check "SSH: sshd-session, дубль invalid user исключён" 'всего попыток: 3' "$(grep -oE 'всего попыток: [0-9]+' "$T/a.out")"
 check "SSH: один запрос с четырьмя фильтрами unit" 1 \
     "$(awk '/-u ssh -u sshd -u ssh@\* -u sshd@\*/{n++} END{print n+0}' "$T/journal.calls")"
 check "SSH: нет полных выгрузок журнала для разбора SSH" 0 \
     "$(awk '/^--since / && !/-u ssh /{n++} END{print n+0}' "$T/journal.calls")"
+check "SSH: логин «a from 8.8.8.8» не переводит стрелки на чужой адрес" '1 0' \
+    "$(grep -cE '^ +1 192\.0\.2\.66$' "$T/a.out") $(grep -cF '8.8.8.8' "$T/a.out")"
 check "CrowdSec: виден сценарий после 50-го алерта" 'fixture/tail' "$(grep -oF 'fixture/tail' "$T/a.out")"
 
 echo "== 10. v4.4: отчёт proxyware =="
@@ -320,11 +335,13 @@ case "$*" in
   *) echo '123 /opt/honeygain/agent --token TEST_ONLY' ;;
 esac
 PS
-chmod +x "$BIN/ps"
+printf '#!/bin/sh\n[ "$*" = -l ] && echo "0 3 * * * curl -H \"X-Key: TEST_ONLY\" https://example.com/EarnApp/run"\nexit 0\n' > "$BIN/crontab"
+chmod +x "$BIN/ps" "$BIN/crontab"
 argrc --proxyware --json >/dev/null
 cp "$T/a.out" "$T/proxy.json"
 argrc --proxyware >/dev/null
 check "proxyware: PID, имя исполняемого файла, сигнатура" "['123 agent honeygain']" "$(jget "$T/proxy.json" hits.processes)"
+check "proxyware: cron — где и какая сигнатура, без самой команды" "['crontab: earnapp']" "$(jget "$T/proxy.json" hits.cron)"
 check "proxyware: аргументы не попали в JSON и текст" '' "$(grep -hFo TEST_ONLY "$T/proxy.json" "$T/a.out")"
 check "proxyware: юнит с нейтральным именем найден по содержимому" "['$T/unit-etc/bandwidth.service']" \
     "$(jget "$T/proxy.json" hits.services)"

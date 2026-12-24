@@ -22,7 +22,8 @@
 #   ban_rate_5m — исторически так названное ЧИСЛО СОБЫТИЙ drop-лога за 5 мин (не банов);
 #   оставлено ради совместимости, честные имена — events_5m / unique_src_5m.
 #   drops_by_reason.crowdsec — активные ЛОКАЛЬНЫЕ решения CrowdSec; crowdsec_decisions_all
-#   — вместе с CAPI/списками (-1 = cscli нет). asn_enrichment: ok|partial|unavailable.
+#   — вместе с CAPI/списками; −1 в обоих — не измерено (cscli не ответил; во втором — и нет его).
+#   asn_enrichment: ok|partial|unavailable.
 #
 # JSON-схема (--proxyware --json):
 #   {verdict:"clean|suspect", generated_at,
@@ -126,12 +127,13 @@ unique_src_5m() { awk -F'\t' -v now="$NOW" '$1>=now-300 && !s[$3]++{c++} END{pri
 # (заголовок не в счёт). Раньше считались строки `"value"` в `-o json`: одно решение
 # содержит несколько таких полей — на ноде флота выходило ×33 к реальности. Без `-a` —
 # только локальные (crowdsec/cscli), с `-a` — плюс CAPI/списки. Ровно ОДНО целое на
-# stdout (уходит в JSON); cscli нет — 0 без `-a`, −1 с `-a`.
+# stdout (уходит в JSON); cscli нет — 0 без `-a`, −1 с `-a`. Таймаут: при лежащем LAPI cscli
+# повторяет запрос минутами — отчёт для панели шёл больше пяти минут.
 crowdsec_count() {
     local all="" c
     [[ "${1:-}" == -a ]] && all=-a
     command -v cscli >/dev/null 2>&1 || { [[ -n "$all" ]] && echo -1 || echo 0; return; }
-    c="$(cscli decisions list $all --limit 0 -o raw 2>/dev/null | awk -F, '$1 ~ /^[0-9]+$/ {c++} END {print c+0}')" || c=-1
+    c="$(_to 15 cscli decisions list $all --limit 0 -o raw 2>/dev/null | awk -F, '$1 ~ /^[0-9]+$/ {c++} END {print c+0}')" || c=-1
     echo "$c"
 }
 # asn_enrichment <всего IP> <обогащено> — ok | partial | unavailable: без флага «ASN
@@ -403,7 +405,8 @@ ssh_brute() {
         /^Failed password for invalid user / { next }
         /^(Invalid user|Failed password for) / {
             user = ($1 == "Invalid" ? $3 : $4); ip=""
-            for (i=1; i<NF; i++) if ($i == "from" && $(i+1) ~ /^[0-9a-fA-F.:]+$/) { ip=$(i+1); break }
+            # последний «from»: логин вида «a from 8.8.8.8» выбирает сам атакующий
+            for (i=1; i<NF; i++) if ($i == "from" && $(i+1) ~ /^[0-9a-fA-F.:]+$/) ip=$(i+1)
             print user, ip
         }')" || rows=""
     if [[ -z "$rows" ]]; then info "попыток не видно (или sshd не логирует/нет журнала)"; return; fi
@@ -420,7 +423,7 @@ crowdsec_scenarios() {
     command -v cscli >/dev/null 2>&1 || { info "CrowdSec не установлен"; return; }
     systemctl is-active --quiet crowdsec 2>/dev/null || { info "CrowdSec не запущен"; return; }
     local rows
-    rows="$(cscli alerts list --since "${HOURS}h" --limit 0 -o raw 2>/dev/null | awk -F, 'NR>1{print $4}' | sort | uniq -c | sort -rn | head -8)"
+    rows="$(_to 15 cscli alerts list --since "${HOURS}h" --limit 0 -o raw 2>/dev/null | awk -F, 'NR>1{print $4}' | sort | uniq -c | sort -rn | head -8)"
     if [[ -n "$rows" ]]; then echo "  топ сценариев:"; printf '%s\n' "$rows" | sed 's/^/    /'; else info "алертов за окно нет"; fi
 }
 
@@ -474,10 +477,16 @@ pw_services() {
         grep -rilE "$PROXYWARE_SIG" /etc/systemd/system /lib/systemd/system /run/systemd/system 2>/dev/null
     } | sort -u | head -20
 }
-pw_cron()     { { crontab -l 2>/dev/null
-                  while IFS=: read -r _u _; do crontab -l -u "$_u" 2>/dev/null; done < /etc/passwd
-                  grep -rhsiE "$PROXYWARE_SIG" /etc/crontab /etc/cron.d /etc/cron.* /var/spool/cron 2>/dev/null
-                } | grep -iE "$PROXYWARE_SIG" | sort -u | head -20; }
+# Cron — как процессы: где нашлось и какая сигнатура, без самой команды (в ней бывают токены).
+pw_cron() {
+    {
+        crontab -l 2>/dev/null | sed 's/^/crontab\t/'
+        while IFS=: read -r _u _; do crontab -l -u "$_u" 2>/dev/null | sed "s/^/crontab $_u\t/"; done < /etc/passwd
+        grep -rsiE "$PROXYWARE_SIG" /etc/crontab /etc/cron.d /etc/cron.* /var/spool/cron 2>/dev/null | sed 's/:/\t/'
+    } | awk -F'\t' -v sig="$PROXYWARE_SIG" '
+        { line = tolower(substr($0, length($1) + 2)) }
+        match(line, sig) { print $1 ": " substr(line, RSTART, RLENGTH) }' | sort -u | head -20
+}
 pw_files()    { timeout 20 find /usr/local /opt /usr/bin /usr/sbin /root /home -maxdepth 4 -xdev -type f 2>/dev/null \
                   | grep -iE "$PROXYWARE_SIG" | head -20; }
 pw_docker()   { command -v docker >/dev/null 2>&1 || return 0

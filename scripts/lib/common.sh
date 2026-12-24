@@ -215,16 +215,25 @@ ip6_ok() {
     if [[ "$a" == *::* ]]; then (( n <= 7 )); else (( n == 8 )); fi
 }
 
+# _to <секунды> <команда…> — timeout из coreutils; на урезанном боксе без него просто зовём команду.
+_to() { if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi; }
+
 # v6_full_stream — IPv6 → полная форма (8 групп по 4 цифры, нижний регистр), построчно со
-# stdin; не-IPv6 и невалидное пропускает как есть, префикс /N сохраняет. Ядро пишет SRC= в
+# stdin; не-IPv6 и невалидное пропускает как есть, префикс /N и диапазон a-b сохраняет. Ядро пишет SRC= в
 # полной форме, `nft list set` — в сжатой, оператор — как придётся: сравнение строк без
 # приведения не узнавало один и тот же адрес (na-report, сверка слоёв whitelist, na-fw del).
 v6_full_stream() {
     awk '
         function pad(g) { return substr("0000" g, length(g) + 1) }
-        function norm(a,   n, l, r, nl, nr, i, out, cnt, L, R, sfx, t) {
+        function norm(a,   n, l, r, nl, nr, i, out, cnt, L, R, Q, sfx, t) {
             sfx = ""; if ((i = index(a, "/"))) { sfx = substr(a, i); a = substr(a, 1, i - 1) }
             a = tolower(a)
+            # хвост из IPv4 (2001:db8::192.0.2.44) — те же две последние группы
+            if (match(a, /:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)) {
+                split(substr(a, RSTART + 1), Q, ".")
+                if (Q[1] + 0 > 255 || Q[2] + 0 > 255 || Q[3] + 0 > 255 || Q[4] + 0 > 255) return a sfx
+                a = substr(a, 1, RSTART) sprintf("%02x%02x:%02x%02x", Q[1], Q[2], Q[3], Q[4])
+            }
             # два «::» или одиночное двоеточие с краю — не адрес
             t = a
             if (a !~ /^[0-9a-f:]+$/ || a !~ /:/ || a ~ /:::/ || a ~ /^:[^:]/ || a ~ /[^:]:$/ || gsub(/::/, "", t) > 1) return a sfx
@@ -241,6 +250,8 @@ v6_full_stream() {
             for (i = 1; i <= nr; i++) out = out (cnt++ ? ":" : "") pad(R[i])
             return out sfx
         }
+        # диапазон: так nft печатает набор после auto-merge
+        (i = index($0, "-")) > 1 && index($0, ":") { print norm(substr($0, 1, i - 1)) "-" norm(substr($0, i + 1)); next }
         { print norm($0) }'
 }
 v6_full() { printf '%s\n' "$1" | v6_full_stream; }
