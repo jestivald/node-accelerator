@@ -299,7 +299,7 @@ focus_ip() {
     # членство во ВСЕХ наших nft-сетах (точная проверка, не grep)
     fam=v4; [[ "$ip" == *:* ]] && fam=v6
     if command -v nft >/dev/null 2>&1; then
-        for base in autoban suspect blocklist na_fleet; do
+        for base in autoban suspect blocklist mgmt_blocklist na_fleet; do
             nft get element inet na_filter "${base}_${fam}" "{ $ip }" >/dev/null 2>&1 && found="$found ${base}_${fam}"
         done
     fi

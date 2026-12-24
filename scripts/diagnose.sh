@@ -1994,6 +1994,19 @@ if nft -t list table inet na_filter >/dev/null 2>&1; then
             fi
         fi
     fi
+    if nft list set inet na_filter mgmt_blocklist_v4 >/dev/null 2>&1; then
+        ML4="$(nft_set_count inet na_filter mgmt_blocklist_v4)"; [[ "$ML4" =~ ^[0-9]+$ ]] || ML4=0
+        ML6="$(nft_set_count inet na_filter mgmt_blocklist_v6)"; [[ "$ML6" =~ ^[0-9]+$ ]] || ML6=0
+        [[ $(( ML4 + ML6 )) -gt 0 ]] && pass "списки MGMT_BLOCKLIST_URLS (порты управления): v4=$ML4 v6=$ML6 записей" \
+            || wrn "mgmt_blocklist пуст — список не скачался? journalctl -t na-blocklist"
+        if [[ -f "$STATE_DIR/mgmt_blocklist.last" ]]; then
+            if _bls="$(mark_age mgmt_blocklist)"; then
+                info "последнее обновление списков MGMT_BLOCKLIST_URLS: $(( _bls/3600 ))ч назад"
+            else
+                info "последнее обновление списков MGMT_BLOCKLIST_URLS: не измерено"
+            fi
+        fi
+    fi
     if nft list set inet na_filter na_fleet_v4 >/dev/null 2>&1; then
         FL4="$(nft_set_count inet na_filter na_fleet_v4)"; [[ "$FL4" =~ ^[0-9]+$ ]] || FL4=0
         [[ "$FL4" -gt 0 ]] && pass "fleet-sync: $FL4 нод флота в whitelist" \

@@ -153,10 +153,10 @@ install_all() {
     : > "$CONF/ctguard.conf"; : > "$CONF/fleet.env"
     for f in optimize.installed protect.installed sysctl.orig rps-orig.tsv thp.orig reserved-ports.na journald.persistent \
              logrotate.ceded logrotate.owned na-fw-safety.pid safety-fired.last protect.lock fleet-sync.last blocklist.last \
-             safety.pending safety.confirmed safety.firing fleet.nft fleet-names blocklist.nft; do
+             safety.pending safety.confirmed safety.firing fleet.nft fleet-names blocklist.nft mgmt_blocklist.nft mgmt_blocklist.last; do
         : > "$STATE/$f"
     done
-    mkdir -p "$STATE/blocklist.d" "$S/etc/crowdsec/parsers/s02-enrich" "$S/etc/crowdsec/acquis.d"; : > "$STATE/blocklist.d/firehol.v4"
+    mkdir -p "$STATE/blocklist.d" "$STATE/mgmt_blocklist.d" "$S/etc/crowdsec/parsers/s02-enrich" "$S/etc/crowdsec/acquis.d"; : > "$STATE/blocklist.d/firehol.v4"
     : > "$S/etc/crowdsec/parsers/s02-enrich/na-whitelist.yaml"; : > "$S/etc/crowdsec/acquis.d/na-sshd.yaml"
     : > "$S/etc/default/grub.d/98-na-xanmod.cfg"; : > "$S/etc/default/grub.d/50-cloudimg-settings.cfg"
     printf 'nic=none\n' > "$STATE/optimize.installed"
@@ -184,7 +184,8 @@ gone "снято: logrotate.owned"                       "$STATE/logrotate.owned
 kept "protect.lock сохранён" "$STATE/protect.lock"
 kept "optimize.lock сохранён" "$STATE/optimize.lock"
 for f in na-fw-safety.pid safety-fired.last fleet-sync.last blocklist.last sysctl.orig rps-orig.tsv thp.orig \
-         safety.pending safety.confirmed safety.firing fleet.nft fleet-names blocklist.nft blocklist.d; do
+         safety.pending safety.confirmed safety.firing fleet.nft fleet-names blocklist.nft blocklist.d \
+         mgmt_blocklist.nft mgmt_blocklist.last mgmt_blocklist.d; do
     gone "снят маркер: $f" "$STATE/$f"
 done
 gone "снят drop-in logrotate вместе с пустым каталогом" "$S/etc/systemd/system/logrotate.service.d"

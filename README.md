@@ -117,6 +117,13 @@
   отражателей (DNS, NTP, SSDP, memcached, CLDAP) режутся до per-IP лимитов.
 - **статич-блоклисты** *(opt-in)* — Spamhaus DROP + FireHOL L1 (+ Tor), bogon-фильтр, таймер. У каждого
   фида своя копия на диске: недоступный остаётся в наборе с прошлым содержимым, v4 и v6 независимы.
+- **списки по ссылке для портов управления** *(opt-in, `MGMT_BLOCKLIST_URLS`)* — любой список адресов по
+  https действует **только на SSH и порт node-агента** (в `FW_MODE=open` — только на SSH): клиентские порты
+  его не видят, поэтому абоненты за CGNAT не страдают от чужого заражённого телефона. Whitelist сильнее
+  списка. Копия на диске, как у блок-листов: список не скачался — действует прошлый. Пример —
+  [адреса, атаковавшие сенсоры NetAPI](https://netapi.com/compromised-ips/) за последние 48 часов
+  (брутфорс SSH и RDP, эксплойты):
+  `sudo env MGMT_BLOCKLIST_URLS=https://netapi.com/api2/netapi-compromised-ips.txt bash scripts/protect.sh`.
 - **Remnawave fleet auto-sync** *(opt-in)* — ноды флота сами держат IP друг друга в whitelist (с панели).
   Последний удачный список (и блок-листы тоже) лежит на диске и поднимается вместе с правилами — после
   ребута нода не ждёт панель.
@@ -284,7 +291,8 @@ curl -fsSL "https://raw.githubusercontent.com/jestivald/node-accelerator/$NA_REF
 | `NODE_PORT_AUTOWL` | `auto` | при whitelist-only пускать текущих established-пиров node-порта (= панель) сетом `na_nodeport_wl_*` — анти-самоотстрел. `auto` — вкл, когда wl-only вывелся из `WHITELIST` (явный `NODE_PORT_WHITELIST_ONLY=1` — только warn) / `1` форс / `0` выкл. Пиры персистятся (`NODE_PORT_PEERS`) |
 | `ENABLE_BLOCKLISTS` | `0` | статич-блоклисты Spamhaus DROP + FireHOL L1 |
 | `BLOCK_TOR` | `0` | добавить Tor exit-nodes в блоклист |
-| `BLOCKLIST_REFRESH` | `12h` | интервал обновления блоклистов |
+| `MGMT_BLOCKLIST_URLS` | _пусто_ | списки IP/CIDR по https-ссылкам (несколько — через пробел), **только на порты SSH и node-агента**. Адрес — первое слово строки, `#` и `;` — комментарий, v4 и v6 вперемешку. Порт node-агента не трогается в `FW_MODE=open` и когда он есть в `TCP_PORTS`, порты, опубликованные через `docker -p`, — тоже. `none` — выключить |
+| `BLOCKLIST_REFRESH` | `12h` | интервал обновления блоклистов и списков `MGMT_BLOCKLIST_URLS` |
 | `REMNAWAVE_URL` / `REMNAWAVE_TOKEN` | _пусто_ | панель для fleet auto-sync (токен → `fleet.env` 0600) |
 | `REMNAWAVE_NODES_URL` | _пусто_ | fleet-sync **без токена на ноде**: URL статического списка нод (JSON вида `/api/nodes` или plain-text «адрес на строку») |
 | `CADDY_AUTH_API_TOKEN` | _пусто_ | Caddy Security / Tiny Auth перед панелью → `X-Api-Key` на запросы fleet-sync. Алиас: `REMNAWAVE_CADDY_TOKEN` |

@@ -164,7 +164,7 @@ for st in ps4 psc4 icmp4 udp4_443; do
 done
 grep -q 'chain ssh_flood {' "$NFTF" || { echo "[x] strict: нет цепочки ssh_flood"; fail=1; }
 # ── v4.2 ──
-for c in c_synflood c_udpflood c_udp_amp c_portscan c_autoban c_blocklist c_bogon c_badflags c_nodeport c_catchall c_dnat_guard c_sshflood; do
+for c in c_synflood c_udpflood c_udp_amp c_portscan c_autoban c_blocklist c_mgmt_list c_bogon c_badflags c_nodeport c_catchall c_dnat_guard c_sshflood; do
     grep -q "counter $c { packets 0 bytes 0 }" "$NFTF" || { echo "[x] v4.2: не объявлен счётчик $c"; fail=1; }
 done
 grep -q 'ct status dnat ct state new jump dnat_guard' "$NFTF" || { echo "[x] v4.2: forward не ведёт новые DNAT-соединения в dnat_guard"; fail=1; }
@@ -923,6 +923,44 @@ run "$T/v44-off.log" FLEET_SYNC=0 ENABLE_BLOCKLISTS=0
     || bad "v4.4 списки: модули выключены, а таймеры остались в автозагрузке"
 grep -qF 'fleet.env с доступом к панели оставлен' "$T/v44-off.log" || bad "v4.4 списки: молчим про оставшийся на диске токен"
 [ -e "$T/state/fleet.nft" ] || [ -e "$T/state/blocklist.nft" ] || [ -e "$T/state/blocklist.d" ] && bad "v4.4 списки: модули выключены, а копии остались (поднялись бы на буте)"
+# ── MGMT_BLOCKLIST_URLS: правило только на порты управления, ссылка — вне юнита и протокола ──
+reset_t; run "$T/mgmt.log" NODE_PORT=3000 TCP_PORTS=443 'MGMT_BLOCKLIST_URLS=https://u:S3CRET@lists.example.com/a.txt?sig=a%2Bb,c  https://lists.example.com/b.txt'
+[ "$rc" -eq 0 ] || bad "mgmt: прогон упал (exit $rc): $(tail -2 "$T/mgmt.log")"
+[ "$(grep -c 'counter name c_mgmt_list drop' "$NFTF")" -eq 2 ] && grep -qF 'tcp dport { 22, 3000 } ip  saddr @mgmt_blocklist_v4 counter name c_mgmt_list drop' "$NFTF" \
+    || bad "mgmt: правило не на SSH и node-порт: $(grep c_mgmt_list "$NFTF")"
+grep -qE '@blocklist_v4' "$NFTF" && bad "mgmt: без ENABLE_BLOCKLISTS поставлен общий блок-лист"
+[ "$(cat "$T/conf/mgmt-blocklist.urls")" = "$(printf 'https://u:S3CRET@lists.example.com/a.txt?sig=a%%2Bb,c\nhttps://lists.example.com/b.txt')" ] || bad "mgmt: ссылки в файле исказились"
+[ "$(stat -c %a "$T/conf/mgmt-blocklist.urls")" = 600 ] || bad "mgmt: права файла ссылок $(stat -c %a "$T/conf/mgmt-blocklist.urls"), ждали 600"
+[ "$(grep -c '^ExecStart=' "$T/sys/na-blocklist.service")" = 1 ] && grep -q 'na-blocklist-update mgmt$' "$T/sys/na-blocklist.service" || bad "mgmt: юнит запускает не то: $(grep ^ExecStart= "$T/sys/na-blocklist.service")"
+! grep -qr S3CRET "$T/sys" "$T/mgmt.log" || bad "mgmt: пароль из ссылки попал в юнит или на экран"
+# ре-ран без ENV берёт ссылки из conf; оба модуля — один таймер, два прохода
+echo '# mgmt' > "$T/state/mgmt_blocklist.nft"; : > "$T/nft.log"; run "$T/mgmt2.log" ENABLE_BLOCKLISTS=1
+grep -q 'c_mgmt_list drop' "$NFTF" || bad "mgmt: ре-ран без ENV потерял списки"
+[ "$(grep -c '^ExecStart=' "$T/sys/na-blocklist.service")" = 2 ] || bad "mgmt: вместе с ENABLE_BLOCKLISTS должно быть два прохода"
+grep -qx -- "-f $T/state/mgmt_blocklist.nft" "$T/nft.log" || bad "mgmt: ре-ран оставил набор пустым до первого тика"
+# сменили ссылку — прежний список не поднимаем
+: > "$T/nft.log"; run "$T/mgmt3.log" MGMT_BLOCKLIST_URLS=https://lists.example.com/c.txt
+[ "$rc" -eq 0 ] && [ ! -e "$T/state/mgmt_blocklist.nft" ] && ! grep -q 'mgmt_blocklist.nft' "$T/nft.log" || bad "mgmt: после смены ссылки поднят прежний список (exit $rc)"
+# порт node-агента, который открыт и клиентам, не режем
+run "$T/mgmt4.log" NODE_PORT=443 TCP_PORTS=443
+grep -qF 'tcp dport { 22 } ip  saddr @mgmt_blocklist_v4' "$NFTF" && grep -qF 'node-порт 443 есть и в TCP_PORTS' "$T/mgmt4.log" || bad "mgmt: список действует на клиентский порт"
+# выключили — ни правила, ни таймера, ни копий, ни ссылок; своё старое правило — не «ручное»
+mkdir -p "$T/state/mgmt_blocklist.d"; : > "$NA_TEST_SYSTEMCTL_LOG"; run "$T/mgmt6.log" MGMT_BLOCKLIST_URLS=none ENABLE_BLOCKLISTS=0
+[ "$rc" -eq 0 ] || bad "mgmt: выключение остановило прогон (exit $rc): $(tail -2 "$T/mgmt6.log")"
+grep -q 'mgmt_blocklist' "$NFTF" && bad "mgmt: выключен, а правило осталось"
+grep -qx 'disable --now na-blocklist.timer' "$NA_TEST_SYSTEMCTL_LOG" || bad "mgmt: выключен, а таймер остался"
+[ -e "$T/state/mgmt_blocklist.d" ] || [ -e "$T/conf/mgmt-blocklist.urls" ] && bad "mgmt: выключен, а копии или ссылки остались"
+# open: порт node-агента может быть inbound'ом
+reset_t; run "$T/mgmt5.log" FW_MODE=open NODE_PORT=3000 MGMT_BLOCKLIST_URLS=https://lists.example.com/c.txt
+grep -qF 'tcp dport { 22 } ip  saddr @mgmt_blocklist_v4' "$NFTF" || bad "mgmt: open: правило должно быть только на SSH (exit $rc)"
+# без файрвола наборов нет: настройка не мешает прогону, таймер и файл ссылок не ставятся
+reset_t; run "$T/mgmt-skip.log" FW_MODE=skip MGMT_BLOCKLIST_URLS=https://lists.example.com/c.txt
+[ "$rc" -eq 0 ] && grep -qF 'блоклисты живут в сетах na_filter — пропущены' "$T/mgmt-skip.log" || bad "mgmt: FW_MODE=skip упал или промолчал (exit $rc): $(tail -2 "$T/mgmt-skip.log")"
+{ [ ! -e "$T/conf/mgmt-blocklist.urls" ] && [ ! -e "$T/sys/na-blocklist.timer" ]; } || bad "mgmt: FW_MODE=skip поставил таймер или файл ссылок"
+for u in http://lists.example.com/a.txt 'https://lists.example.com/$(id)' 'https://u:S3CRET@lists.example.com/a"b' ftp://x; do
+    run "$T/mgmt7.log" "MGMT_BLOCKLIST_URLS=$u"
+    { [ "$rc" -ne 0 ] && ! grep -q S3CRET "$T/mgmt7.log"; } || bad "mgmt: принята ссылка $u или пароль попал на экран"
+done
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/nft"; chmod +x "$T/bin/nft"
 
 # ── na-fw-top-talkers: TCP_PORTS=none — не повод молча считать :443; отказ ss — ошибка ──

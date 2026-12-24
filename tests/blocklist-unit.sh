@@ -13,7 +13,9 @@
 #   4. запись берётся целиком: ::ffff:1.2.3.4 не превращается в блок на 1.2.3.4;
 #   5. 224.0.0.0/3 и приватные сети FireHOL отбрасываются молча (это не ошибка фида), а опечатка
 #      `x.x.x.x/0` — с сообщением;
-#   6. возраст набора — по самому старому фиду.
+#   6. возраст набора — по самому старому фиду;
+#   7. списки оператора (аргумент mgmt) живут отдельно: свой набор, свои копии, ссылка с паролем не
+#      видна ни в argv, ни в журнале, сменённая ссылка не оставляет прежний список.
 #
 # Не требует root/сети/systemd. Запуск: bash tests/blocklist-unit.sh
 set -uo pipefail   # без -e: проверки — «команда; check $?»
@@ -36,7 +38,8 @@ cat > "$T/bin/curl" <<'CURL'
 #!/bin/sh
 printf '%s\n' "$*" >> "$REC/curl.argv"
 OUT=""; URL=""
-while [ $# -gt 0 ]; do case "$1" in -o) OUT="$2"; shift;; *) URL="$1";; esac; shift; done
+while [ $# -gt 0 ]; do case "$1" in -o) OUT="$2"; shift;; -K) URL="$(sed -n 's/^url = "\(.*\)"$/\1/p' "$2")"; shift;; *) URL="$1";; esac; shift; done
+URL="${URL%%\?*}"
 [ -f "$REC/feed/${URL##*/}" ] || exit 28
 cp "$REC/feed/${URL##*/}" "$OUT"
 CURL
@@ -173,6 +176,35 @@ has 6 2a02:0001:0000:0000:0000:0000:0000:0000/48; check $? "все фиды ле
 rm -f "$T/conf/custom-blocklist.txt" "$REC"/live?; rm -rf "${T:?}/state"; mkdir -p "$T/state"
 go
 { [ ! -f "$REC/live4" ] && [ ! -f "$REC/live6" ] && [ ! -f "$T/state/blocklist.last" ]; }; check $? "нет ни фидов, ни копий → ничего не тронуто и штампа нет"
+
+echo "== списки оператора для портов управления (mgmt) =="
+rm -f "$REC"/live?; rm -rf "${T:?}/state"; mkdir -p "$T/state"
+printf '# комментарий\n198.51.100.7\n198.51.100.7\n192.0.2.0/28 ; сеть\n10.1.1.1\n0.0.0.0/0\n' > "$REC/feed/one.txt"
+printf '203.0.113.5\n2a02:5::7\n' > "$REC/feed/two.txt"
+printf '203.0.113.99\n' > "$REC/feed/firehol_level1.netset"
+printf 'https://lists.example.com/one.txt\nhttps://user:S3CRET@two.example.com/two.txt?sig=S1GN\n' > "$T/conf/mgmt-blocklist.urls"
+printf '192.0.2.250\n' > "$T/conf/custom-blocklist.txt"
+go mgmt
+{ has 4 198.51.100.7 && has 4 192.0.2.0/28 && has 4 203.0.113.5; }; check $? "адреса обоих списков в наборе"
+[ "$(sed -n '1p' "$REC/live4")" = "flush set inet na_filter mgmt_blocklist_v4" ]; check $? "набор — mgmt_blocklist, а не общий blocklist"
+has 6 2a02:0005:0000:0000:0000:0000:0000:0007; check $? "v6 из того же файла — тоже"
+{ hasnt 4 203.0.113.99 && hasnt 4 192.0.2.250; }; check $? "публичные фиды и custom-blocklist.txt сюда не подмешиваются"
+! grep -qE '(^|[ {,])(10\.|0\.0)' "$REC/live4"; check $? "приватные адреса и опечатка /0 в набор не попали"
+{ logged 'список lists.example.com (v4): отброшено 1' && ! logged 'не скачался'; }; check $? "опечатка названа в журнале, список без v6 — не ошибка"
+! grep -qE 'S3CRET|S1GN' "$REC/curl.argv" "$REC/logger.out"; check $? "пароль и подпись из ссылки не видны ни в argv, ни в журнале"
+cat "$REC/live4" "$REC/live6" | cmp -s - "$T/state/mgmt_blocklist.nft"; check $? "удачный набор лёг на диск в свой файл"
+{ [ -s "$T/state/mgmt_blocklist.last" ] && [ ! -e "$T/state/blocklist.last" ] && [ ! -e "$T/state/blocklist.d" ]; }; check $? "копии и штамп общих блок-листов не тронуты"
+rm -f "$REC/feed/one.txt"; go mgmt
+{ has 4 198.51.100.7 && has 4 203.0.113.5; }; check $? "список не скачался — действует прошлая копия"
+logged 'список lists.example.com не обновился: 28'; check $? "…и это сказано в журнале"
+printf '<html>404</html>\n' > "$REC/feed/one.txt"; go mgmt
+has 4 198.51.100.7; check $? "вместо списка пришла страница — прошлая копия на месте"
+printf 'https://lists.example.com/three.txt\n' > "$T/conf/mgmt-blocklist.urls"; printf '203.0.113.6\n' > "$REC/feed/three.txt"; go mgmt
+{ has 4 203.0.113.6 && hasnt 4 198.51.100.7 && hasnt 4 203.0.113.5; }; check $? "ссылку сменили — записи прежних списков ушли"
+! grep -q '2a02:0005' "$REC/live6"; check $? "…и v6, которого в новом списке нет, тоже"
+rm -f "$REC"/live? "$REC/feed/three.txt"; rm -rf "${T:?}/state"; mkdir -p "$T/state"; go mgmt
+{ [ ! -f "$REC/live4" ] && [ ! -f "$T/state/mgmt_blocklist.last" ] && logged 'прошлой копии нет'; }; check $? "ни списка, ни копии → набор не тронут, штампа нет"
+rm -f "$T/conf/custom-blocklist.txt"
 
 if [ "$fail" -ne 0 ]; then echo "BLOCKLIST-UNIT: FAIL"; exit 1; fi
 echo "BLOCKLIST-UNIT: OK (фиды независимы, вложенные сети схлопнуты, семейства порознь, мусор и опечатки не доходят до nft)"

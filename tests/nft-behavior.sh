@@ -14,7 +14,9 @@
 #      а на полном наборе — общий потолок, а не открытая дверь для перебора;
 #   7. опубликованный (DNAT) порт: забаненный адрес режется в forward, whitelist проходит;
 #   8. SYNPROXY: рукопожатие на защищённом порту завершается (v4.2: synproxy до invalid-drop
-#      + nf_conntrack_tcp_loose=0); SYN-rate, бан и whitelist решаются ДО synproxy.
+#      + nf_conntrack_tcp_loose=0); SYN-rate, бан и whitelist решаются ДО synproxy;
+#   9. MGMT_BLOCKLIST_URLS: адрес из списка не проходит на SSH и порт node-агента, а на клиентский
+#      порт — проходит; whitelist сильнее списка.
 # Размер набора и пол timeout ужаты ручками NA_RATE_SET_SIZE/NA_RATE_TO_*, чтобы проверить
 # переполнение и истечение за секунды.
 #
@@ -62,6 +64,16 @@ OUT="$(TERM=dumb NA_NO_LOCK=1 DRY_RUN=1 REMNAWAVE_NONINTERACTIVE=1 ENABLE_CROWDS
        bash "$T/scripts/protect.sh" 2>&1)" || { echo "$OUT" | tail -20; echo "[x] генерация SYNPROXY-варианта не прошла"; exit 1; }
 F="$(sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' <<<"$OUT" | sed -nE 's/.*Генерация nftables → (\/tmp\/na_filter\.[A-Za-z0-9]+\.nft).*/\1/p' | tail -1)"
 cp "$F" "$T/ruleset-sp.nft"; rm -f "$F"
+# вариант со списком оператора: SSH_PORT оставлен и в TCP_PORTS второго файла (путь через synproxy)
+gen_mgmt() {   # gen_mgmt <файл> [VAR=знач…]
+    local out="$1"; shift
+    OUT="$(env TERM=dumb NA_NO_LOCK=1 DRY_RUN=1 REMNAWAVE_NONINTERACTIVE=1 ENABLE_CROWDSEC=0 UDP_PORTS=none \
+           MGMT_BLOCKLIST_URLS=https://lists.example.com/ips.txt "$@" bash "$T/scripts/protect.sh" 2>&1)" || { echo "$OUT" | tail -20; echo "[x] генерация варианта MGMT_BLOCKLIST_URLS не прошла"; exit 1; }
+    F="$(sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' <<<"$OUT" | sed -nE 's/.*Генерация nftables → (\/tmp\/na_filter\.[A-Za-z0-9]+\.nft).*/\1/p' | tail -1)"
+    cp "$F" "$out"; rm -f "$F"
+}
+gen_mgmt "$T/ruleset-mgmt.nft" TCP_PORTS=8443 NODE_PORT=2222 NODE_PORT_WHITELIST_ONLY=0
+gen_mgmt "$T/ruleset-mgmt-sp.nft" TCP_PORTS=22,8443 NODE_PORT=none ENABLE_SYNPROXY=1 FLEET_SYNC=1 REMNAWAVE_URL=https://panel.example.com REMNAWAVE_TOKEN=ci-token
 # timeout набора = max(пол, 2× восстановление корзины): 3/2 с → 2 с × 2 = 4 с
 SET_TO=4
 
@@ -104,7 +116,7 @@ def serve(fam, addr, port):
     s.bind((addr, port)); s.listen(512)
     while True:
         c, _ = s.accept(); c.close()
-for fam, addr, port in ((socket.AF_INET, "10.77.0.1", 8443), (socket.AF_INET6, "fd77::1", 8443), (socket.AF_INET, "10.77.0.1", 22)):
+for fam, addr, port in ((socket.AF_INET, "10.77.0.1", 8443), (socket.AF_INET6, "fd77::1", 8443), (socket.AF_INET, "10.77.0.1", 22), (socket.AF_INET, "10.77.0.1", 2222)):
     threading.Thread(target=serve, args=(fam, addr, port), daemon=True).start()
 threading.Event().wait()
 PY
@@ -237,6 +249,28 @@ elif modprobe nft_synproxy 2>/dev/null || [[ -d /sys/module/nft_synproxy ]]; the
     fi
 else
     echo "  skip (нет nft_synproxy в ядре раннера)"
+fi
+
+echo "== 9. MGMT_BLOCKLIST_URLS: список действует только на порты управления =="
+ip netns exec "$SRV" sysctl -q -w net.netfilter.nf_conntrack_tcp_loose=1
+if ip netns exec "$SRV" nft -f "$T/ruleset-mgmt.nft"; then
+    check "до списка адрес проходит на SSH, node-порт и клиентский" "1/1/1" "$(connects 10.77.0.17 10.77.0.1 22 1)/$(connects 10.77.0.17 10.77.0.1 2222 1)/$(connects 10.77.0.17 10.77.0.1 8443 1)"
+    ip netns exec "$SRV" nft add element inet na_filter mgmt_blocklist_v4 '{ 10.77.0.17 }'
+    check "адрес из списка: SSH и node-порт закрыты, клиентский порт открыт" "0/0/1" "$(connects 10.77.0.17 10.77.0.1 22 1)/$(connects 10.77.0.17 10.77.0.1 2222 1)/$(connects 10.77.0.17 10.77.0.1 8443 1)"
+    check "адрес не из списка по-прежнему проходит на SSH" 1 "$(connects 10.77.0.18 10.77.0.1 22 1)"
+    [[ "$(cnt c_mgmt_list)" -gt 0 ]] && ok_ "счётчик c_mgmt_list вырос" || fail_ "счётчик c_mgmt_list не вырос"
+    ip netns exec "$SRV" nft add element inet na_filter whitelist_v4 '{ 10.77.0.17 }'
+    check "whitelist сильнее списка" 1 "$(connects 10.77.0.17 10.77.0.1 22 1)"
+else
+    fail_ "ruleset с MGMT_BLOCKLIST_URLS не загрузился"
+fi
+if grep -q 'synproxy mss' "$T/ruleset-mgmt-sp.nft"; then
+    ip netns exec "$SRV" sysctl -q -w net.netfilter.nf_conntrack_tcp_loose=0
+    ip netns exec "$SRV" nft -f "$T/ruleset-mgmt-sp.nft" || fail_ "ruleset MGMT_BLOCKLIST_URLS + SYNPROXY не загрузился"
+    ip netns exec "$SRV" nft add element inet na_filter mgmt_blocklist_v4 '{ 10.77.0.17 }'
+    check "SSH оставлен и в TCP_PORTS под SYNPROXY: список решается до рукопожатия, клиентский порт открыт" "0/1" "$(connects 10.77.0.17 10.77.0.1 22 1)/$(connects 10.77.0.17 10.77.0.1 8443 1)"
+    ip netns exec "$SRV" nft add element inet na_filter na_fleet_v4 '{ 10.77.0.17 }'
+    check "нода флота сильнее списка и под SYNPROXY" 1 "$(connects 10.77.0.17 10.77.0.1 22 1)"
 fi
 
 echo
