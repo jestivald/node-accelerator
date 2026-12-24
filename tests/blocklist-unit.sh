@@ -155,6 +155,8 @@ hasnt 4 192.0.2.90; check $? "убранная из фида — не остал
 ! logged 'nft не принял'; check $? "…и без отказа в журнале"
 [ ! -f "$REC/gen" ]; check $? "…служебная таблица не оставлена"
 ! grep -qx 'delete table inet na_gen' "$REC/deleted"; check $? "…и чужая таблица с похожим именем не тронута"
+: > "$REC/nolist"; printf '192.0.2.99\n' > "$REC/feed/firehol_level1.netset"; go; rm -f "$REC/nolist"
+{ has 4 192.0.2.91 && hasnt 4 192.0.2.99; }; check $? "набор не читается — замену не начинаем: вернуть прежнее было бы нечем"
 rm -f "$REC/k54"
 
 echo "== семейства независимы =="

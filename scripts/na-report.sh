@@ -401,7 +401,8 @@ ssh_brute() {
     # Журнал читаем один раз и только для SSH. Invalid user уже сообщает об отказе,
     # повторная Failed password for invalid user завышала число попыток и топ IP.
     rows="$(journalctl --since "-${HOURS}h" --no-pager -o cat -u ssh -u sshd -u 'ssh@*' -u 'sshd@*' 2>/dev/null | awk '
-        { sub(/^.*sshd(-session)?\[[0-9]+\]: /, "") }
+        # префикс журнала срезаем, только если строка с него начинается: логин выбирает атакующий
+        !/^(Invalid user|Failed password for) / { sub(/^[^:]*(:[0-9][0-9]:[0-9][0-9][^:]*)?sshd(-session)?\[[0-9]+\]: /, "") }
         /^Failed password for invalid user / { next }
         /^(Invalid user|Failed password for) / {
             user = ($1 == "Invalid" ? $3 : $4); ip=""
@@ -423,7 +424,9 @@ crowdsec_scenarios() {
     command -v cscli >/dev/null 2>&1 || { info "CrowdSec не установлен"; return; }
     systemctl is-active --quiet crowdsec 2>/dev/null || { info "CrowdSec не запущен"; return; }
     local rows
-    rows="$(_to 15 cscli alerts list --since "${HOURS}h" --limit 0 -o raw 2>/dev/null | awk -F, 'NR>1{print $4}' | sort | uniq -c | sort -rn | head -8)"
+    # ответ целиком или никак: таймаут на половине списка выглядел полным топом, а до первой строки — «алертов нет»
+    rows="$(_to 15 cscli alerts list --since "${HOURS}h" --limit 0 -o raw 2>/dev/null)" || { info "не измерено: cscli не ответил за 15 с"; return; }
+    rows="$(awk -F, 'NR>1{print $4}' <<<"$rows" | sort | uniq -c | sort -rn | awk 'NR <= 8')"
     if [[ -n "$rows" ]]; then echo "  топ сценариев:"; printf '%s\n' "$rows" | sed 's/^/    /'; else info "алертов за окно нет"; fi
 }
 

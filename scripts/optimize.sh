@@ -359,7 +359,7 @@ xanmod_drop() {
             || (kv == "" && $1 ~ /^linux-(image|headers)-.*xanmod/ && $2 != "installed") { print $1 }')
     (( ${#pkgs[@]} )) || return 1
     na_apt purge -y -qq "${pkgs[@]}" >/dev/null 2>&1 || return 1
-    update-grub >/dev/null 2>&1 || true
+    update-grub >/dev/null 2>&1 || return 1   # в меню остался бы пункт на снятое ядро
     [[ -z "$2" || ! -e "/boot/vmlinuz-$2" ]] && [[ -z "$(dpkg --audit 2>/dev/null || true)" ]] || return 1
     rm -f "$STATE_DIR/xanmod.pkg"
 }
@@ -1745,7 +1745,10 @@ if ! mkswap "$DEV" >/dev/null 2>&1 || ! swapon -p 100 "$DEV" 2>/dev/null; then
     zramctl --reset "$DEV" 2>/dev/null
     echo "na-zram: $DEV — mkswap/swapon не прошёл" >&2; exit 1
 fi
-echo "$DEV" > "$own"
+if ! echo "$DEV" > "$own"; then   # без записи остановка не знает, какой swap снимать
+    swapoff "$DEV" 2>/dev/null; zramctl --reset "$DEV" 2>/dev/null
+    echo "na-zram: не записан $own" >&2; exit 1
+fi
 echo "na-zram: $DEV size=$SIZE"
 ZR
     chmod +x /usr/local/sbin/na-zram-setup

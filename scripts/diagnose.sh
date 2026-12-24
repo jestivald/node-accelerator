@@ -347,8 +347,8 @@ input_has_dport() {
                 END { exit !found }' <<<"$expr" && return 0 ;;
         esac
     done < <(sed 's/ comment ".*//' <<<"$NA_CHAIN" \
-        | grep -oE '(^|[[:space:]])dport[[:space:]]+(\{[^}]*\}|@[[:alnum:]_.-]+|[0-9]+(-[0-9]+)?)' \
-        | sed -E 's/^[[:space:]]*dport[[:space:]]+//')
+        | grep -oE '(^|[[:space:]])(tcp|th)[[:space:]]+dport[[:space:]]+(\{[^}]*\}|@[[:alnum:]_.-]+|[0-9]+(-[0-9]+)?)' \
+        | sed -E 's/^[[:space:]]*(tcp|th)[[:space:]]+dport[[:space:]]+//')
     return 1
 }
 # Пересобранная вручную таблица могла потерять переход, хотя маркер остался.
@@ -628,11 +628,14 @@ cs_allowlist_field() {
             }
         }'
 }
+CS_CREDS=/etc/crowdsec/local_api_credentials.yaml
 cs_native_allowlist() {
     local lists name out
     command -v cscli >/dev/null 2>&1 || return 0
     # LAPI лежит — cscli повторяет запрос, пока не остановим: `--fast --json` шёл 11 с вместо одной
-    systemctl is-active --quiet crowdsec 2>/dev/null || return 0
+    # (агент остановлен, но LAPI на другой машине — спрашиваем: баунсер слушается её)
+    systemctl is-active --quiet crowdsec 2>/dev/null \
+        || { [[ -r "$CS_CREDS" ]] && ! grep -qE '^url:[[:space:]]*"?https?://(127\.|localhost|\[::1\])' "$CS_CREDS"; } || return 0
     lists="$(_to 3 cscli allowlists list -o json 2>/dev/null)" || return 0
     # адреса обычно уже в самом списке; старые версии отдают только имена
     out="$(cs_allowlist_field value <<<"$lists")"
@@ -648,7 +651,7 @@ cs_native_allowlist() {
 wl_elements() {
     awk '
         # comment "hub.example.net" и «# до 10.12» — не адреса, хотя точка в них есть
-        { gsub(/comment "[^"]*"/, ""); sub(/#.*/, "") }
+        { gsub(/comment[ \t]+"[^"]*"/, ""); sub(/#.*/, "") }
         /elements[[:space:]]*=/ { inside=1; sub(/^.*elements[[:space:]]*=[[:space:]]*\{/, "") }
         inside {
             if (index($0,"}")) { sub(/}.*/, ""); inside=0 }
@@ -661,7 +664,7 @@ wl_live() {
 }
 wl_file() {
     awk -v name="$1" '
-        { gsub(/comment "[^"]*"/, ""); sub(/#.*/, "") }
+        { gsub(/comment[ \t]+"[^"]*"/, ""); sub(/#.*/, "") }
         $1=="set" && $2==name { inside=1 }
         inside {
             print
@@ -1025,8 +1028,10 @@ emit_json() {
     cc="$(val net.ipv4.tcp_congestion_control)"; qd="$(val net.core.default_qdisc)"
     ctmax="$(val net.netfilter.nf_conntrack_max)"; ctmax="${ctmax:-0}"
     ctcnt="$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)"
-    [[ "$ctmax" =~ ^[1-9][0-9]*$ ]] || ctmax=0; [[ "$ctcnt" =~ ^(0|[1-9][0-9]*)$ ]] || ctcnt=0
-    ctpct=0; (( ctmax > 0 )) && ctpct=$(( ctcnt * 100 / ctmax ))
+    # пусто — модуль conntrack не загружен (0), не число — источник сломан (−1): пустой таблицей это не назвать
+    [[ "${ctmax:-0}" =~ ^(0|[1-9][0-9]*)$ ]] || ctmax=-1; [[ "${ctcnt:-0}" =~ ^(0|[1-9][0-9]*)$ ]] || ctcnt=-1
+    ctmax="${ctmax:-0}"; ctcnt="${ctcnt:-0}"; ctpct=0
+    if (( ctmax < 0 || ctcnt < 0 )); then ctpct=-1; elif (( ctmax > 0 )); then ctpct=$(( ctcnt * 100 / ctmax )); fi
     uln="$(ulimit -n 2>/dev/null || echo 0)"; [[ "$uln" =~ ^[0-9]+$ ]] || uln=0   # RLIMIT=infinity → "unlimited" сломал бы JSON-число
     minsnd="$(val net.ipv4.tcp_min_snd_mss)"; minsnd="${minsnd:-0}"
     mtuprobe="$(val net.ipv4.tcp_mtu_probing)"; mtuprobe="${mtuprobe:-0}"
@@ -1836,7 +1841,7 @@ if nft -t list table inet na_filter >/dev/null 2>&1; then
                 CD_NOTE=""
                 [[ -n "$SSH_IP_NOW" ]] && printf '%s\n' "$CDRIFT_L" | grep -qxF "$_ssh_norm" \
                     && CD_NOTE=" (среди них $SSH_IP_NOW — это IP текущей сессии)"
-                wrn "whitelist НЕ переживёт ре-ран protect: в WHITELIST= из protect.conf нет $CDRIFT адрес(ов) — $(printf '%s\n' "$CDRIFT_L" | paste -sd' ' -)$CD_NOTE. Добавлены транзитно (SSH-IP при прогоне protect) или руками; при ре-ране из другой сессии исчезнут. Закрепить: WHITELIST=…,$(printf '%s\n' "$CDRIFT_L" | head -1) ре-ран protect"
+                wrn "whitelist НЕ переживёт ре-ран protect: в WHITELIST= из protect.conf нет $CDRIFT адрес(ов) — $(printf '%s\n' "$CDRIFT_L" | paste -sd' ' -)$CD_NOTE. Добавлены транзитно (SSH-IP при прогоне protect) или руками; при ре-ране из другой сессии исчезнут. Закрепить: WHITELIST=…,$(printf '%s\n' "$CDRIFT_L" | head -1 | sed 's/^.*-.*$/<адреса из диапазона по одному или сетью>/') ре-ран protect"
             elif [[ -n "$LIVE_WL$CONF_WL" ]]; then
                 pass "whitelist ⊆ WHITELIST= в protect.conf (переживёт ре-ран protect)"
             fi
@@ -2290,7 +2295,7 @@ if [[ -n "$NP_DET" ]]; then
         for _np in ${NP_DET//,/ }; do
             input_has_dport "$_np" || NP_MISS+="${NP_MISS:+,}$_np"
             if [[ -f "$STATE_DIR/protect.installed" && ",$NP_FW,$NP_TCPP," != *",$_np,"* ]] \
-               && ! grep -qE "^[^#]*dport[^#]*(^|[^0-9])$_np([^0-9]|\$)" "$CONF_DIR"/na_filter.d/input/*.nft 2>/dev/null; then
+               && ! grep -qE "^[^#]*(tcp|th) dport[^#]*[^0-9]$_np([^0-9]|\$)" "$CONF_DIR"/na_filter.d/input/*.nft 2>/dev/null; then
                 NP_MARK_MISS+="${NP_MARK_MISS:+,}$_np"
             fi
         done

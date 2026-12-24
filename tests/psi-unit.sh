@@ -76,8 +76,9 @@ sandbox() {   # системные пути → в песочницу
   awk '/^# ─── 2b\./{f=1} /^# ─── 3\./{f=0} f' "$REPO_ROOT/scripts/optimize.sh"; } | sandbox > "$T/section.sh"
 [ -s "$T/section.sh" ] || { echo "[x] не смог извлечь секцию 2b из optimize.sh"; exit 1; }
 
-awk '/^    # psi=1 в GRUB_CMDLINE_LINUX_DEFAULT/{f=1} f{print} f && /^    fi$/ && ++n == 2 {exit}' \
-    "$REPO_ROOT/scripts/rollback.sh" | sandbox > "$T/rollback-psi.sh"
+{ awk '/^regrub\(\) \{/{f=1} f{print} f && /^}$/{exit}' "$REPO_ROOT/scripts/rollback.sh"
+  awk '/^    # psi=1 в GRUB_CMDLINE_LINUX_DEFAULT/{f=1} f{print} f && /^    fi$/ && ++n == 2 {exit}' "$REPO_ROOT/scripts/rollback.sh"; } \
+    | sandbox > "$T/rollback-psi.sh"
 [ -s "$T/rollback-psi.sh" ] || { echo "[x] не смог извлечь psi-блок из rollback.sh"; exit 1; }
 
 cat > "$T/wrap-optimize.sh" <<WRAP

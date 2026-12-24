@@ -209,6 +209,12 @@ check "запись остальным — скачаны" test "$(trust '{$1=su
 # «+» в правах — ACL: бит группы показывает маску, писать может и посторонний
 check "ACL с записью — скачаны" test "$(trust '{$1=substr($1,1,5) "w" substr($1,7) "+"; $4=0; print}')" = скачаны
 check "ACL без записи (метка SELinux, чтение) — рядом" test "$(trust '{$1=substr($1,1,5) "-" substr($1,7) "+"; print}')" = рядом
+# scripts/ в порядке, а каталог проекта открыт на запись всем: папку можно подменить целиком
+chmod 0777 "$T/repo"; run "$T/repo/install.sh" diagnose --json
+check "каталог проекта открыт всем — модули скачаны" test -s "$NA_TEST_CURL_LOG"
+chmod 1777 "$T/repo"; run "$T/repo/install.sh" diagnose --json
+check "…со sticky-битом (как /tmp) — рядом" test ! -s "$NA_TEST_CURL_LOG"
+chmod 0755 "$T/repo"
 for c in optimize protect all rollback persist; do
     NA_TEST_NO_ROOT=1 run "$T/repo/install.sh" "$c"
     check "$c без root — отказ до запуска модуля" test "$rc" = 93

@@ -34,15 +34,23 @@ remove_nft_table() {
 }
 
 # stock_kernel — старшее штатное ядро в /boot: его выберет GRUB, когда уйдёт «XanMod первым» или сам
-# XanMod. stock_ready — оно поднимется: уже загружено или с годным initrd (раньше хватало любого ядра
-# с любым файлом initrd — даже пустым, а грузилось старшее).
+# XanMod. stock_ready — оно поднимется: initrd на диске есть и цел (раньше хватало любого ядра с любым файлом
+# initrd — даже пустым, а грузилось старшее). То, что это ядро работает сейчас, о файле на диске не говорит.
 stock_kernel() {
     local f
     for f in /boot/vmlinuz-*; do
-        [[ -f "$f" && "$f" != *xanmod* ]] && echo "${f##*/vmlinuz-}"
+        [[ -f "$f" && "$f" != *xanmod* && "$f" != *.old ]] && echo "${f##*/vmlinuz-}"
     done | sort -V | tail -n 1
 }
-stock_ready() { [[ -n "$1" ]] && { [[ "$1" == "$(uname -r)" ]] || initrd_ok "$1"; }; }
+stock_ready() { [[ -n "$1" ]] && initrd_ok "$1"; }
+# regrub <зачем> — пересобрать меню. Не вышло — код 1 и отметка: повторный откат попробует снова, а не решит, что
+# пересобирать нечего (наш drop-in уже удалён, а в grub.cfg — прежнее)
+regrub() {
+    if update-grub >/dev/null 2>&1; then rm -f "$STATE_DIR/grub.dirty"; return 0; fi
+    mkdir -p "$STATE_DIR"; echo "$1" > "$STATE_DIR/grub.dirty"
+    err "меню GRUB не пересобралось ($1) — загрузится прежний пункт: разберись с update-grub и повтори откат"
+    rollback_rc=1
+}
 
 rollback_xanmod() {
     local pkg running stock installed
@@ -71,7 +79,8 @@ rollback_xanmod() {
         rollback_rc=1
         return
     fi
-    mapfile -t packages < <(awk '$2 == "installed" && $1 ~ /^linux-(image|headers)-.*xanmod/ { print $1 }' <<<"$installed")
+    # и недонастроенные: образ от оборванной установки лежит в /boot и первым в меню
+    mapfile -t packages < <(awk '$2 != "not-installed" && $2 != "config-files" && $1 ~ /^linux-(image|headers)-.*xanmod/ { print $1 }' <<<"$installed")
     # метапакета уже нет — apt отверг бы весь список, и ядро осталось бы
     [[ "$pkg" =~ ^linux-xanmod[-a-z0-9.+]+$ ]] && pkg_ok "$pkg" && packages+=("$pkg")
     if (( ${#packages[@]} )); then
@@ -81,7 +90,12 @@ rollback_xanmod() {
             rollback_rc=1
             return
         fi
-        update-grub >/dev/null 2>&1 || true
+        regrub "после удаления XanMod"
+    fi
+    if compgen -G '/boot/vmlinuz-*xanmod*' >/dev/null; then
+        err "пакеты XanMod сняты, а образ в /boot остался ($(ls /boot/vmlinuz-*xanmod* | paste -sd' ' -)) — он может загрузиться первым: удали его и сделай update-grub"
+        rollback_rc=1
+        return
     fi
     rm -f /etc/apt/sources.list.d/xanmod*.list /etc/apt/keyrings/xanmod-archive-keyring.gpg "$STATE_DIR/xanmod.pkg"
     na_apt update -qq 2>/dev/null || true
@@ -96,14 +110,14 @@ rollback_optimize() {
     rm -f /etc/systemd/journald.conf.d/10-na-size.conf /etc/systemd/journald.conf.d/na-size.conf
     sed -i '/# === node-accelerator ===/,/# === \/node-accelerator ===/d' /etc/security/limits.conf 2>/dev/null || true
 
-    # Старый откат вырезал и строки оператора. При наличии учёта берём только
-    # файлы, в которые строку добавил optimize; без маркера не считаем PAM своим.
+    # Старый откат вырезал и строки оператора. Берём только файлы, в которые строку добавил optimize по учёту
+    # (v4.4+). Учёта нет — установка старая, и чья строка, неизвестно: оставляем, вреда от неё нет.
     local pam
     local -a pam_files=()
     if [[ -f "$STATE_DIR/pam-limits.added" ]]; then
         mapfile -t pam_files < "$STATE_DIR/pam-limits.added"
-    elif [[ -f "$STATE_DIR/optimize.installed" ]]; then
-        pam_files=(/etc/pam.d/common-session /etc/pam.d/common-session-noninteractive)
+    elif [[ -f "$STATE_DIR/optimize.installed" ]] && grep -qs '^session required pam_limits.so$' /etc/pam.d/common-session /etc/pam.d/common-session-noninteractive; then
+        info "строка «session required pam_limits.so» в /etc/pam.d/common-session* оставлена: установка до v4.4, чья она — неизвестно"
     fi
     for pam in "${pam_files[@]}"; do
         case "$pam" in /etc/pam.d/common-session|/etc/pam.d/common-session-noninteractive) ;; *) continue ;; esac
@@ -153,8 +167,7 @@ rollback_optimize() {
     fi
     # MSS clamp ставился не всем: проверка на хосте, где nft не разрешён, краснила бы любой откат
     if [[ -f "$CONF_DIR/na_mss.nft" ]] || nft list table inet na_mss >/dev/null 2>&1; then
-        remove_nft_table inet na_mss
-        rm -f "$CONF_DIR/na_mss.nft"
+        if remove_nft_table inet na_mss; then rm -f "$CONF_DIR/na_mss.nft"; fi
     fi
 
     systemctl daemon-reload
@@ -304,7 +317,7 @@ rollback_optimize() {
             rollback_rc=1
         else
             rm -f /etc/default/grub.d/98-na-xanmod.cfg
-            [[ -f /etc/default/grub.d/99-na-psi.cfg ]] || update-grub >/dev/null 2>&1 || warn "Не удалось обновить GRUB после снятия 98-na-xanmod.cfg"
+            [[ -f /etc/default/grub.d/99-na-psi.cfg ]] || regrub "после снятия 98-na-xanmod.cfg"
             rt+="порядок ядер в GRUB — снова по номеру версии${stock:+ (штатное — $stock)}; "
         fi
     fi
@@ -314,7 +327,7 @@ rollback_optimize() {
     # Замена подстроки ломала соседний параметр вроде other=psi=1.
     if [[ -f /etc/default/grub.d/99-na-psi.cfg ]]; then
         if rm -f /etc/default/grub.d/99-na-psi.cfg; then
-            update-grub >/dev/null 2>&1 || warn "Не удалось обновить GRUB после снятия 99-na-psi.cfg"
+            regrub "после снятия 99-na-psi.cfg"
         fi
     fi
     if [[ -f /etc/default/grub ]] \
@@ -328,7 +341,7 @@ rollback_optimize() {
             s/^([[:blank:]]*GRUB_CMDLINE_LINUX_DEFAULT=[\"'][^\"']*)[[:blank:]]+psi=1([[:blank:]]|[\"'])/\1\2/
             t psi
         }" /etc/default/grub 2>/dev/null; then
-            update-grub >/dev/null 2>&1 || warn "Не удалось обновить GRUB после удаления psi=1"
+            regrub "после удаления psi=1"
             info "psi=1 убран из GRUB_CMDLINE_LINUX_DEFAULT (/proc/pressure исчезнет после reboot)"
         else
             warn "не смог убрать psi=1 из /etc/default/grub — проверь вручную"
@@ -350,10 +363,13 @@ rollback_optimize() {
     fi
     # «НЕ ПЕРЕЗАГРУЖАЙСЯ» жило в маркере, который сейчас уйдёт, а негодное ядро остаётся первым в меню
     local risk; risk="$(sed -n 's/^reboot_risk=//p' "$STATE_DIR/optimize.installed" 2>/dev/null | head -n 1)"
+    [[ -n "$risk" ]] || risk="$(cat "$STATE_DIR/xanmod.risk" 2>/dev/null)"
     if [[ -n "$risk" && "$(uname -r)" != *xanmod* ]] && compgen -G '/boot/vmlinuz-*xanmod*' >/dev/null; then
+        echo "$risk" > "$STATE_DIR/xanmod.risk"   # маркер уходит, а повторный откат обязан сказать то же
         err "НЕ ПЕРЕЗАГРУЖАЙСЯ: ядро XanMod осталось и к загрузке не готово ($risk). Снять его: NA_REMOVE_XANMOD=1 rollback optimize"
         rollback_rc=1
-    fi
+    else rm -f "$STATE_DIR/xanmod.risk"; fi
+    [[ ! -f "$STATE_DIR/grub.dirty" ]] || regrub "$(cat "$STATE_DIR/grub.dirty")"
     # учёт PAM — вместе с маркером: прерванный откат без него принял бы установку за старую
     rm -f "$STATE_DIR/optimize.installed" "$STATE_DIR/pam-limits.added" "$CONF_DIR/optimize.conf"
     info "Runtime после отката optimize: ${rt%; }. Лимиты nofile для сервисов, qdisc на карте и ip_forward — после ребута; XanMod — по флагу; доустановленные пакеты (irqbalance, ethtool, logrotate) остаются"
@@ -425,12 +441,12 @@ rollback_protect() {
                 if [[ "${NA_PURGE_CROWDSEC:-0}" != 1 ]]; then
                     if systemctl restart "$cs_legacy" >/dev/null 2>&1 && systemctl start crowdsec-firewall-bouncer >/dev/null 2>&1; then
                         info "CrowdSec scope: возвращён ручной $cs_legacy (как было до protect)"
-                    else
+                        rm -f "$STATE_DIR/crowdsec-legacy-scope.disabled"
+                    else   # метка остаётся: повтор попробует снова, а не оставит баунсер остановленным
                         err "Не удалось вернуть ручной CrowdSec scope: $cs_legacy"
                         rollback_rc=1
                     fi
-                fi
-                rm -f "$STATE_DIR/crowdsec-legacy-scope.disabled"
+                else rm -f "$STATE_DIR/crowdsec-legacy-scope.disabled"; fi
             fi
         else
             info "CrowdSec scope оставлен на SSH ($CONF_DIR/na-crowdsec-scope.nft). Для всех портов: sudo env CROWDSEC_SCOPE=all ENABLE_CROWDSEC=1 FW_MODE=skip bash install.sh protect"
@@ -490,6 +506,11 @@ case "$WHAT" in
         if ! na_lock protect; then
             # Запасной таймер сейфти (nohup) версий до v4.3 наследовал замок и держал его весь
             # SAFETY_DELAY: `sleep` — его потомок. Мы и так снимаем файрвол — гасим и пробуем снова.
+            # Но сначала — свободен ли второй замок: погасить сейфти и отказаться от отката значило бы оставить
+            # неподтверждённые правила навсегда.
+            if [[ "$WHAT" == all && -e "$STATE_DIR/optimize.lock" ]] && ! ( exec 8<"$STATE_DIR/optimize.lock"; flock -n 8 ); then
+                err "optimize занят, откат не начат"; exit 1
+            fi
             if _sp="$(na_safety_pid "$STATE_DIR/na-fw-safety.pid")"; then
                 pkill -P "$_sp" 2>/dev/null || true; kill "$_sp" 2>/dev/null || true; sleep 1
             fi

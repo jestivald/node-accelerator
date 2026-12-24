@@ -54,12 +54,13 @@ case "$*" in
   *"-u ssh "*|--since*)
       [ "${NA_TEST_REPORT_SSH:-0}" = 1 ] || exit 0
       # `-o cat` — только текст сообщения, без «host sshd[…]: »
-      case "$*" in *"-o cat"*) strip='s/^.*sshd[^:]*: //' ;; *) strip='' ;; esac
+      case "$*" in *"-o cat"*) strip='s/^[^]]*\]: //' ;; *) strip='' ;; esac
       sed "$strip" <<'SSH'
 Aug 01 00:01:00 host sshd-session[5]: Invalid user guest from 192.0.2.6 port 45000
 Aug 01 00:01:01 host sshd-session[5]: Failed password for invalid user guest from 192.0.2.6 port 45000 ssh2
 Aug 01 00:01:02 host sshd-session[6]: Failed password for root from 2001:db8::1 port 45001 ssh2
 Aug 01 00:01:03 host sshd-session[7]: Invalid user a from 8.8.8.8 from 192.0.2.66 port 45002
+Aug 01 00:01:04 host sshd-session[8]: Invalid user bob sshd[12]: x from 192.0.2.67 port 45003
 SSH
       ;;
   *"-k -b all"*) cat "${NA_TEST_KLOG:-$NA_T/klog}" ;;
@@ -312,13 +313,18 @@ echo "== 9. v4.4: SSH и полное окно алертов =="
 printf '#!/bin/sh\nexit 0\n' > "$BIN/systemctl"; chmod +x "$BIN/systemctl"
 : > "$T/journal.calls"
 NA_TEST_REPORT_SSH=1 argrc >/dev/null
-check "SSH: sshd-session, дубль invalid user исключён" 'всего попыток: 3' "$(grep -oE 'всего попыток: [0-9]+' "$T/a.out")"
+check "SSH: sshd-session, дубль invalid user исключён" 'всего попыток: 4' "$(grep -oE 'всего попыток: [0-9]+' "$T/a.out")"
 check "SSH: один запрос с четырьмя фильтрами unit" 1 \
     "$(awk '/-u ssh -u sshd -u ssh@\* -u sshd@\*/{n++} END{print n+0}' "$T/journal.calls")"
 check "SSH: нет полных выгрузок журнала для разбора SSH" 0 \
     "$(awk '/^--since / && !/-u ssh /{n++} END{print n+0}' "$T/journal.calls")"
 check "SSH: логин «a from 8.8.8.8» не переводит стрелки на чужой адрес" '1 0' \
     "$(grep -cE '^ +1 192\.0\.2\.66$' "$T/a.out") $(grep -cF '8.8.8.8' "$T/a.out")"
+check "SSH: логин с «sshd[12]: » внутри не теряет попытку" 1 "$(grep -cE '^ +1 192\.0\.2\.67$' "$T/a.out")"
+cp "$BIN/cscli" "$T/cscli.keep2"; printf '#!/bin/sh\ncase "$*" in "alerts list "*) echo "id,source,ip,reason"; echo "1,cs,198.51.100.1,fixture/one"; exit 124 ;; esac\nexit 0\n' > "$BIN/cscli"
+argrc >/dev/null
+check "CrowdSec: ответ оборвался — «не измерено», а не топ по куску" "1 0" "$(grep -c 'не измерено: cscli не ответил' "$T/a.out") $(grep -c 'fixture/one' "$T/a.out")"
+cp "$T/cscli.keep2" "$BIN/cscli"; NA_TEST_REPORT_SSH=1 argrc >/dev/null
 check "CrowdSec: виден сценарий после 50-го алерта" 'fixture/tail' "$(grep -oF 'fixture/tail' "$T/a.out")"
 
 echo "== 10. v4.4: отчёт proxyware =="

@@ -53,15 +53,29 @@ _na_trusted() {
     [[ "$group" == "$owner" && ( -z "$members" || "$members" == "$owner" ) ]] || return 1
     getent passwd | awk -F: -v gid="$gid" -v owner="$owner" '$4 == gid && $1 != owner { other=1 } END { exit other }'
 }
+# _na_dirs_safe <каталог> — никто посторонний не подменит scripts/ целиком: каталог, куда может писать кто угодно
+# (или чужая группа), без sticky-бита позволяет переименовать в нём чужую папку. /tmp со sticky — годится.
+_na_dirs_safe() {
+    local d="$1" mode
+    while :; do
+        mode="$(ls -ldn "$d" 2>/dev/null)" || return 1; mode="${mode%% *}"
+        if [[ "${mode:9:1}" != [tT] ]]; then
+            [[ "${mode:8:1}" != w ]] || return 1
+            [[ "${mode:5:1}" != w ]] || _na_trusted "$d" || return 1
+        fi
+        [[ "$d" != / ]] || return 0
+        d="$(dirname "$d")"
+    done
+}
 if [[ -n "$NA_SELF" && -f "$NA_SELF" ]]; then
-    _cand="$(cd "$(dirname "$NA_SELF")" && pwd)/scripts"
+    _cand="$(cd "$(dirname "$NA_SELF")" && pwd -P)/scripts"
     _ok=1
-    { _na_trusted "$_cand" && _na_trusted "$_cand/lib"; } || _ok=0
+    { _na_dirs_safe "$(dirname "$_cand")" && _na_trusted "$_cand" && _na_trusted "$_cand/lib"; } || _ok=0
     for _m in $NA_MODULES; do { [[ -f "$_cand/$_m" ]] && _na_trusted "$_cand/$_m"; } || _ok=0; done
     if [[ "$_ok" == 1 ]]; then
         SCRIPTS="$_cand"
     elif [[ -d "$_cand" ]]; then
-        echo "[!] $_cand не доверенный (чужой владелец, запись для группы/остальных или не все модули) — модули скачаю по NA_REF" >&2
+        echo "[!] $_cand не доверенный (чужой владелец, запись для группы/остальных — в том числе в каталоге выше — или не все модули): модули скачаю по NA_REF" >&2
     fi
     unset _cand _ok _m
 fi

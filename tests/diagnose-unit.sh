@@ -1530,6 +1530,9 @@ echo 'tcp dport { 443, 2222 } accept' > "$T/etc/node-accelerator/na_filter.d/inp
 diag44 > "$T/o33frag.txt" 2>/dev/null
 grep_ok "node-agent: порт держит na_filter.d/input — ✔" "✔  node-agent порт(ы) 2222 согласованы с живой цепочкой" "$T/o33frag.txt"
 rm -rf "${T:?}/etc/node-accelerator/na_filter.d"; cp "$T/prot.44" "$PROT"
+awk '{print} /iif "lo"/ {print "\t\tudp dport 2222 drop"}' "$T/chain.44" > "$NFTD/chain-input"
+diag44 > "$T/o33udp.txt" 2>/dev/null
+grep_not "udp dport 2222 — не допуск для TCP-агента" "✔  node-agent порт(ы) 2222" "$T/o33udp.txt"
 cp "$T/chain.44" "$NFTD/chain-input"; cp "$SSD/estab-mss" "$T/mss.44"
 printf '0 0 10.0.0.5:2222 203.0.113.5:40000\n' >> "$SSD/estab-mss"
 diag44 > "$T/o33live.txt" 2>/dev/null
@@ -1576,7 +1579,7 @@ cp "$T/pconf.44" "$PCONF"
 cp "$T/wl6.44" "$NFTD/set-whitelist_v6"
 # комментарии — не адреса, хотя в них есть точки; скобка в комментарии не обрывает набор
 cp "$NFTD/set-whitelist_v4" "$T/wl4.33"
-set_fixture whitelist_v4 '203.0.113.5 comment "hub.example.net }", 192.0.2.0/24 comment "до 10.12"'
+set_fixture whitelist_v4 $'203.0.113.5 comment\t"hub.example.net } #1", 192.0.2.0/24 comment "до 10.12"'
 check "комментарии в живом наборе не считаются адресами" -1 "$(v6drift)"
 cp "$T/wl4.33" "$NFTD/set-whitelist_v4"
 
@@ -1758,6 +1761,11 @@ check "CS allowlist: адреса взяты прямо из списка, inspe
 : > "$T/cscalls"
 NA_TEST_CSDOWN=3 NA_TEST_CS_NATIVE=1 NA_TEST_CS_TABLE=1 NA_TEST_CSCALLS="$T/cscalls" diag44 --fast --json > "$T/o37down.json" 2>/dev/null
 check "CS остановлен: cscli allowlists не зовём (ждал бы LAPI до таймаута)" 0 "$(grep -c 'allowlists' "$T/cscalls")"
+# агент остановлен, но LAPI — на другой машине: баунсер слушается её, и список там
+printf 'url: http://198.51.100.2:8080/\nlogin: x\n' > "$T/etc/crowdsec/local_api_credentials.yaml"
+NA_TEST_CSDOWN=3 NA_TEST_CS_NATIVE=2 NA_TEST_CS_TABLE=1 diag44 --fast --json > "$T/o37remote.json" 2>/dev/null
+check "LAPI на другой машине — allowlist прочитан" 0 "$(jget "$T/o37remote.json" whitelist_drift_crowdsec)"
+rm -f "${T:?}/etc/crowdsec/local_api_credentials.yaml"
 NA_TEST_CS_NATIVE=1 NA_TEST_CS_TABLE=1 diag44 > "$T/o37.txt" 2>/dev/null
 grep_ok "CS allowlist: parser-only адреса не защищены от CAPI при scope all" \
     "whitelist прикрыт только парсером CrowdSec: 192.0.2.0/24 203.0.113.5 — решения CAPI действуют на все порты" "$T/o37.txt"

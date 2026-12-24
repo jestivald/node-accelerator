@@ -56,6 +56,8 @@ tool="$(basename "$0")"
 root="$NA_T/root"
 case "$tool:$1" in
     systemctl:is-enabled) exit 1 ;;
+    update-grub:*) exit "${NA_T_GRUB_RC:-0}" ;;
+    systemctl:restart) [[ "${NA_T_LEGACY_FAIL:-0}" == 0 || "$2" != crowdsec-nft-scope.service ]]; exit ;;
     systemctl:daemon-reload) [[ "${NA_T_KILL:-0}" == 0 ]] || kill -9 "$PPID" ;;   # откат оборвался на середине
     systemctl:cat) [[ "${NA_T_LEGACY:-0}" == 1 ]]; exit ;;
     nft:delete) [[ "${NA_T_NFT_STUCK:-}" != "$3 $4" ]]; exit ;;
@@ -79,6 +81,7 @@ case "$tool:$1" in
         if [[ " $* " == *" purge "* ]]; then
             [[ "${NA_T_PURGE_FAIL:-0}" == 0 ]] || exit 100
             : > "$root/packages"
+            [[ "${NA_T_PURGE_KEEP:-0}" == 1 ]] || for f in "$root"/boot/vmlinuz-*xanmod*; do [[ ! -f "$f" ]] || rm -f "$f"; done
         fi ;;
     dpkg-query:*)
         if [[ "$#" == 2 ]]; then cat "$root/packages"
@@ -87,8 +90,13 @@ case "$tool:$1" in
 esac
 STUB
 done
-# lsinitramfs: содержимое TRUNC — обрезанный архив
-printf '#!/bin/sh\n! grep -q TRUNC "$1"\n' > "$BIN/lsinitramfs"
+# lsinitramfs: содержимое TRUNC — обрезанный архив, UCODE — один микрокод без /init
+cat > "$BIN/lsinitramfs" <<'LSI'
+#!/bin/sh
+grep -q TRUNC "$1" && exit 1
+grep -q UCODE "$1" && { echo kernel/x86/microcode/GenuineIntel.bin; exit 0; }
+printf 'bin\ninit\nlib/modules\n'
+LSI
 printf '#!/bin/sh\nif [ "$1" = -r ]; then echo "${NA_T_UNAME:-6.1.0-stock}"; else echo "${NA_T_UNAME:-6.1.0-stock}"; fi\n' > "$BIN/uname"
 chmod +x "$BIN"/*
 export PATH="$BIN:$PATH"
@@ -194,7 +202,9 @@ kept "оставлен na_filter.d/local.nft"      "$CONF/na_filter.d/local.nft"
 kept "оставлен чужой logrotate nginx"      "$S/etc/logrotate.d/nginx"
 kept "оставлен чужой sysctl оператора"     "$S/etc/sysctl.d/99-operator.conf"
 check "limits.conf: наш блок вырезан, остальное цело" "# stock|* soft core 0|# tail" "$(paste -sd'|' "$S/etc/security/limits.conf")"
-check "pam: убран только pam_limits"        "session required pam_unix.so" "$(cat "$S/etc/pam.d/common-session")"
+# установка до v4.4 учёта не вела: чья строка, неизвестно — остаётся, и об этом сказано
+check "pam: без учёта строка pam_limits оставлена" "session required pam_unix.so|session required pam_limits.so" "$(paste -sd'|' "$S/etc/pam.d/common-session")"
+check "…и сказано почему" yes "$(seen 'оставлена: установка до v4.4, чья она — неизвестно' "$T/out")"
 
 echo "== 2. порядок: таймеры раньше сервисов, всё — раньше удаления таблиц =="
 t_safety="$(line_of 'stop na-fw-safety.timer')"; t_tab="$(line_of 'delete table inet na_filter')"
@@ -243,6 +253,10 @@ check "…и код 1" 1 "$rc"
 kept "без стокового initrd сохранена метка" "$STATE/xanmod.pkg"
 : > "$S/boot/initrd.img-6.1-stock"; NA_REMOVE_XANMOD=1 RB optimize
 check "пустой стоковый initrd — тоже не ядро" no "$(seen ' purge ')"
+echo UCODE > "$S/boot/initrd.img-6.1-stock"; NA_REMOVE_XANMOD=1 RB optimize
+check "initrd из одного микрокода — тоже" no "$(seen ' purge ')"
+echo TRUNC > "$S/boot/initrd.img-6.1-stock"; NA_T_UNAME=6.1-stock NA_REMOVE_XANMOD=1 RB optimize
+check "штатное ядро работает, но его initrd на диске негодный — XanMod не снимаем" no "$(seen ' purge ')"
 # годный initrd у старого ядра, а загрузится старшее — с обрезанным
 echo x > "$S/boot/initrd.img-6.1-stock"; touch "$S/boot/vmlinuz-6.9-stock"; echo TRUNC > "$S/boot/initrd.img-6.9-stock"
 NA_REMOVE_XANMOD=1 RB optimize
@@ -281,6 +295,25 @@ gone "initrd починили — drop-in снят" "$S/etc/default/grub.d/98-na
 install_all; printf 'nic=none\nreboot_risk=нет initrd\n' > "$STATE/optimize.installed"; touch "$S/boot/vmlinuz-6.18-xanmod1"
 RB optimize
 check "негодное ядро осталось: «НЕ ПЕРЕЗАГРУЖАЙСЯ» не теряется вместе с маркером" "yes 1" "$(seen 'НЕ ПЕРЕЗАГРУЖАЙСЯ' "$T/out") $rc"
+
+install_all; touch "$S/boot/vmlinuz-6.18-xanmod1" "$S/boot/vmlinuz-6.1-stock"; echo x > "$S/boot/initrd.img-6.1-stock"
+rm -f "$S/boot/vmlinuz-7.0-generic" "$S/boot/initrd.img-7.0-generic"; NA_T_GRUB_RC=1 RB optimize
+check "update-grub не отработал: код 1" 1 "$rc"
+kept "…и отметка для повтора" "$STATE/grub.dirty"
+RB optimize
+check "повтор пересобирает меню, хотя drop-in уже снят" yes "$(seen 'update-grub')"
+gone "…отметка снята" "$STATE/grub.dirty"
+printf 'reboot_risk=нет initrd\n' > "$STATE/optimize.installed"; RB optimize; RB optimize
+check "второй откат тоже говорит «НЕ ПЕРЕЗАГРУЖАЙСЯ»" "yes 1" "$(seen 'НЕ ПЕРЕЗАГРУЖАЙСЯ' "$T/out") $rc"
+rm -f "$S"/boot/vmlinuz-*xanmod*; RB optimize
+check "образа XanMod больше нет — риск забыт" "no 0" "$(seen 'НЕ ПЕРЕЗАГРУЖАЙСЯ' "$T/out") $rc"
+xanmod_fixture; touch "$S/boot/vmlinuz-6.1-xanmod1" "$S/boot/vmlinuz-6.1-stock"; echo x > "$S/boot/initrd.img-6.1-stock"
+printf 'linux-image-6.1-xanmod1 half-configured\nlinux-image-6.1-stock installed\n' > "$S/packages"
+NA_REMOVE_XANMOD=1 RB optimize
+check "недонастроенный образ XanMod тоже снимается" yes "$(seen 'linux-image-6.1-xanmod1')"
+xanmod_fixture; touch "$S/boot/vmlinuz-6.1-xanmod1"; NA_T_PURGE_KEEP=1 NA_REMOVE_XANMOD=1 RB optimize
+check "пакеты сняты, а образ остался — код 1, метка на месте" "1 yes" "$rc $([[ -f "$STATE/xanmod.pkg" ]] && echo yes || echo no)"
+rm -f "$S"/boot/vmlinuz-*xanmod*
 
 echo "== 5c. \`su\` без «-»: sbin нет в PATH =="
 install_all
@@ -321,6 +354,14 @@ install_all
 sleep 0.5; echo "$old" > "$STATE/na-fw-safety.pid"
 RB protect
 check "замок держит старый сейфти-таймер — он снят, откат прошёл" 0 "$rc"
+kill "$old" 2>/dev/null || true; wait "$old" 2>/dev/null || true
+
+# …но если optimize занят, откат не начнётся — и сейфти гасить нельзя: правила остались бы неподтверждёнными навсегда
+install_all
+"$WBASH" -c 'exec 9>"$1"; flock -n 9; exec -a "sh -c sleep 60; na-fw-safety-revert" bash -c "sleep 60; :" 9>&9' _ "$STATE/protect.lock" & old=$!
+sleep 0.5; echo "$old" > "$STATE/na-fw-safety.pid"; exec {held}>"$STATE/optimize.lock"; flock -n "$held"
+RB all; exec {held}>&-
+check "all при занятом optimize: отказ, а сейфти-таймер жив" "1 жив" "$rc $(kill -0 "$old" 2>/dev/null && echo жив || echo погашен)"
 kill "$old" 2>/dev/null || true; wait "$old" 2>/dev/null || true
 
 echo "== 7. сейфти: живой таймер, чужой PID и старый /tmp =="
@@ -387,6 +428,9 @@ install_all; : > "$STATE/crowdsec-legacy-scope.disabled"
 NA_T_LEGACY=1 RB protect
 check "повтор после обрыва: ручной scope и баунсер подняты" "yes yes" "$(seen 'restart crowdsec-nft-scope.service') $(seen 'start crowdsec-firewall-bouncer')"
 gone "…флаг снят" "$STATE/crowdsec-legacy-scope.disabled"
+install_all; : > "$STATE/crowdsec-legacy-scope.disabled"; NA_T_LEGACY=1 NA_T_LEGACY_FAIL=1 RB protect
+check "ручной scope не поднялся: код 1, флаг остаётся для повтора" "1 yes" "$rc $([[ -f "$STATE/crowdsec-legacy-scope.disabled" ]] && echo yes || echo no)"
+rm -f "$STATE/crowdsec-legacy-scope.disabled"
 scope_fixture
 printf 'table ip cs_custom {}\ntable ip6 cs_custom6 {}\n' > "$CONF/na-crowdsec-scope.nft"
 NA_PURGE_CROWDSEC=1 RB protect
@@ -398,6 +442,8 @@ gone "при purge снят наш whitelist CrowdSec" "$S/etc/crowdsec/parsers/
 gone "при purge снят наш источник журнала" "$S/etc/crowdsec/acquis.d/na-sshd.yaml"
 
 echo "== 10. сводный код частичного отката при ошибках nft и APT =="
+install_all; NA_T_NFT_STUCK="inet na_mss" RB optimize
+kept "na_mss не удалилась — файл остаётся, повтор попробует снова" "$CONF/na_mss.nft"
 for table in na_filter na_ctguard na_mss; do
     install_all
     NA_T_NFT_STUCK="inet $table" RB all
