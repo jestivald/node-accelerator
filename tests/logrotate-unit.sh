@@ -168,6 +168,11 @@ expect "владелец уступленной маски назван (nginx-l
 expect "у владельца daily БЕЗ maxsize — warn об этом" grep -q "daily БЕЗ maxsize/size" "$T/out.log"
 expect "состояние уступки записано (logrotate.ceded)" test -s "$STATE/logrotate.ceded"
 expect "в ceded: маска → владелец → none" grep -qE "^$T/var/log/nginx/\*\.log	$LRD/nginx-legacy	none$" "$STATE/logrotate.ceded"
+# чужая станса держит только access.log — error.log под отданной маской не ротирует никто
+printf '%s\n' "$T/var/log/nginx/access.log" '{ daily }' > "$LRD/nginx-legacy"; rm -f "$STANZA"
+expect "секция отработала (rc=0)" run_section
+expect "непокрытый файл отданной маски назван" grep -q "не ротирует никто: $T/var/log/nginx/error.log" "$T/out.log"
+printf '%s\n' "$T/var/log/nginx/*" '{ daily }' > "$LRD/nginx-legacy"; rm -f "$STANZA"; run_section
 expect "в owned: оставшаяся маска remnanode" grep -qF "$T/var/log/remnanode/*.log" "$STATE/logrotate.owned"
 expect_not "в owned НЕТ уступленной маски nginx" grep -qF "$T/var/log/nginx" "$STATE/logrotate.owned"
 
@@ -211,6 +216,9 @@ echo "== ENABLE_LOGROTATE=0 снимает состояние =="
 : > "$REC/logrotate.argv"
 ENABLE_LOGROTATE=0 NA_LOG_PATHS="$MASKS" "$WBASH" "$T/wrap.sh" > "$T/out.log" 2>&1 || true
 expect_not "ceded снят при ENABLE_LOGROTATE=0" test -e "$STATE/logrotate.ceded"
+expect_not "…таймер прошлого прогона снят, а не крутит логи дальше" test -e "$T/systemd/na-logrotate.timer"
+expect_not "…и наша станса" test -e "$STANZA"
+expect "…таймер остановлен" grep -qx 'disable --now na-logrotate.timer' "$REC/systemctl.argv"
 
 if [ "$fail" -ne 0 ]; then echo "LOGROTATE-UNIT: FAIL"; exit 1; fi
 echo "LOGROTATE-UNIT: OK (ре-ран жив, конфликты решает вердикт logrotate, глобы не раскрываются, чужие дубликаты не наши, уступка видна: владелец/кап/состояние)"

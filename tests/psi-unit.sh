@@ -4,16 +4,16 @@
 # отката из rollback.sh в песочнице против стаба update-grub и фейкового
 # /etc/default/grub. Секции — top-level код, целиком optimize в CI не гоняется.
 #
-# Что стережём (issue #37):
-#   1. ENABLE_PSI=0 (дефолт) не трогает /etc/default/grub ВООБЩЕ — в т.ч. не снимает
-#      psi=1, дописанный оператором;
-#   2. ENABLE_PSI=1 дописывает psi=1 ВНУТРЬ кавычек GRUB_CMDLINE_LINUX_DEFAULT и зовёт
-#      update-grub; ре-ран не дублирует параметр;
-#   3. маркер optimize.installed получает psi=1 ТОЛЬКО когда параметр дописали мы —
-#      чужой psi=1 не присваиваем, и rollback его не снимет;
-#   4. ядро без CONFIG_PSI и нестандартная строка GRUB — молча пропускаем/предупреждаем,
-#      прогон не падает (секция не должна ронять optimize посреди мутаций);
-#   5. rollback снимает psi=1 только при psi=1 в маркере и оставляет строку опрятной.
+# Что стережём (issue #37, v4.4):
+#   1. ENABLE_PSI=0 (дефолт) не трогает cmdline — в т.ч. не снимает psi=1 оператора; свой
+#      drop-in от прошлого ENABLE_PSI=1 — снимает;
+#   2. ENABLE_PSI=1 кладёт СВОЙ /etc/default/grub.d/99-na-psi.cfg, файл оператора цел: на
+#      облачной Ubuntu cmdline задана в grub.d и перебивала правку основного файла — psi=1 не
+#      доезжал до ядра никогда; ре-ран параметр не дублирует;
+#   3. «уже включён» — отдельный параметр в ЭФФЕКТИВНОЙ cmdline, а не подстрока (nopsi=1);
+#   4. ядро без CONFIG_PSI, нет GRUB, своя сборка cmdline — предупреждение, прогон не падает;
+#   5. rollback правит /etc/default/grub только при psi=1 в маркере (версии до 4.4 дописывали
+#      туда) и оставляет строку опрятной.
 #
 # Не требует root/сети/systemd. Запуск: bash tests/psi-unit.sh
 set -euo pipefail
@@ -72,7 +72,8 @@ sandbox() {   # системные пути → в песочницу
                 -e "s#/boot/config-#$T/boot/config-#g" \
                 -e "s#/proc/pressure/cpu#$T/proc/pressure/cpu#g"
 }
-awk '/^# ─── 2b\./{f=1} /^# ─── 3\./{f=0} f' "$REPO_ROOT/scripts/optimize.sh" | sandbox > "$T/section.sh"
+{ awk '/^grub_eff\(\) \{/,/^\}/' "$REPO_ROOT/scripts/optimize.sh"
+  awk '/^# ─── 2b\./{f=1} /^# ─── 3\./{f=0} f' "$REPO_ROOT/scripts/optimize.sh"; } | sandbox > "$T/section.sh"
 [ -s "$T/section.sh" ] || { echo "[x] не смог извлечь секцию 2b из optimize.sh"; exit 1; }
 
 awk '/^    # psi=1 в GRUB_CMDLINE_LINUX_DEFAULT/{f=1} f{print} f && /^    fi$/{exit}' \
@@ -104,7 +105,10 @@ set_grub()   { printf '%s\n' 'GRUB_TIMEOUT=5' "GRUB_CMDLINE_LINUX_DEFAULT=\"$1\"
 kernel_cfg() { printf '%s\n' "$@" > "$T/boot/config-$(uname -r)"; }
 cmdline()    { grep '^GRUB_CMDLINE_LINUX_DEFAULT=' "$GRUB"; }
 marker()     { printf '%s\n' "installed_at=now" "nic=ens18" "psi=$1" > "$T/state/optimize.installed"; }
-reset_case() { : > "$REC/update-grub.calls"; rm -f "$T/state/optimize.installed" "$T/vars" "$T/backup"/*; }
+PSID="$GRUB.d/99-na-psi.cfg"
+# эффективная cmdline — как её соберёт grub-mkconfig: основной файл, поверх него grub.d/*.cfg
+eff()        { ( . "$GRUB"; for x in "$GRUB.d"/*.cfg; do [ -r "$x" ] && . "$x"; done; echo "$GRUB_CMDLINE_LINUX_DEFAULT" ); }
+reset_case() { : > "$REC/update-grub.calls"; rm -f "$T/state/optimize.installed" "$T/vars" "$T/backup"/* "$GRUB.d"/*.cfg; }
 run_opt()    { rc=0; "$WBASH" "$T/wrap-optimize.sh" > "$T/out" 2>&1 || rc=$?; return 0; }
 run_rb()     { rc=0; "$WBASH" "$T/wrap-rollback.sh" > "$T/out" 2>&1 || rc=$?; return 0; }
 var()        { grep "^$1=" "$T/vars" | cut -d= -f2-; }
@@ -127,38 +131,55 @@ run_opt
 expect "чужой psi=1 НЕ снят" grep -q 'psi=1' "$GRUB"
 expect "маркер psi=0 (не наш параметр)" test "$(var PSI_MARK)" = "0"
 
-# ── Кейс 2: ENABLE_PSI=1 дописывает ─────────────────────────────────────────────
+# ── Кейс 2: ENABLE_PSI=1 — свой drop-in, файл оператора не трогаем (v4.4) ───────
 echo "== ENABLE_PSI=1 =="
-reset_case; set_grub "quiet"
+reset_case; set_grub "quiet"; cp "$GRUB" "$T/grub.before"
 ENABLE_PSI=1 run_opt
 expect "секция отработала (rc=0)" test "$rc" -eq 0
-expect "psi=1 дописан ВНУТРЬ кавычек" test "$(cmdline)" = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet psi=1"'
+expect "psi=1 в эффективной cmdline" test "$(eff)" = "quiet psi=1"
+expect "/etc/default/grub оператора не тронут" cmp -s "$T/grub.before" "$GRUB"
 expect "update-grub позван" test "$(ug_calls)" -eq 1
-expect "маркер psi=1 (наш параметр)" test "$(var PSI_MARK)" = "1"
+expect "маркер psi=0 (правок в файле оператора нет)" test "$(var PSI_MARK)" = "0"
 expect "затребован reboot" test "$(var REBOOT_NEEDED)" = "1"
 expect "причина ребута названа" grep -q 'psi=1' <<<"$(var REBOOT_WHY)"
-expect "бэкап grub сделан" test -f "$T/backup/grub"
-expect "остальные строки grub целы" grep -qx 'GRUB_TIMEOUT=5' "$GRUB"
 
 echo "== ре-ран с ENABLE_PSI=1 (идемпотентность) =="
 : > "$REC/update-grub.calls"
-marker 1                       # маркер, каким его написал бы optimize на прошлом прогоне
 ENABLE_PSI=1 run_opt
-expect "psi=1 ровно один" test "$(grep -c 'psi=1' "$GRUB")" -eq 1
-expect "строка не дублирует параметр" test "$(cmdline)" = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet psi=1"'
+expect "psi=1 ровно один" test "$(eff | tr ' ' '\n' | grep -cx 'psi=1')" -eq 1
 expect "update-grub повторно не звался" test "$(ug_calls)" -eq 0
-expect "маркер psi=1 перенесён с прошлого прогона" test "$(var PSI_MARK)" = "1"
+
+echo "== облачная Ubuntu: cmdline задана в grub.d и перебивает основной файл =="
+# так psi=1, дописанный версиями до 4.4 в основной файл, не доезжал до ядра никогда
+reset_case; set_grub "quiet psi=1"; marker 1; mkdir -p "$GRUB.d"
+echo 'GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0"' > "$GRUB.d/50-cloudimg-settings.cfg"
+ENABLE_PSI=1 run_opt
+expect "psi=1 доехал поверх облачного файла" test "$(eff)" = "console=tty1 console=ttyS0 psi=1"
+expect "маркер прежней правки сохранён (откат её снимет)" test "$(var PSI_MARK)" = "1"
+
+echo "== похожий параметр — не psi=1 =="
+reset_case; set_grub "quiet nopsi=1"
+ENABLE_PSI=1 run_opt
+expect "nopsi=1 за psi=1 не сошёл" test "$(eff)" = "quiet nopsi=1 psi=1"
+
+echo "== ENABLE_PSI=0 после =1: свой drop-in снимаем =="
+: > "$REC/update-grub.calls"; run_opt
+expect "drop-in удалён" test ! -e "$PSID"
+expect "меню GRUB пересобрано" test "$(ug_calls)" -eq 1
 
 echo "== psi=1 от оператора + ENABLE_PSI=1, маркера нет =="
 reset_case; set_grub "quiet psi=1"
 ENABLE_PSI=1 run_opt
 expect "маркер psi=0 — параметр не присваиваем" test "$(var PSI_MARK)" = "0"
-expect "grub не переписан" test "$(cmdline)" = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet psi=1"'
+expect "ничего не добавлено" test ! -e "$PSID"
 
-echo "== пустое значение GRUB_CMDLINE_LINUX_DEFAULT =="
+echo "== пустое значение и одинарные кавычки =="
 reset_case; set_grub ""
 ENABLE_PSI=1 run_opt
-expect "без ведущего пробела" test "$(cmdline)" = 'GRUB_CMDLINE_LINUX_DEFAULT="psi=1"'
+expect "пустая cmdline: psi=1 есть" test "$(eff | tr -d ' ')" = "psi=1"
+reset_case; printf '%s\n' "GRUB_CMDLINE_LINUX_DEFAULT='quiet'" > "$GRUB"
+ENABLE_PSI=1 run_opt
+expect "одинарные кавычки (раньше — «допиши вручную»)" test "$(eff)" = "quiet psi=1"
 
 # ── Кейс 3: ядро без CONFIG_PSI ─────────────────────────────────────────────────
 echo "== ядро без CONFIG_PSI =="
@@ -170,14 +191,12 @@ expect "сказано про CONFIG_PSI" grep -q 'CONFIG_PSI' "$T/out"
 kernel_cfg 'CONFIG_PSI=y' 'CONFIG_PSI_DEFAULT_DISABLED=y'
 
 # ── Кейс 4: нестандартная строка и отсутствие grub ──────────────────────────────
-echo "== нестандартный GRUB_CMDLINE_LINUX_DEFAULT =="
-reset_case
-printf '%s\n' "GRUB_CMDLINE_LINUX_DEFAULT='quiet'" > "$GRUB"
+echo "== grub.d собирает cmdline по-своему =="
+reset_case; set_grub "quiet"; echo 'GRUB_CMDLINE_LINUX_DEFAULT="fixed"' > "$GRUB.d/zz-last.cfg"
 ENABLE_PSI=1 run_opt
 expect "секция отработала (rc=0)" test "$rc" -eq 0
-expect "файл не тронут" test "$(cmdline)" = "GRUB_CMDLINE_LINUX_DEFAULT='quiet'"
-expect "предупреждение напечатано" grep -q 'вручную' "$T/out"
-expect "маркер psi=0" test "$(var PSI_MARK)" = "0"
+expect "psi=1 не доехал — предупреждение, а не ✔" grep -q 'допиши вручную' "$T/out"
+expect "бесполезный drop-in не оставлен" test ! -e "$PSID"
 
 echo "== /etc/default/grub нет (контейнер/не-GRUB) =="
 reset_case; rm -f "$GRUB"
@@ -228,4 +247,4 @@ else
 fi
 
 if [ "$fail" -ne 0 ]; then echo "PSI-UNIT: FAIL"; exit 1; fi
-echo "PSI-UNIT: OK (ENABLE_PSI=0 не трогает grub, =1 дописывает идемпотентно, маркер только для своего psi=1, откат снимает только свой)"
+echo "PSI-UNIT: OK (ENABLE_PSI=1 — свой drop-in поверх grub.d, файл оператора цел, =0 снимает своё, откат прежних версий снимает только свой psi=1)"

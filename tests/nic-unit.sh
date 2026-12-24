@@ -153,6 +153,8 @@ check "tg3: rx → 2047, tx уже на максимуме" "2047 2047 511 511" 
 mk eth0 mlx5_core "8192 8192 8192 8192" on on; run eth0
 check "больше 4096 — не опускаем" "8192 8192 8192 8192" "$(ring eth0)"
 hasnt "-G не звали" "-G" "$T/calls"
+mk eth0 hv_netvsc "9709 18811 170 2560" on on; run eth0
+hasnt "hv_netvsc: буферы гипервизора не трогаем" "-G" "$T/calls"
 mk eth0 ixgbe "512 4096 512 4096" on on; run eth0; : > "$T/calls"; run eth0
 check "повторный прогон карту не трогает" "" "$(cat "$T/calls")"
 check "txqueuelen выставлен" 10000 "$(cat "$SYS/eth0/tx_queue_len")"
@@ -203,7 +205,8 @@ check "tc отказал — прогон жив" 0 "$rc"
 has "tc отказал — честный warn" "встанет после ребута" "$T/out"
 rm -f "$T/state/nic-orig.tsv"; sec
 check "апгрейд (юнит уже был): снимок «исходных» с наших значений не делаем" no "$([ -e "$T/state/nic-orig.tsv" ] && echo yes || echo no)"
-NA_TSO=maybe sec; has "кривой NA_TSO — предупреждение" "ожидается on|off|пусто" "$T/out"
+NA_TSO=maybe sec; has "кривой NA_TSO — предупреждение" "ожидается on|off|auto" "$T/out"
+NA_TSO=auto sec; check "NA_TSO=auto — снова решает драйвер" 1 "$(grep -cx 'Environment=NA_TSO=' "$T/units/na-nic-tune.service")"
 NA_TSO=off sec; has "NA_TSO доезжает в юнит" "Environment=NA_TSO=off" "$T/units/na-nic-tune.service"
 
 echo
