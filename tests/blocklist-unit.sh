@@ -44,7 +44,8 @@ CURL
 cat > "$T/bin/nft" <<'NFT'
 #!/bin/sh
 case "$1" in
-    list) case "$*" in *blocklist_v4) f=4;; *) f=6;; esac
+    list) [ -f "$REC/nolist" ] && { echo "Error: Could not process rule: Operation not permitted" >&2; exit 1; }
+          case "$*" in *blocklist_v4) f=4;; *) f=6;; esac
           [ -s "$REC/live$f" ] && printf 'table inet na_filter {\n\tset blocklist_v%s {\n\t\telements = { %s }\n\t}\n}\n' "$f" \
               "$(sed -n 's/^add element [^{]*{\(.*\)}$/\1/p' "$REC/live$f" | paste -sd, -)"
           exit 0 ;;
@@ -52,8 +53,8 @@ case "$1" in
     flush) case "$*" in *blocklist_v4) f=4;; *) f=6;; esac
            [ -f "$REC/k54" ] && [ ! -f "$REC/gen" ] && exit 0
            rm -f "$REC/live$f"; exit 0 ;;
-    add) [ "$*" = "add table inet na_gen" ] && : > "$REC/gen"; exit 0 ;;
-    delete) rm -f "$REC/gen"; exit 0 ;;
+    add) case "$*" in "add table inet na_gen_"*) : > "$REC/gen" ;; esac; exit 0 ;;
+    delete) echo "$*" >> "$REC/deleted"; rm -f "$REC/gen"; exit 0 ;;
     -f) ;;
     *) exit 0 ;;
 esac
@@ -152,7 +153,8 @@ go
 has 4 192.0.2.91; check $? "новая запись в наборе"
 hasnt 4 192.0.2.90; check $? "убранная из фида — не осталась (до v4.4 набор только рос, а нода, убранная из панели, сохраняла доступ)"
 ! logged 'nft не принял'; check $? "…и без отказа в журнале"
-[ ! -f "$REC/gen" ]; check $? "…служебная таблица na_gen не оставлена"
+[ ! -f "$REC/gen" ]; check $? "…служебная таблица не оставлена"
+! grep -qx 'delete table inet na_gen' "$REC/deleted"; check $? "…и чужая таблица с похожим именем не тронута"
 rm -f "$REC/k54"
 
 echo "== семейства независимы =="

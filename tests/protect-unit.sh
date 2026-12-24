@@ -475,7 +475,7 @@ esac
 exit 0
 SC
     printf 'name,created,value\nna,x,203.0.113.7\nna,x,2001:db8::77\n' > "$F/cslist"
-    printf '#!/bin/sh\necho "$*" >> "%s/cscli.log"\ncase "$*" in "allowlists add "*) [ ! -e "'"$F/csaddfail"'" ] || exit 1;; "allowlists inspect node-accelerator -o raw") cat "'"$F/cslist"'";; "decisions delete --ip 192.0.2.66") echo "3 decision(s) deleted";; "decisions delete"*) echo "0 decision(s) deleted";; esac\n[ ! -e "%s/csfail" ]\n' "$F" "$F" > "$F/bin/cscli"
+    printf '#!/bin/sh\necho "$*" >> "%s/cscli.log"\ncase "$*" in "allowlists add "*) [ ! -e "'"$F/csaddfail"'" ] || exit 1;; "allowlists inspect node-accelerator -o raw") cat "'"$F/cslist"'" 2>/dev/null || exit 1;; "allowlists list -o raw") [ -e "'"$F/cslist"'" ] || exit 1;; "decisions delete --ip 192.0.2.66") echo "3 decision(s) deleted";; "decisions delete"*) echo "0 decision(s) deleted";; esac\n[ ! -e "%s/csfail" ]\n' "$F" "$F" > "$F/bin/cscli"
     printf '#!/bin/sh\nexit 0\n' > "$F/bin/sleep"
     chmod +x "$F/bin"/*; mkdir -p "$F/active"
     printf ': "${FW_MODE:=strict}"\n: "${WHITELIST:=203.0.113.7}"\n' > "$F/etc/protect.conf"
@@ -569,6 +569,10 @@ SCN
           "$rc|$(grep -c '^allowlists remove node-accelerator 2001:db8::77$' "$F/cscli.log")|$(cat "$F/etc/na_filter.nft" "$F/etc/protect.conf" | grep -c '2001:db8::77')"
     rc=0; OUT="$(fw allow del 198.51.100.77/24 2001:db8:5::9/64)" || rc=$?
     check "del сети с битами хоста — та же сеть" "0|0" "$rc|$(cat "$F/etc/na_filter.nft" "$F/etc/protect.conf" | grep -cE '198.51.100.0/24|2001:db8:5::')"
+    fw allow add 2001:db8:6::/64 >/dev/null; rc=0; OUT="$(fw allow del 2001:db8:6::/064)" || rc=$?
+    check "del с ведущим нулём в префиксе IPv6" "0|0" "$rc|$(cat "$F/etc/na_filter.nft" "$F/etc/protect.conf" | grep -c '2001:db8:6::')"
+    fw allow add 198.51.100.13 >/dev/null; mv "$F/cslist" "$F/cslist.off"; rc=0; OUT="$(fw allow del 198.51.100.13)" || rc=$?; mv "$F/cslist.off" "$F/cslist"
+    check "allowlist CrowdSec не прочитан — сказано, код 2" "2|1" "$rc|$(grep -c 'не прочитан' <<<"$OUT")"
     rc=0; OUT="$(fw allow del 192.0.2.250)" || rc=$?
     check "del того, чего нет: сказано, код 2, без «снят»" "2|1|0" "$rc|$(grep -c 'снимать нечего' <<<"$OUT")|$(grep -c 'снят' <<<"$OUT")"
     : > "$F/csaddfail"; rc=0; OUT="$(fw allow add 198.51.100.12)" || rc=$?; rm -f "$F/csaddfail"
@@ -701,6 +705,10 @@ else
         check "lost_rules: ${f##*/} против нового файла — ничего своего" "" "$(lost_rules "$f" "$REPO_ROOT/tests/fixtures/na_filter-new.nft")"
     done
     printf 'table inet na_filter {\n chain input {\n  ip saddr 198.51.100.68 tcp dport { 21117, 21118 } counter packets 5 bytes 6 accept comment "a"\n  tcp dport 443 accept\n  ip protocol gre accept\n  jump mine\n  log prefix "x 198.51.100.1 " accept\n }\n chain mine {\n  ip6 saddr 2001:db8:9::1 drop\n }\n}\n' > "$T/hand.nft"
+    printf 'table inet na_filter {\n chain input {\n  tcp dport != 8443 drop\n  ip saddr 198.51.100.1 ct state new accept\n  ip saddr 198.51.100.1 ct state established accept\n  ip  saddr 198.51.100.1 ct state new counter packets 1 bytes 2 accept\n  tcp dport vmap @web\n }\n map web {\n }\n flowtable fast {\n }\n chain ps_ban4 {\n }\n}\n' > "$T/hand2.nft"
+    check "lost_rules: отрицание порта, разные ct state, карта и flowtable; снятая цепочка генератора — не ручная" \
+          "input:tcp dport != 8443 drop|input:ip saddr 198.51.100.1 ct state new accept|input:ip saddr 198.51.100.1 ct state established accept|input:tcp dport vmap @web|map:web|flowtable:fast" \
+          "$(lost_rules "$T/hand2.nft" "$REPO_ROOT/tests/fixtures/na_filter-new.nft" | tr '\t' ':' | paste -sd'|' -)"
     check "lost_rules: свои порты, адреса, протокол и цепочка — названы, остальное нет" \
           "input:ip saddr 198.51.100.68 tcp dport { 21117, 21118 } counter accept comment \"a\"|input:ip protocol gre accept|input:jump mine|chain:mine|mine:ip6 saddr 2001:db8:9::1 drop" \
           "$(lost_rules "$T/hand.nft" "$REPO_ROOT/tests/fixtures/na_filter-new.nft" | tr '\t' ':' | paste -sd'|' -)"

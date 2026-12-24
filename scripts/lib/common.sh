@@ -186,25 +186,28 @@ nft_set_elems() {
 #     список, в котором осталась хоть одна прежняя сеть («interval overlaps»).
 # Ошибка nft — в stderr.
 nft_set_replace() {
-    local list old="" out="" i
+    local list old="" out="" i gen="na_gen_$$"
     list="$(paste -sd, -)"
     if [[ ! "$(uname -r)" =~ ^([0-4]|5\.[0-9])\. ]]; then
         out="$({ echo "flush set $1 $2 $3"; [[ -z "$list" ]] || echo "add element $1 $2 $3 { $list }"; } | nft -f - 2>&1)" && return 0
         [[ "$out" == *"interval overlaps"* ]] || { head -n 1 <<<"$out" | cut -c 1-200 >&2; return 1; }
     fi
-    old="$(nft list set "$1" "$2" "$3" 2>/dev/null | tr '\n\t' '  ' | sed -nE 's/.*elements = \{([^}]*)\}.*/\1/p')"
+    # без снимка не начинаем: не прочитался набор — вернуть его было бы нечем
+    out="$(nft list set "$1" "$2" "$3" 2>&1)" || { head -n 1 <<<"$out" | cut -c 1-200 >&2; return 1; }
+    old="$(tr '\n\t' '  ' <<<"$out" | sed -nE 's/.*elements = \{([^}]*)\}.*/\1/p')"
     for i in 1 2 3 4; do
         out="$(nft flush set "$1" "$2" "$3" 2>&1)" || break
+        out="$(nft list set "$1" "$2" "$3" 2>&1)" || break
+        [[ "$out" == *"elements = {"* ]] || { out=""; break; }
         out="набор $3 не очищается"
-        [[ "$(nft list set "$1" "$2" "$3" 2>/dev/null)" == *"elements = {"* ]] || { out=""; break; }
-        if (( i % 2 )); then nft add table inet na_gen; else nft delete table inet na_gen; fi 2>/dev/null || true
+        if (( i % 2 )); then nft add table inet "$gen"; else nft delete table inet "$gen"; fi 2>/dev/null || true
     done
-    nft delete table inet na_gen 2>/dev/null || true
+    nft delete table inet "$gen" 2>/dev/null || true
     if [[ -z "$out" ]]; then
         [[ -n "$list" ]] || return 0
         out="$(echo "add element $1 $2 $3 { $list }" | nft -f - 2>&1)" && return 0
         # новое не принято — вернуть прежнее, а не оставить набор пустым
-        [[ -z "$old" ]] || echo "add element $1 $2 $3 { $old }" | nft -f - >/dev/null 2>&1 || true
+        [[ -z "$old" ]] || echo "add element $1 $2 $3 { $old }" | nft -f - >/dev/null 2>&1 || out="прежние записи не вернулись, набор $3 пуст: $out"
     fi
     head -n 1 <<<"$out" | cut -c 1-200 >&2
     return 1

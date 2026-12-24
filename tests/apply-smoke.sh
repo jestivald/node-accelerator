@@ -53,6 +53,7 @@ case "$*" in
     "is-active --quiet na-fw-safety.service")
         n="$(cat "$NA_TEST_SYSTEMCTL_LOG.ticks" 2>/dev/null || echo 0)"; [ "$n" -lt "${NA_TEST_REVERT_TICKS:-0}" ] || exit 3
         echo $((n+1)) > "$NA_TEST_SYSTEMCTL_LOG.ticks" ;;
+    "is-enabled na-firewall.service") [ "${NA_TEST_FW_ENABLED:-0}" = 1 ] && echo enabled || { echo disabled; exit 1; } ;;
     "list-jobs --no-legend") [ -z "${NA_TEST_JOBS:-}" ] || echo "$NA_TEST_JOBS" ;;
     "is-system-running") echo "${NA_TEST_SYS_STATE:-running}" ;;
 esac
@@ -661,16 +662,32 @@ guard() { bash "$T/sbin/na-fw-safety-guard" 2>/dev/null || true; }
 echo token=T4 > "$P"; NA_TEST_SYS_STATE=stopping guard; [ -s "$P" ] || bad "v4.4 safety: выключение ноды принято за подтверждение доступа"
 # systemd 245, выключая недогруженную систему, отвечает starting: второй ребут подряд снимал подстраховку
 NA_TEST_SYS_STATE=starting NA_TEST_JOBS='  7 shutdown.target  start waiting' guard; [ -s "$P" ] || bad "v4.4 safety: ребут недогруженной системы принят за подтверждение"
-echo x > "$T/state/safety.firing"
+sed "s#/run/na-fw-safety.rearm#$T/rearm#" "$T/sbin/na-fw-safety-guard" > "$T/guard-re"; : > "$T/rearm"
+bash "$T/guard-re"; [ -s "$P" ] || bad "v4.4 safety: перевзвод стёр прежнюю запись — обрыв питания в этот миг оставил бы правила без таймера"
+rm -f "$T/rearm"; echo x > "$T/state/safety.firing"
 NA_TEST_SYS_STATE=running guard; [ -e "$P" ] && bad "v4.4 safety: systemctl stop таймера не принят как подтверждение"
 [ -e "$T/state/safety.firing" ] && bad "v4.4 safety: после подтверждения остался след оборванного отката"
 # кто первым забрал запись, тот и решил
-printf '#!/bin/sh\necho "$*" >> "%s/revert-nft.log"\n' "$T" > "$T/bin/nft-rec"; chmod +x "$T/bin/nft-rec"
+cat > "$T/bin/nft-rec" <<NR
+#!/bin/sh
+case "\$1" in
+    list) [ -e "$T/revert-table" ] && echo "table inet na_filter"; exit 0 ;;
+    delete) echo "\$*" >> "$T/revert-nft.log"; [ -e "$T/revert-stuck" ] || rm -f "$T/revert-table" ;;
+esac
+NR
+chmod +x "$T/bin/nft-rec"
 sed -e "s#$T/bin/nft #$T/bin/nft-rec #" "$T/sbin/na-fw-safety-revert" > "$T/revert" 2>/dev/null || true
-revert() { rm -f "$T/revert-nft.log"; sh "$T/revert" "$@" 2>/dev/null || true; [ -e "$T/revert-nft.log" ]; }
+revert() { rm -f "$T/revert-nft.log"; : > "$T/revert-table"; sh "$T/revert" "$@" 2>/dev/null || true; [ -e "$T/revert-nft.log" ]; }
 rm -f "$P"; revert && bad "v4.4 safety: доступ подтверждён (записи нет), а откат снял правила"
 echo token=T5 > "$P"; revert || bad "v4.4 safety: не подтвердили — откат обязан снять правила"
 { [ ! -e "$P" ] && [ -s "$T/state/safety-fired.last" ]; } || bad "v4.4 safety: после отката взвод не снят или не отмечен"
+# nft не удалил таблицу (или автозагрузка не выключилась) — запись остаётся: на буте откат повторится
+: > "$T/revert-stuck"; echo token=T9 > "$P"; revert || true
+[ -e "$T/state/safety.firing" ] || bad "v4.4 safety: откат не удался, а отметка снята — после ребута ни отката, ни подстраховки"
+rm -f "$T/revert-stuck"; export NA_TEST_FW_ENABLED=1; revert || true
+[ -e "$T/state/safety.firing" ] || bad "v4.4 safety: автозагрузка правил осталась, а отметка снята"
+unset NA_TEST_FW_ENABLED; revert || true
+[ -e "$T/state/safety.firing" ] && bad "v4.4 safety: повтор удался, а отметка осталась"
 echo token=NEW > "$P"; revert OLD && bad "v4.4 safety: запасной таймер прошлого прогона снял новые правила"
 [ -s "$P" ] || bad "v4.4 safety: …и забрал новую запись о взводе"
 revert NEW || bad "v4.4 safety: запасной таймер этого прогона не сработал"
@@ -692,6 +709,8 @@ grep -q 'SAFETY_DELAY:=300}' "$T/conf/protect.conf" || bad "v4.4 safety: SAFETY_
 # баны возвращаются после старта юнита (он перечитывает файл и стёр бы их) — и возвращаются вообще
 [ "$(grep -nE '^(systemctl start na-firewall\.service|restore_bans$)' "$REPO_ROOT/scripts/protect.sh" | sed -E 's/^[0-9]+:(systemctl start|restore_bans).*/\1/' | paste -sd'|' -)" = "systemctl start|restore_bans" ] \
     || bad "v4.4 баны: restore_bans должен идти один раз и после запуска юнита"
+[ "$(grep -nE '^(local_rules_guard|ok "nft -c: синтаксис валиден"|crowdsec_step)$' "$REPO_ROOT/scripts/protect.sh" | cut -d: -f2 | cut -c1-14 | paste -sd'|' -)" = "local_rules_gu|ok \"nft -c|crowdsec_step" ] \
+    || bad "v4.4 CrowdSec: настраивается до проверки ручных правил и nft -c"
 [ "$(grep -cE '^ +cs_allowlist_sync$' "$REPO_ROOT/scripts/protect.sh")" -ge 1 ] || bad "v4.4 CrowdSec: cs_allowlist_sync не вызывается"
 # systemd таймер не взял — запасной nohup-таймер, с меткой взвода
 reset_t; run "$T/v44-nohup.log" NA_TEST_SAFETY_REFUSE=1
@@ -743,7 +762,7 @@ reset_t; run "$T/v44-oct.log" SSH_RATE=08 SYN_RATE=0100 PORTSCAN_BAN_TIME=09h FL
 grep -q 'SSH_RATE:=8}' "$T/conf/protect.conf" || bad "v4.4 ввод: SSH_RATE=08 сохранён как есть — следующий ре-ран упадёт"
 # …а любая другая такая ошибка внутри блока — отказ, а не «Готово»
 sed 's/^rate_set() {/_boom=08; : "$((_boom + 0))"\n&/' "$T/scripts/protect.sh" > "$T/scripts/protect-boom.sh"
-reset_t; set +e; env ENABLE_CROWDSEC=0 REMNAWAVE_NONINTERACTIVE=1 DRY_RUN=0 bash "$T/scripts/protect-boom.sh" > "$T/v44-boom.log" 2>&1; rc=$?; set -e
+reset_t; set +e; env FW_DONE=1 ENABLE_CROWDSEC=0 REMNAWAVE_NONINTERACTIVE=1 DRY_RUN=0 bash "$T/scripts/protect-boom.sh" > "$T/v44-boom.log" 2>&1; rc=$?; set -e
 { [ "$rc" -eq 1 ] && grep -qF 'прогон оборвался внутри блока файрвола' "$T/v44-boom.log" && ! grep -q 'Готово' "$T/v44-boom.log" && [ ! -e "$T/state/protect.installed" ]; } \
     || bad "v4.4: блок файрвола оборван, а прогон рапортует успех (exit $rc)"
 for z in FLEET_SYNC_INTERVAL=0 BLOCKLIST_REFRESH=0h NA_CTG_INTERVAL=00s SSH_RATE=1234567890; do
@@ -753,12 +772,17 @@ reset_t; run "$T/v44-dup.log" TCP_PORTS=443,8443,443
 [ "$(grep -c 'tcp dport 443 ct state new accept' "$NFTF")" = 1 ] || bad "v4.4 ввод: повтор порта ушёл в ruleset (nft до 1.0.6 отвергает весь файл)"
 reset_t; run "$T/v44-red.log" FLEET_SYNC=1 'REMNAWAVE_NODES_URL=https://user:p@ssw0rd@panel.example.com/$(id)?sig=S3CRET'
 { [ "$rc" -ne 0 ] && ! grep -qE 'ssw0rd|S3CRET' "$T/v44-red.log" && grep -qF 'https://***@panel.example.com/' "$T/v44-red.log"; } || bad "v4.4: пароль из ссылки попал на экран: $(tail -1 "$T/v44-red.log")"
+reset_t; run "$T/v44-red2.log" FLEET_SYNC=1 REMNAWAVE_TOKEN=tok 'REMNAWAVE_NODES_URL=http://user:pass@panel.example.com/n?email=a@example.com&sig=S3CRET'
+{ grep -qF "http://***@panel.example.com/n?***" "$T/v44-red2.log" && ! grep -qE 'S3CRET|user:pass' "$T/v44-red2.log"; } || bad "v4.4: подпись из ссылки попала на экран"
 # допуск панели — над autoban и блок-листами: панель из чужого списка теряла ноду
 printf '#!/bin/sh\ncase "$*" in *"--dport 3000"*) echo "tcp 6 431999 ESTABLISHED src=198.51.100.70 dst=192.0.2.5 sport=40001 dport=3000 src=192.0.2.5 dst=198.51.100.70 sport=3000 dport=40001 [ASSURED]" ;; esac\n' > "$T/bin/conntrack"
 printf '#!/bin/sh\necho "2: eth0    inet 192.0.2.5/24 scope global eth0"\n' > "$T/bin/ip"; chmod +x "$T/bin/conntrack" "$T/bin/ip"
 reset_t; run "$T/v44-order.log" WHITELIST=203.0.113.50 NODE_PORT=3000 ENABLE_BLOCKLISTS=1
 [ "$(grep -oE 'saddr @(na_nodeport_wl_v4 accept|autoban_v4 counter name c_autoban drop|blocklist_v4 counter name c_blocklist drop)' "$NFTF" | awk '{print $2}' | paste -sd'|' -)" = "@na_nodeport_wl_v4|@autoban_v4|@blocklist_v4" ] \
     || bad "v4.4 node-port: допуск панели ниже autoban/блок-листа"
+mkdir -p "$T/conf/na_filter.d/input"; echo '        ip saddr 198.51.100.70 tcp dport 3000 drop' > "$T/conf/na_filter.d/input/deny.nft"
+run "$T/v44-order2.log" WHITELIST=203.0.113.50 NODE_PORT=3000
+[ "$(grep -nE 'saddr 198.51.100.70 tcp dport 3000 drop|saddr @na_nodeport_wl_v4 accept' "$NFTF" | sed -E 's/.*(drop|accept)$/\1/' | paste -sd'|' -)" = "drop|accept" ] || bad "v4.4 node-port: запрет из na_filter.d обойдён допуском панели"
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/conntrack"; rm -f "$T/bin/ip"
 reset_t; run "$T/v44-in3.log" WHITELIST=203.0.113.400
 { [ "$rc" -ne 0 ] && [ ! -e "$NFTF" ]; } || bad "v4.4 ввод: WHITELIST=203.0.113.400 принят"
@@ -840,6 +864,18 @@ run "$T/v44-lr7.log" NA_LOCAL_RULES=drop; [ "$rc" -eq 0 ] || bad "v4.4 ручн�
 # не из input — сами не переносим
 rm -f "$NA_TEST_LIVE"; hand fwd; run "$T/v44-lr8.log" NA_LOCAL_RULES=keep
 { [ "$rc" -eq 4 ] && grep -qF 'перенеси сам: [forward] iifname "wg0" accept' "$T/v44-lr8.log" && ! ls "$T/conf/na_filter.d/input"/40-kept-*.nft >/dev/null 2>&1; } || bad "v4.4 ручные правила: правило из forward (exit $rc)"
+# эталон прошлого прогона: правило без своих адресов и портов (`tcp dport 443 drop`) тоже видно
+rm -f "$NA_TEST_LIVE"; reset_t; run "$T/v44-lrA.log" TCP_PORTS=443
+[ -s "$T/state/na_filter.generated" ] || bad "v4.4 ручные правила: эталон не сохранён"
+awk '/# уже забаненные/ && !d { d = 1; print "        tcp dport 443 ct state new limit rate 5/second drop" } { print }' "$NFTF" > "$T/hand.nft"; cp "$T/hand.nft" "$NFTF"; rm -f "$NA_TEST_LIVE"
+run "$T/v44-lrB.log"; { [ "$rc" -eq 4 ] && grep -qF 'tcp dport 443 ct state new limit rate 5/second drop' "$T/v44-lrB.log"; } || bad "v4.4 ручные правила: правило на известный порт не замечено (exit $rc)"
+run "$T/v44-lrC.log" NA_LOCAL_RULES=keep; { [ "$rc" -eq 0 ] && grep -qF 'limit rate 5/second drop' "$NFTF"; } || bad "v4.4 ручные правила: …и не перенесено (exit $rc)"
+rm -f "$NA_TEST_LIVE"; run "$T/v44-lrD.log"; [ "$rc" -eq 0 ] || bad "v4.4 ручные правила: после переноса снова остановка (exit $rc)"
+# определение не прочитать — отказ, а не пустой перенос
+rm -f "$NA_TEST_LIVE"; printf 'table inet na_filter {\n\tchain mine {\n\t\ttcp dport 443 drop\n\t}\n\tmap web {\n\t\ttype inet_service : verdict\n\t}\n\tchain input {\n\t\ttcp dport vmap @web\n\t}\n}\n' > "$NA_TEST_LIVE"
+run "$T/v44-lrE.log" NA_LOCAL_RULES=keep
+{ [ "$rc" -eq 4 ] && grep -qF 'map web (определение не прочитано)' "$T/v44-lrE.log" && ! ls "$T/conf/na_filter.d/table"/40-kept-*.nft >/dev/null 2>&1; } || bad "v4.4 ручные правила: пустой перенос принят за успех (exit $rc)"
+rm -f "$NA_TEST_LIVE"
 run "$T/v44-lr9.log" NA_LOCAL_RULES=да; [ "$rc" -eq 1 ] || bad "v4.4 ручные правила: мусор в NA_LOCAL_RULES принят"
 unset NA_TEST_LIVE; reset_t
 
