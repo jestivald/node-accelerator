@@ -730,6 +730,12 @@ run "$T/v44-snap.log" FLEET_SYNC=1 REMNAWAVE_NODES_URL=https://panel.example.com
 # первый проход — юнитом в фоне: прямой вызов шёл наперегонки с таймером и съедал окно сейфти
 { grep -qx 'start --no-block na-fleet-sync.service' "$NA_TEST_SYSTEMCTL_LOG" && grep -qx 'start --no-block na-blocklist.service' "$NA_TEST_SYSTEMCTL_LOG"; } \
     || bad "v4.4 списки: первый проход не через systemd"
+# подписанная ссылка: `&` раньше отвергался проверкой, хотя basic-auth и подпись — штатный способ
+run "$T/v44-url.log" FLEET_SYNC=1 'REMNAWAVE_NODES_URL=https://u:p@panel.example.com/n.json?expires=1&sig=a%2Bb,c'
+[ "$rc" -eq 0 ] && [ "$(. "$T/conf/fleet.env"; echo "$REMNAWAVE_NODES_URL")" = 'https://u:p@panel.example.com/n.json?expires=1&sig=a%2Bb,c' ] \
+    || bad "v4.4 fleet.env: подписанная ссылка не принята или исказилась (exit $rc)"
+run "$T/v44-url2.log" FLEET_SYNC=1 'REMNAWAVE_NODES_URL=https://panel.example.com/$(id)'
+[ "$rc" -ne 0 ] || bad "v4.4 fleet.env: \$(…) в ссылке принят"
 # umask 077 для fleet.env доставался всему остатку прогона
 [ "$(stat -c %a "$T/conf/fleet.env")" = 600 ] || bad "v4.4 fleet.env: права $(stat -c %a "$T/conf/fleet.env"), ждали 600"
 rm -f "$T/sys"/na-fleet-sync.*

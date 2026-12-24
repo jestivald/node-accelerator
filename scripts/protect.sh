@@ -368,7 +368,9 @@ done
 if [[ -n "$REMNAWAVE_URL" && ! "$REMNAWAVE_URL" =~ ^https?://[A-Za-z0-9._~:/?#=%@-]+$ ]]; then
     err "REMNAWAVE_URL='$REMNAWAVE_URL' — ожидается http(s)://… без спецсимволов"; exit 1
 fi
-if [[ -n "$REMNAWAVE_NODES_URL" && ! "$REMNAWAVE_NODES_URL" =~ ^https?://[A-Za-z0-9._~:/?#=%@-]+$ ]]; then
+# `&`, `+` и `,` нужны подписанным ссылкам (?expires=…&signature=…); в fleet.env значение пишется
+# через %q, а в curl уходит файлом конфигурации — оболочка их не увидит
+if [[ -n "$REMNAWAVE_NODES_URL" && ! "$REMNAWAVE_NODES_URL" =~ ^https?://[A-Za-z0-9._~:/?#=%@\&+,-]+$ ]]; then
     err "REMNAWAVE_NODES_URL='$REMNAWAVE_NODES_URL' — ожидается http(s)://… без спецсимволов"; exit 1
 fi
 # http:// + секрет = токен уходит по проводу открытым текстом. Редирект-даунгрейд мы
