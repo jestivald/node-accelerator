@@ -22,7 +22,8 @@
 #   ban_rate_5m — исторически так названное ЧИСЛО СОБЫТИЙ drop-лога за 5 мин (не банов);
 #   оставлено ради совместимости, честные имена — events_5m / unique_src_5m.
 #   drops_by_reason.crowdsec — активные ЛОКАЛЬНЫЕ решения CrowdSec; crowdsec_decisions_all
-#   — вместе с CAPI/списками (-1 = cscli нет). asn_enrichment: ok|partial|unavailable.
+#   — вместе с CAPI/списками; −1 в обоих — не измерено (cscli не ответил; во втором — и нет его).
+#   asn_enrichment: ok|partial|unavailable.
 #
 # JSON-схема (--proxyware --json):
 #   {verdict:"clean|suspect", generated_at,
@@ -52,15 +53,31 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
-# 10#: «08» в `[[ -ge ]]` — ошибка «value too great for base», а «010» читалось как 8
-# при том, что journalctl получал -010h (=10 ч): окно в отчёте и в запросе расходилось.
-[[ "$HOURS" =~ ^[0-9]{1,4}$ ]] && HOURS=$((10#$HOURS))
-[[ "$TOPN"  =~ ^[0-9]{1,4}$ ]] && TOPN=$((10#$TOPN))
-[[ "$HOURS" =~ ^[0-9]+$ && "$HOURS" -ge 1 && "$HOURS" -le 720 ]] || { err "--hours 1..720"; exit 1; }
-[[ "$TOPN"  =~ ^[0-9]+$ && "$TOPN" -ge 1 && "$TOPN" -le 100 ]] || { err "--top 1..100"; exit 1; }
-[[ -z "$FOCUS_PORT" || "$FOCUS_PORT" =~ ^[0-9]+$ ]] || { err "--port должен быть числом"; exit 1; }
+# Нули слева не должны уходить в JSON или превращаться в восьмеричный порт.
+# Длину проверяем после их снятия и до арифметики, иначе возможен переполнившийся ввод.
+decimal_arg() {
+    local n="$1" max="$2"
+    [[ "$n" =~ ^[0-9]+$ ]] || return 1
+    n="${n#"${n%%[!0]*}"}"
+    [[ -n "$n" && ${#n} -le ${#max} ]] && (( 10#$n <= max )) || return 1
+    echo "$((10#$n))"
+}
+HOURS="$(decimal_arg "$HOURS" 720)" || { err "--hours 1..720"; exit 1; }
+TOPN="$(decimal_arg "$TOPN" 100)" || { err "--top 1..100"; exit 1; }
+if [[ -n "$FOCUS_PORT" ]]; then
+    FOCUS_PORT="$(decimal_arg "$FOCUS_PORT" 65535)" || { err "--port 1..65535"; exit 1; }
+fi
+if [[ "$JSON" == 1 && -n "$FOCUS_IP$FOCUS_PORT" ]]; then
+    err "--json вместе с --ip или --port не поддерживается"
+    exit 1
+fi
 # --ip уходит в `nft get element … "{ $ip }"` и getent: пускаем только адрес
 [[ -z "$FOCUS_IP" || "$FOCUS_IP" =~ ^[0-9a-fA-F.:]+$ ]] || { err "--ip: ожидается IPv4/IPv6-адрес"; exit 1; }
+
+# При сбое mktemp ранний выход сохраняет ошибку и не запускает сбор с пустым путём.
+# Иначе агрегаты печатали битый JSON и сообщали об успехе.
+TMP="$(mktemp "${TMPDIR:-/tmp}/na-report.XXXXXX")" || { err "не удалось создать временный файл"; exit 1; }
+trap 'rm -f "$TMP" "$TMP".ab' EXIT
 
 NOW="$(date +%s)"
 # Глубина журнала в часах (возраст самой старой записи; -1 = не измерить). Без неё
@@ -74,8 +91,6 @@ journal_span_h() {
     echo $(( (NOW - first) / 3600 ))
 }
 JSPAN="$(journal_span_h)"
-TMP="$(mktemp "${TMPDIR:-/tmp}/na-report.XXXXXX")"
-trap 'rm -f "$TMP" "$TMP".ab' EXIT
 
 # ─── 1. Парс журнала: nft log "[na <reason>]" → TSV  epoch \t reason \t src ──────
 # Только loggable-причины несут SRC= (autoban/blocklist дропают без лога — для них
@@ -93,34 +108,6 @@ collect_events() {
 # ─── helpers ──────────────────────────────────────────────────────────────────
 # Через общий json_escape: сырой \r/\t из ответа whois (имя AS) ломал бы документ.
 json_str() { json_escape "$1"; }
-
-# IPv6 → каноничная полная форма (8 групп по 4 цифры, нижний регистр), построчно со stdin;
-# не-IPv6 и невалидное пропускает как есть. Ядро печатает SRC= через %pI6 (полная форма
-# `2001:0db8:0000:…:0001`), а `nft list set` — сжатую (`2001:db8::1`): сравнение строк
-# без нормализации никогда не совпадало, и забаненный v6-адрес получал вердикт «suspect»
-# вместо «attacker», а `--ip 2001:db8::1` не находил ни одного попадания в логе.
-v6_full_stream() {
-    awk '
-        function pad(g) { return substr("0000" g, length(g) + 1) }
-        function norm(a,   n, l, r, nl, nr, i, out, cnt, L, R) {
-            a = tolower(a)
-            if (a !~ /^[0-9a-f:]+$/ || a !~ /:/ || a ~ /:::/) return a
-            n = index(a, "::")
-            if (n) { l = substr(a, 1, n - 1); r = substr(a, n + 2)
-                     nl = (l == "" ? 0 : split(l, L, ":")); nr = (r == "" ? 0 : split(r, R, ":")) }
-            else { nl = split(a, L, ":"); nr = 0 }
-            if ((!n && nl != 8) || (n && nl + nr > 7)) return a
-            for (i = 1; i <= nl; i++) if (length(L[i]) > 4) return a
-            for (i = 1; i <= nr; i++) if (length(R[i]) > 4) return a
-            out = ""; cnt = 0
-            for (i = 1; i <= nl; i++) out = out (cnt++ ? ":" : "") pad(L[i])
-            if (n) for (i = nl + nr; i < 8; i++) out = out (cnt++ ? ":" : "") "0000"
-            for (i = 1; i <= nr; i++) out = out (cnt++ ? ":" : "") pad(R[i])
-            return out
-        }
-        { print norm($0) }'
-}
-v6_full() { printf '%s\n' "$1" | v6_full_stream; }
 
 # Множество забаненных (autoban v4+v6) — для вердикта.
 load_autoban() {
@@ -140,13 +127,13 @@ unique_src_5m() { awk -F'\t' -v now="$NOW" '$1>=now-300 && !s[$3]++{c++} END{pri
 # (заголовок не в счёт). Раньше считались строки `"value"` в `-o json`: одно решение
 # содержит несколько таких полей — на ноде флота выходило ×33 к реальности. Без `-a` —
 # только локальные (crowdsec/cscli), с `-a` — плюс CAPI/списки. Ровно ОДНО целое на
-# stdout (уходит в JSON); cscli нет — 0 без `-a`, −1 с `-a`.
+# stdout (уходит в JSON); cscli нет — 0 без `-a`, −1 с `-a`. Таймаут: при лежащем LAPI cscli
+# повторяет запрос минутами — отчёт для панели шёл больше пяти минут.
 crowdsec_count() {
     local all="" c
     [[ "${1:-}" == -a ]] && all=-a
     command -v cscli >/dev/null 2>&1 || { [[ -n "$all" ]] && echo -1 || echo 0; return; }
-    c="$(cscli decisions list $all --limit 0 -o raw 2>/dev/null | awk -F, '$1 ~ /^[0-9]+$/ {c++} END {print c+0}')"
-    [[ "$c" =~ ^[0-9]+$ ]] || c=0
+    c="$(_to 15 cscli decisions list $all --limit 0 -o raw 2>/dev/null | awk -F, '$1 ~ /^[0-9]+$/ {c++} END {print c+0}')" || c=-1
     echo "$c"
 }
 # asn_enrichment <всего IP> <обогащено> — ok | partial | unavailable: без флага «ASN
@@ -327,8 +314,19 @@ focus_ip() {
     [[ -n "${ASN[$ip]:-}" ]] && status_line OK "ASN: ${ASN[$ip]} ${ANAME[$ip]:-} (${CC[$ip]:-?})" || info "ASN: н/д (нет ответа Cymru — нужен dig или whois и исходящий DNS/43)"
     # активные conntrack-сессии (если есть conntrack-tools)
     if command -v conntrack >/dev/null 2>&1; then
-        cc="$(conntrack -L 2>/dev/null | grep -Fc -- "$ip")"   # -F: точки IPv4 как литералы, не regex-«любой символ»
-        [[ "${cc:-0}" -gt 0 ]] && status_line WARN "активных conntrack-сессий: $cc" || info "активных conntrack-сессий: 0"
+        # У одного соединения несколько src/dst. Подстрока принимала адрес с лишней
+        # цифрой за искомый, а сжатая запись IPv6 не совпадала с полной.
+        if cc="$(conntrack -L -f "ip$fam" 2>/dev/null | awk '
+            { for (i=1; i<=NF; i++) if ($i ~ /^(src|dst)=/) print NR "\n" substr($i,5) }
+        ' | v6_full_stream | awk -v ip="$ipn" '
+            NR%2 { row=$0; next }
+            $0==ip && row!=last { n++; last=row }
+            END { print n+0 }
+        ')"; then
+            [[ "$cc" -gt 0 ]] && status_line WARN "активных conntrack-сессий: $cc" || info "активных conntrack-сессий: 0"
+        else
+            info "активных conntrack-сессий: не измерено"
+        fi
     fi
     info "Причины (за ${HOURS}ч):"
     awk -F'\t' -v x="$ipn" '$3==x{c[$2]++} END{for(r in c) printf "    %-10s %d\n", r, c[r]}' "$TMP"
@@ -347,14 +345,18 @@ human() {
         warn "журнал хранит только ~${JSPAN}ч (самая старая запись) — окно ${HOURS}ч фактически урезано; «событий мало» может значить «журнал вытеснен» (снизь PORTSCAN_LOG_RATE / подними NA_JOURNAL_MAX_USE)"
     elif [[ "$JSPAN" -ge 0 ]]; then
         info "глубина журнала: ~${JSPAN}ч (все загрузки, -b all)"
+    else
+        warn "журнал не читается — пустой отчёт не значит, что атак нет"
     fi
 
     title "Дропы по причине"
     for r in portscan synflood ssh-flood badflags; do
         printf "  %-12s %s\n" "$r" "$(count_reason "$r")"
     done
-    local cs_all; cs_all="$(crowdsec_count -a)"
-    printf "  %-12s %s\n" "crowdsec" "$(crowdsec_count) активных локальных решений$([[ "$cs_all" -ge 0 ]] && echo " (с CAPI/списками: $cs_all)")"
+    local cs_local cs_all
+    cs_local="$(crowdsec_count)"; cs_all="$(crowdsec_count -a)"
+    printf '  %-12s %s активных локальных решений (с CAPI/списками: %s)\n' \
+        crowdsec "${cs_local/#-1/не измерено}" "${cs_all/#-1/не измерено}"
 
     title "Таймлайн (последний час, бакеты 5 мин)"
     echo "  $(timeline_csv | tr ',' ' ')"
@@ -395,14 +397,26 @@ human() {
 
 # ─── SSH brute-force (журнал sshd, read-only) ───────────────────────────────────
 ssh_brute() {
-    local since="-${HOURS}h" inv
-    inv="$(journalctl --since "$since" --no-pager 2>/dev/null | grep -aiE 'sshd.*(invalid user|failed password)' | grep -c .)"
-    if [[ "${inv:-0}" -eq 0 ]]; then info "попыток не видно (или sshd не логирует/нет журнала)"; return; fi
+    local rows inv
+    # Журнал читаем один раз и только для SSH. Invalid user уже сообщает об отказе,
+    # повторная Failed password for invalid user завышала число попыток и топ IP.
+    rows="$(journalctl --since "-${HOURS}h" --no-pager -o cat -u ssh -u sshd -u 'ssh@*' -u 'sshd@*' 2>/dev/null | awk '
+        # префикс журнала срезаем, только если строка с него начинается: логин выбирает атакующий
+        !/^(Invalid user|Failed password for) / { sub(/^[^:]*(:[0-9][0-9]:[0-9][0-9][^:]*)?sshd(-session)?\[[0-9]+\]: /, "") }
+        /^Failed password for invalid user / { next }
+        /^(Invalid user|Failed password for) / {
+            user = ($1 == "Invalid" ? $3 : $4); ip=""
+            # последний «from»: логин вида «a from 8.8.8.8» выбирает сам атакующий
+            for (i=1; i<NF; i++) if ($i == "from" && $(i+1) ~ /^[0-9a-fA-F.:]+$/) ip=$(i+1)
+            print user, ip
+        }')" || rows=""
+    if [[ -z "$rows" ]]; then info "попыток не видно (или sshd не логирует/нет журнала)"; return; fi
+    inv="$(awk 'END {print NR}' <<<"$rows")"
     printf "  всего попыток: %s\n" "$inv"
     echo "  топ юзернеймов:"
-    journalctl --since "$since" --no-pager 2>/dev/null | grep -aoE 'invalid user [A-Za-z0-9_.-]+' | awk '{print $3}' | sort | uniq -c | sort -rn | head -8 | sed 's/^/    /'
+    awk '{print $1}' <<<"$rows" | sort | uniq -c | sort -rn | head -8 | sed 's/^/    /'
     echo "  топ source-IP:"
-    journalctl --since "$since" --no-pager 2>/dev/null | grep -aiE 'sshd.*(invalid user|failed password)' | grep -aoE 'from [0-9a-fA-F.:]+' | awk '{print $2}' | sort | uniq -c | sort -rn | head -8 | sed 's/^/    /'
+    awk 'NF>1 {print $2}' <<<"$rows" | sort | uniq -c | sort -rn | head -8 | sed 's/^/    /'
 }
 
 # ─── CrowdSec: топ сработавших сценариев ─────────────────────────────────────────
@@ -410,7 +424,9 @@ crowdsec_scenarios() {
     command -v cscli >/dev/null 2>&1 || { info "CrowdSec не установлен"; return; }
     systemctl is-active --quiet crowdsec 2>/dev/null || { info "CrowdSec не запущен"; return; }
     local rows
-    rows="$(cscli alerts list --since "${HOURS}h" -o raw 2>/dev/null | awk -F, 'NR>1{print $4}' | sort | uniq -c | sort -rn | head -8)"
+    # ответ целиком или никак: таймаут на половине списка выглядел полным топом, а до первой строки — «алертов нет»
+    rows="$(_to 15 cscli alerts list --since "${HOURS}h" --limit 0 -o raw 2>/dev/null)" || { info "не измерено: cscli не ответил за 15 с"; return; }
+    rows="$(awk -F, 'NR>1{print $4}' <<<"$rows" | sort | uniq -c | sort -rn | awk 'NR <= 8')"
     if [[ -n "$rows" ]]; then echo "  топ сценариев:"; printf '%s\n' "$rows" | sed 's/^/    /'; else info "алертов за окно нет"; fi
 }
 
@@ -418,8 +434,8 @@ crowdsec_scenarios() {
 port_focus() {
     local p="$FOCUS_PORT" since="-${HOURS}h" lines n
     title "🔌 Порт $p — дроп-источники (за ${HOURS}ч)"
-    lines="$(journalctl -k -b all --since "$since" --no-pager 2>/dev/null | grep -aF '[na ' | grep -aF "DPT=$p ")"
-    n="$(printf '%s\n' "$lines" | grep -c .)"
+    lines="$(journalctl -k -b all --since "$since" --no-pager 2>/dev/null | awk -v tok="DPT=$p" '/\[na / { for (i=1; i<=NF; i++) if ($i == tok) { print; break } }')"
+    n="$(awk 'NF{n++} END{print n+0}' <<<"$lines")"
     info "drop-событий на DPT=$p: $n"
     if [[ "$n" -gt 0 ]]; then
         echo "  топ source-IP:"
@@ -427,7 +443,9 @@ port_focus() {
     fi
     title "Кто слушает :$p"
     if command -v ss >/dev/null 2>&1; then
-        ss -tlnH 2>/dev/null | awk -v pat=":$p\$" '$4 ~ pat{print "  "$4}' | head
+        # DPT может завершать строку, а сервис на том же порту может быть UDP (QUIC).
+        # Сохраняем строку ss целиком: при доступном -p в ней видно владельца сокета.
+        ss -tulnpH 2>/dev/null | awk -v pat=":$p\$" '$5 ~ pat && ++n<=10 {print "  "$0}'
     else info "ss недоступен"; fi
 }
 
@@ -439,16 +457,39 @@ port_focus() {
 PROXYWARE_SIG='packetsdk|ipidea|honeygain|earnapp|peer2profit|proxyrack|iproyal|pawnsapp|repocket|packetstream|traffmonetizer|bitping|earnfm|proxylite|infatica|nodemaven|gaganode|urnetwork'
 PROXYWARE_C2='api-seed.packetsdk.net packetsdk.net api-seed.packetsdk.xyz martianinc.co dnsnb8.net'
 
-# shellcheck disable=SC2009  # нужен match по args, не по имени — pgrep не подходит
-pw_proc()     { ps -eo pid=,args= 2>/dev/null | grep -iE "$PROXYWARE_SIG" | grep -ivE 'na-report|--proxyware| grep ' | sed 's/^ *//' | head -20; }
-pw_services() { { systemctl list-units --type=service --all --no-legend 2>/dev/null | awk '{print $1}'
-                  systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $1}'
-                  grep -rilE "$PROXYWARE_SIG" /etc/systemd/system /lib/systemd/system /run/systemd/system 2>/dev/null
-                } | grep -iE "$PROXYWARE_SIG" | sort -u | head -20; }
-pw_cron()     { { crontab -l 2>/dev/null
-                  while IFS=: read -r _u _; do crontab -l -u "$_u" 2>/dev/null; done < /etc/passwd
-                  grep -rhsiE "$PROXYWARE_SIG" /etc/crontab /etc/cron.d /etc/cron.* /var/spool/cron 2>/dev/null
-                } | grep -iE "$PROXYWARE_SIG" | sort -u | head -20; }
+# Аргументы нужны для поиска SDK, но в отчёт для abuse-тикета могли попасть токены.
+# Имя берём из ссылки на бинарь (при отказе — из comm), а из argv публикуем
+# лишь совпадение с известной сигнатурой.
+pw_proc() {
+    local pid comm sig exe
+    ps -ww -eo pid=,comm=,args= 2>/dev/null | awk -v sig="$PROXYWARE_SIG" '
+        tolower($0) !~ /na-report|--proxyware| grep / && match(tolower($0), sig) && ++n<=20 {
+            print $1, $2, substr(tolower($0), RSTART, RLENGTH)
+        }' | while read -r pid comm sig; do
+            exe="$(readlink "/proc/$pid/exe" 2>/dev/null)" || exe="$comm"
+            printf '%s %s %s\n' "$pid" "${exe##*/}" "$sig"
+        done
+}
+# Имя юнита может быть нейтральным, даже если его ExecStart запускает proxyware.
+# У найденных по содержимому путей повторный фильтр по имени терял такие совпадения.
+pw_services() {
+    {
+        { systemctl list-units --type=service --all --no-legend 2>/dev/null
+          systemctl list-unit-files --type=service --no-legend 2>/dev/null
+        } | awk '{print $1}' | grep -iE "$PROXYWARE_SIG"
+        grep -rilE "$PROXYWARE_SIG" /etc/systemd/system /lib/systemd/system /run/systemd/system 2>/dev/null
+    } | sort -u | head -20
+}
+# Cron — как процессы: где нашлось и какая сигнатура, без самой команды (в ней бывают токены).
+pw_cron() {
+    {
+        crontab -l 2>/dev/null | sed 's/^/crontab\t/'
+        while IFS=: read -r _u _; do crontab -l -u "$_u" 2>/dev/null | sed "s/^/crontab $_u\t/"; done < /etc/passwd
+        grep -rsiE "$PROXYWARE_SIG" /etc/crontab /etc/cron.d /etc/cron.* /var/spool/cron 2>/dev/null | sed 's/:/\t/'
+    } | awk -F'\t' -v sig="$PROXYWARE_SIG" '
+        { line = tolower(substr($0, length($1) + 2)) }
+        match(line, sig) { print $1 ": " substr(line, RSTART, RLENGTH) }' | sort -u | head -20
+}
 pw_files()    { timeout 20 find /usr/local /opt /usr/bin /usr/sbin /root /home -maxdepth 4 -xdev -type f 2>/dev/null \
                   | grep -iE "$PROXYWARE_SIG" | head -20; }
 pw_docker()   { command -v docker >/dev/null 2>&1 || return 0
@@ -462,10 +503,13 @@ pw_c2conn()   {
       | sed -E 's/:[0-9]+$//; s/^\[//; s/\]$//' \
       | grep -Fxf <(printf '%s\n' "$ips") 2>/dev/null | sort -u | head -20
 }
-# Внешне-доступные listener'ы — контекст: оператор сверяет, что незнакомых нет.
+# Служба может слушать на конкретном адресе интерфейса. Фильтр wildcard скрывал
+# такие сокеты, поэтому в отчёте оставляем все привязки вне loopback.
 pw_listeners() {
     ss -tlnHp 2>/dev/null | awk '
-        $4 ~ /(^0\.0\.0\.0:)|(^\*:)|(^\[::\]:)|(^\[::ffff:0\.0\.0\.0\]:)/ {
+        NF>=4 {
+            addr=tolower($4); sub(/:[0-9]+$/, "", addr); gsub(/[][]/, "", addr); sub(/%.*/, "", addr)
+            if (addr ~ /^127\./ || addr ~ /^(0*:)+ffff:(127\.|7f[0-9a-f][0-9a-f]:)/ || addr ~ /^(0*:)+0*1$/) next
             p=$0; sub(/.*users:\(\(\"/,"",p); sub(/\".*/,"",p); if(p==$0)p="?";
             print $4"  ["p"]" }' | sort -u | head -30
 }

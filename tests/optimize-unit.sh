@@ -121,7 +121,7 @@ exit 0
 JC
 printf '#!/bin/sh\nexit 0\n' > "$BIN/systemd-tmpfiles"
 # страница 4K, как на x86_64 (на macOS у getconf 16K — песочница не должна от этого зависеть)
-printf '#!/bin/sh\necho 4096\n' > "$BIN/getconf"
+printf '#!/bin/sh\n[ "$1" = LONG_BIT ] && { echo 64; exit 0; }\necho 4096\n' > "$BIN/getconf"
 # date -Is (GNU) — для маркеров; на BSD date его нет
 cat > "$BIN/date" <<'DT'
 #!/bin/sh
@@ -171,6 +171,15 @@ kset net.ipv4.ip_local_reserved_ports "20000-20010"
 kset net.ipv6.conf.all.forwarding 0
 kset vm.swappiness 60
 kset net.netfilter.nf_conntrack_max 65536
+# потолки Debian 13: systemd поднимает fs.*, 50-default.conf — max_map_count, ядро — optmem_max
+kset fs.file-max 9223372036854775807
+kset fs.nr_open 1073741816
+kset vm.max_map_count 1048576
+kset net.core.optmem_max 131072
+kset fs.inotify.max_user_watches 157776
+kset fs.inotify.max_user_instances 128
+kset kernel.panic 0
+printf 'vm.max_map_count = 1048576\n' > "$T/usr/lib/sysctl.d/50-default.conf"
 # xray слушает 0.0.0.0:443 и API на 127.0.0.1:10085, node-агент — 2222 (ниже диапазона)
 cat > "$T/ss-t" <<'L'
 LISTEN 0 4096 0.0.0.0:443 0.0.0.0:* users:(("xray",pid=10,fd=7))
@@ -206,6 +215,46 @@ expect "сверка: незаписанный ключ — отдельный w
 expect_not "сверка: «действуют» не печатается при расхождении" grep -q 'значения наших файлов действуют' "$T/out"
 expect "в ядре наш резерв" test "$(kget net.ipv4.ip_local_reserved_ports)" = "10085,20000-20010"
 
+echo "== 1a2. потолки — только вверх (v4.4: «оптимизатор» занижал свежие дефолты) =="
+sv() { awk -v k="$1" '$1 == k { sub(/^[^=]*= */, ""); print }' "$F"; }
+expect "fs.file-max — максимум, как ставит systemd" test "$(sv fs.file-max)" = 9223372036854775807
+expect "fs.nr_open не ниже, чем было" test "$(sv fs.nr_open)" = 1073741816
+expect "vm.max_map_count не ниже дистрибутивного" test "$(sv vm.max_map_count)" = 1048576
+expect "optmem_max не ниже дефолта ядра" test "$(sv net.core.optmem_max)" -ge 131072
+expect "inotify: меньшее исходное поднимается до нашего минимума" test "$(sv fs.inotify.max_user_watches)" = 524288
+expect "tcp_rmem: стартовый буфер не ниже дефолта ядра (131072)" test "$(sv net.ipv4.tcp_rmem)" = "4096 131072 16777216"
+# порты в резерв: xray — на любом адресе, остальные — только на внешних (haproxy-хоп терял порт при перезапуске)
+awk '/^na_node_listen_ports\(\) \{/ { f = 1 } f { print } f && /^}$/ { ok = 1; exit } END { exit !ok }' "$OPT" > "$T/nlp.sh" || { echo "  ✘ нет na_node_listen_ports"; fail=1; }
+mkdir -p "$T/nlp"; cat > "$T/nlp/ss" <<'NLP'
+#!/bin/sh
+cat <<'R'
+LISTEN 0 4096 127.0.0.1:10085 0.0.0.0:* users:(("xray",pid=1,fd=1))
+LISTEN 0 4096 192.0.2.5:21004 0.0.0.0:* users:(("haproxy",pid=2,fd=1))
+LISTEN 0 4096 *:21005 *:* users:(("haproxy",pid=2,fd=2))
+LISTEN 0 4096 127.0.0.1:12345 0.0.0.0:* users:(("other",pid=3,fd=1))
+LISTEN 0 4096 [::1]:12346 [::]:* users:(("other",pid=3,fd=2))
+LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=4,fd=1))
+R
+NLP
+chmod +x "$T/nlp/ss"
+expect "резерв: haproxy на внешнем адресе — да, чужое на 127.0.0.1 — нет" test "$(PATH="$T/nlp:$PATH"; CONF_DIR=/nonexistent; TCP_PORTS=""; UDP_PORTS=""; detect_node_port() { :; }; . "$T/nlp.sh"; na_node_listen_ports | sort -n | paste -sd, -)" = "10085,21004,21005"
+# вся TCP-память ядра — около 9% RAM: с потолком 64 МБ пять соединений выбирали её на 4 ГБ, и ядро рвало остальные
+# исполняем РОВНО этот блок: от _mem_kb до строки с TCP_MAX, и только если он нашёлся целиком
+awk '/^_mem_kb=/ { f = 1 } f { print } f && /^if \[\[ \$_mem_mb -le 4500/ { ok = 1; exit } END { exit !ok }' "$OPT" > "$T/tiers.sh" && [ "$(grep -c '' "$T/tiers.sh")" -le 20 ] \
+    || { echo "  ✘ не смог извлечь расчёт потолков"; fail=1; echo 'TCP_MAX=0; SOCK_MAX=0' > "$T/tiers.sh"; }
+"$REAL_SED" -i.bak "s#/proc/meminfo#$T/mem1#" "$T/tiers.sh"
+tcpmax() { printf 'MemTotal: %s kB\n' "$1" > "$T/mem1"; ( . "$T/tiers.sh"; echo "$TCP_MAX/$SOCK_MAX" ); }
+expect "потолок TCP-буфера: 1, 4, 8 и 16 ГБ" test "$(tcpmax 1000000) $(tcpmax 4015000) $(tcpmax 8048000) $(tcpmax 16280000)" = "16777216/16777216 16777216/67108864 33554432/67108864 134217728/134217728"
+expect "kernel.panic = 10 (авторебут после паники)" test "$(sv kernel.panic)" = 10
+# общий сторож: ни один одночисловой «потолок» не опущен ниже исходного
+LOW=""
+while IFS=$'\t' read -r k was; do
+    case "$k" in fs.*|vm.max_map_count|net.core.*max*|net.core.somaxconn|net.ipv4.tcp_max_*|net.netfilter.nf_conntrack_max) ;; *) continue ;; esac
+    now="$(sv "$k")"; [[ "$now" =~ ^[0-9]+$ && "$was" =~ ^[0-9]+$ ]] || continue
+    (( now < was )) && LOW+=" $k:$was→$now"
+done < "$T/state/sysctl.orig"
+expect "ни один потолок не ниже исходного (${LOW:-нет})" test -z "$LOW"
+
 echo "== 1b. ре-ран: снимок не портится, ушедший порт xray снимается =="
 cp "$T/state/sysctl.orig" "$T/orig.first" 2>/dev/null || : > "$T/orig.first"
 "$REAL_SED" -e 's/:10085 /:10086 /' "$T/ss-t" > "$T/ss-t.new" && mv "$T/ss-t.new" "$T/ss-t"
@@ -215,6 +264,26 @@ expect "rc=0" test "$rc" -eq 0
 expect "снимок не перезаписан ре-раном" cmp -s "$T/orig.first" "$T/state/sysctl.orig"
 expect "резерв: 10085 снят, 10086 добавлен, оператор сохранён" grep -qE '^net.ipv4.ip_local_reserved_ports = 10086,20000-20010$' "$F"
 expect "без перебивающего файла и RO-ключей — «действуют»" grep -q 'значения наших файлов действуют' "$T/out"
+
+echo "== 1b1. апгрейд: в ядре уже НАШИ заниженные значения, снимка нового ключа нет =="
+# нода после v4.3: max_map_count опущен нашим же файлом, kernel.panic прежние версии не ставили
+kset vm.max_map_count 262144; kset fs.nr_open 2097152; kset kernel.panic 0
+"$REAL_SED" -i.b -e '/^kernel\.panic/d' "$F" "$T/state/sysctl.orig"; rm -f "$F.b" "$T/state/sysctl.orig.b"
+run_sysctl
+expect "rc=0" test "$rc" -eq 0
+expect "max_map_count возвращается к исходному (снимок и дистрибутивный файл)" test "$(kget vm.max_map_count)" = 1048576
+expect "nr_open — к исходному (снимок)" test "$(kget fs.nr_open)" = 1073741816
+expect "новый ключ дописан в снимок — откат вернёт и его" tsv_has "$T/state/sysctl.orig" kernel.panic 0
+expect "прежние записи снимка целы" tsv_has "$T/state/sysctl.orig" net.core.rmem_max 212992
+run_sysctl
+expect "ре-ран: наше 10 в снимок не попало" test "$(grep -c '^kernel.panic' "$T/state/sysctl.orig")" = 1
+# операторское значение (panic=15 в cmdline или свой sysctl.d) сильнее нашего
+printf 'kernel.panic = 15\n' > "$T/etc/sysctl.d/20-ops.conf"; run_sysctl
+expect "чужой kernel.panic не перебиваем" test "$(sv kernel.panic)" = 15
+printf 'kernel.panic = 0\n' > "$T/etc/sysctl.d/20-ops.conf"; run_sysctl
+expect "…и явный 0 (kdump, разбор с консоли) — тоже" test "$(sv kernel.panic)" = 0
+printf 'kernel.panic = 15\n' > "$T/etc/sysctl.d/20-ops.conf"
+rm -f "$T/etc/sysctl.d/20-ops.conf"; cp "$T/state/sysctl.orig" "$T/orig.first"
 
 echo "== 1b2. ядро склеило наш порт с операторским в диапазон — наш не застревает =="
 # прошлый прогон резервировал 10086 (state), оператор — 10087; ядро печатает «10086-10087».
@@ -256,6 +325,33 @@ printf 'Ip6InReceives                   	1000\nIp6OutForwDatagrams             	
 NA_IPV6_FORWARD=0 run_sysctl
 expect_not "NA_IPV6_FORWARD=0 — не ставим даже при трафике" grep -qE '^net\.ipv6\.conf\.all\.forwarding' "$F"
 kset net.ipv6.conf.all.forwarding 0; rm -f "$T/proc/net/snmp6"
+
+echo "== 1b4. порты сервиса — из ENV этого прогона, conntrack — не ниже занятого =="
+UDP_PORTS=36712,443 TCP_PORTS=none run_sysctl
+expect "install.sh all на новой ноде: UDP_PORTS из ENV зарезервирован" grep -qE '^net.ipv4.ip_local_reserved_ports = .*36712' "$F"
+printf ': "${UDP_PORTS:=15678}"\n: "${TCP_PORTS:=443,20443}"\n' > "$T/conf/protect.conf"; run_sysctl
+expect "без ENV — из protect.conf, TCP и UDP" grep -qE '^net.ipv4.ip_local_reserved_ports = .*15678.*20443' "$F"
+UDP_PORTS=36712 run_sysctl
+expect_not "ENV сильнее conf" grep -qE 'reserved_ports = .*15678' "$F"
+rm -f "$T/conf/protect.conf"; kset net.ipv4.ip_local_reserved_ports "10086,20000-20010"; echo 10086 > "$T/state/reserved-ports.na"
+ctm() { awk '$1 == "net.netfilter.nf_conntrack_max" { print $3 }' "$T/etc/sysctl.d/99-node-accelerator-conntrack.conf"; }
+printf 'MemTotal:  8048000 kB\n' > "$T/proc/meminfo"
+kset net.netfilter.nf_conntrack_count 1200000; run_sysctl
+expect "потолок conntrack не опущен ниже двойного занятого" test "$(ctm)" = 2400000
+expect "…и сказано почему" grep -q 'conntrack: занято 1200000 записей' "$T/out"
+# под флудом каждый ре-ран удваивал таблицу — до OOM: не больше четверти RAM (2 ГБ → 1638400)…
+printf 'MemTotal:  2048000 kB\n' > "$T/proc/meminfo"
+kset net.netfilter.nf_conntrack_count 1200000; run_sysctl
+expect "флуд: потолок — четверть RAM, а не двойное занятое" test "$(ctm)" = 1638400
+# …но и не ниже уже занятого: иначе «table full» на ходу
+kset net.netfilter.nf_conntrack_count 1600000; run_sysctl
+expect "…и с запасом над занятым" test "$(ctm)" = 1800000
+rm -f "$T/proc/sys/net/netfilter/nf_conntrack_count"
+# наш последний порт ушёл, а оператор только что добавил свой резерв файлом
+cp "$T/ss-t" "$T/ss-t.keep"; : > "$T/ss-t"; kset net.ipv4.ip_local_reserved_ports 10086; echo 10086 > "$T/state/reserved-ports.na"
+printf 'net.ipv4.ip_local_reserved_ports = 15000\n' > "$T/etc/sysctl.d/99-zz-ops.conf"; run_sysctl
+expect "свой порт снят, резерв оператора из его файла цел" test "$(kget net.ipv4.ip_local_reserved_ports)" = 15000
+rm -f "$T/etc/sysctl.d/99-zz-ops.conf"; mv "$T/ss-t.keep" "$T/ss-t"; kset net.ipv4.ip_local_reserved_ports "10086,20000-20010"; echo 10086 > "$T/state/reserved-ports.na"
 
 echo "== 1c. сверка через systemd-analyze cat-config =="
 printf 'net.core.wmem_max = 4194304\n' > "$T/etc/sysctl.d/99-zz-ops.conf"
@@ -423,7 +519,8 @@ expect "rollback снимает оба имени journald drop-in" \
 # ════════════════════════════════════════════════════════════════════════════
 echo "== 5. XanMod: Secure Boot, место в /boot, готовность нового ядра =="
 # ════════════════════════════════════════════════════════════════════════════
-awk '/^NA_SB_EFIVAR=/{f=1} /^install_xanmod\(\) \{/{f=0} f' "$OPT" \
+fn_initrd() { awk '/^initrd_ok\(\) \{/{f=1} f{print} f && /^}$/{exit}' "$REPO_ROOT/scripts/lib/common.sh"; }
+{ fn_initrd; awk '/^NA_SB_EFIVAR=/{f=1} /^install_xanmod\(\) \{/{f=0} f' "$OPT"; } \
   | "$REAL_SED" -e "s#/sys/firmware#$T/sys/firmware#g" -e "s#/boot/#$T/boot/#g" \
                 -e "s#/lib/modules#$T/lib/modules#g" -e "s#/sys/class/net#$SYSN#g" > "$T/xm-section.sh"
 [ -s "$T/xm-section.sh" ] || { echo "  ✘ не смог извлечь проверки XanMod из optimize.sh"; fail=1; }
@@ -436,6 +533,14 @@ cat > "$BIN/dpkg-query" <<'DQ'
 #!/bin/sh
 echo "linux-image-6.18.52-x64v3-xanmod1, linux-headers-6.18.52-x64v3-xanmod1"
 DQ
+# lsinitramfs: недописанный архив (содержимое TRUNC) не читается, как у настоящего
+cat > "$BIN/lsinitramfs" <<'LI'
+#!/bin/sh
+grep -q TRUNC "$1" && { echo "cpio: premature end of archive" >&2; exit 1; }
+echo init
+LI
+printf '#!/bin/sh\necho "update-grub" >> "$REC/calls"\n' > "$BIN/update-grub"
+chmod +x "$BIN/lsinitramfs" "$BIN/update-grub"
 cat > "$BIN/update-initramfs" <<'UI'
 #!/bin/sh
 echo "update-initramfs $*" >> "$REC/calls"
@@ -490,9 +595,15 @@ expect "драйвер встроен (modules.builtin) → READY" grep -qx READ
 rm -f "$T/boot/initrd.img-$KV"
 xm post
 expect "нет initrd → пробуем пересобрать (update-initramfs -c -k)" grep -q "update-initramfs -c -k $KV" "$REC/calls"
-expect "…не вышло → риск назван" grep -q "RISK=нет $T/boot/initrd.img-$KV" "$T/out"
+expect "…не вышло → риск назван" grep -q "RISK=нет годного $T/boot/initrd.img-$KV" "$T/out"
 NA_TEST_INITRD_FIX=1 xm post
 expect "пересборка initrd удалась → READY" grep -qx READY "$T/out"
+expect "…и меню GRUB собрано ПОСЛЕ неё (иначе пункт без initrd)" test "$(tail -n1 "$REC/calls")" = update-grub
+echo TRUNC > "$T/boot/initrd.img-$KV"
+xm post
+expect "initrd есть, но оборван → пересобираем, не вышло — риск" grep -q "RISK=нет годного $T/boot/initrd.img-$KV" "$T/out"
+echo TRUNC > "$T/boot/initrd.img-$KV"; NA_TEST_INITRD_FIX=1 xm post
+expect "оборванный initrd пересобран → READY" grep -qx READY "$T/out"
 # Xen netfront (AWS t2/m4, Xen-VPS): драйвер в sysfs зовётся «vif», модуль — xen-netfront.ko.
 # Сверять надо модуль (…/device/driver/module), а не имя драйвера.
 mkdir -p "$SYSN/eth0/device" "$T/sys/bus/xen/drivers/vif" "$T/sys/module/xen_netfront"
@@ -540,10 +651,10 @@ OS_CODENAME=trixie
 # как настоящий import_pinned_key: при ЛЮБОМ отказе удаляет файл назначения
 import_pinned_key() { if [ "\${NA_TEST_KEY_OK:-1}" = 1 ]; then echo pinned > "\$3"; return 0; fi; rm -f "\$3"; return 1; }
 . "$T/xm-repo.sh"
-rc=0; setup_xanmod_repo || rc=\$?
+rc=0; setup_xanmod_repo \${1:-} || rc=\$?
 echo "RC=\$rc FLAVOR=\$XANMOD_FLAVOR"
 WRAP
-xmrepo() { rc=0; "$WBASH" "$T/wrap-xmrepo.sh" > "$T/out" 2>&1 || rc=$?; return 0; }
+xmrepo() { rc=0; "$WBASH" "$T/wrap-xmrepo.sh" "$@" > "$T/out" 2>&1 || rc=$?; return 0; }
 XKR="$T/etc/apt/keyrings/xanmod-archive-keyring.gpg"; XL="$T/etc/apt/sources.list.d/xanmod-release.list"
 mkdir -p "$T/etc/apt/keyrings" "$T/etc/apt/sources.list.d"
 printf 'deb [signed-by=/etc/apt/keyrings/xanmod-archive-keyring.gpg] https://deb.xanmod.org trixie main\n' > "$XL"
@@ -565,11 +676,18 @@ expect "первая установка + сбой репо: list не оста�
 xmrepo
 expect "первая установка: list записан" grep -q 'deb.xanmod.org trixie main' "$XL"
 expect "…и ключ из проверки на месте" grep -qx pinned "$XKR"
+# общий update ждёт все репозитории ноды: один не отвечает — две минуты на каждом ре-ране
+gen_upd() { grep ' update ' "$REC/apt-xm" | grep -vc 'Dir::Etc::sourcelist=' || true; }
+: > "$REC/apt-xm"; xmrepo
+expect "установка ядра: общий список пакетов обновлён" test "$(gen_upd)" -eq 1
+: > "$REC/apt-xm"; xmrepo own
+expect "ядро уже стоит: обновлён только список XanMod" test "$(gen_upd)|$(grep -c 'Dir::Etc::sourcelist=' "$REC/apt-xm")" = "0|1"
+expect "…и ре-ран зовёт именно так" grep -q 'setup_xanmod_repo own || warn' "$OPT"
 
 echo "== 5c. ре-ран до перезагрузки: ядро XanMod прошлого прогона всё ещё ждёт ребута =="
 # Исполняем сам блок выбора ядра (секция 2) поверх его хелперов. Прошлый прогон поставил
 # XanMod (reboot_needed=1 в маркере, та же загрузка), ре-ран ядро сам не ставит.
-{ awk '/^NA_SB_EFIVAR=/{f=1} /^install_xanmod\(\) \{/{f=0} f' "$OPT"
+{ fn_initrd; awk '/^NA_SB_EFIVAR=/{f=1} /^install_xanmod\(\) \{/{f=0} f' "$OPT"
   awk '/^if .*ENABLE_XANMOD" == "1"/{f=1} /^# ─── 2b\./{f=0} f' "$OPT"; } \
   | "$REAL_SED" -e "s#/sys/firmware#$T/sys/firmware#g" -e "s#/boot/#$T/boot/#g" \
                 -e "s#/lib/modules#$T/lib/modules#g" -e "s#/sys/class/net#$SYSN#g" \
@@ -581,7 +699,9 @@ printf '#!/bin/sh\necho kvm\n' > "$BIN/systemd-detect-virt"
 printf '#!/bin/sh\necho "default via 10.0.0.1 dev ens18 proto static"\n' > "$BIN/ip"
 cat > "$BIN/dpkg-query" <<'DQ'
 #!/bin/sh
-case "$*" in *Status-Abbrev*) printf '%s' "${NA_TEST_DPKG_STATUS:-ii }"; exit 0 ;; esac
+# список пакетов (xanmod_drop) — из файла, если тест его положил
+case "$*" in *"{Package} "*) cat "$REC/pkgs" 2>/dev/null; exit 0 ;; esac
+case "$*" in *Status-Status*) printf '%s' "${NA_TEST_DPKG_STATUS:-installed}"; exit 0 ;; esac
 echo "linux-image-6.18.52-x64v3-xanmod1, linux-headers-6.18.52-x64v3-xanmod1"
 DQ
 chmod +x "$BIN/uname" "$BIN/systemd-detect-virt" "$BIN/ip" "$BIN/dpkg-query"
@@ -620,7 +740,29 @@ pend
 expect "репо недоступно (установка не прошла) — ребут не забыт" grep -qx 'REBOOT_NEEDED=1' "$T/out"
 rm -f "$T/boot/initrd.img-$KV"
 ENABLE_XANMOD=0 pend
-expect "initrd нового ядра пропал — «НЕ ПЕРЕЗАГРУЖАЙСЯ» снова с причиной" grep -q "^XANMOD_RISK=нет $T/boot/initrd.img-$KV" "$T/out"
+expect "initrd нового ядра пропал — «НЕ ПЕРЕЗАГРУЖАЙСЯ» снова с причиной" grep -q "^XANMOD_RISK=нет годного $T/boot/initrd.img-$KV" "$T/out"
+# v4.4: GRUB уже выбрал это ядро — обрыв питания увёл бы ноду в него без оператора. Снимаем сразу.
+printf '%s\n' "linux-xanmod-x64v3 installed" "linux-image-$KV installed" "linux-headers-$KV installed" \
+    "linux-image-6.12.48+deb13-amd64 installed" "linux-image-6.18.40-x64v3-xanmod1 config-files" > "$REC/pkgs"
+cat > "$BIN/apt-get" <<'AGP'
+#!/bin/sh
+echo "apt-get $*" >> "$REC/calls"
+case "$*" in *purge*) [ "${NA_TEST_PURGE_FAIL:-0}" = 1 ] && exit 100; : > "$REC/pkgs"; rm -f "$NA_T"/boot/vmlinuz-*xanmod* ;; esac
+AGP
+printf '#!/bin/sh\nexit 0\n' > "$BIN/dpkg"; printf '#!/bin/sh\necho update-grub >> "$REC/calls"\n' > "$BIN/update-grub"
+chmod +x "$BIN/apt-get" "$BIN/dpkg" "$BIN/update-grub"
+cp "$REC/pkgs" "$REC/pkgs.full"; : > "$T/boot/vmlinuz-$KV"
+ENABLE_XANMOD=0 NA_TEST_PURGE_FAIL=1 pend
+expect "негодное ядро снять не вышло — «НЕ ПЕРЕЗАГРУЖАЙСЯ» остаётся" grep -q "^XANMOD_RISK=нет годного" "$T/out"
+expect "…метка пакета на месте" test -e "$T/state5c/xanmod.pkg"
+ENABLE_XANMOD=0 pend
+expect "негодное ядро снято: образ, заголовки и метапакет — и только они" \
+    grep -qE "purge -y -qq linux-xanmod-x64v3 linux-image-$KV linux-headers-$KV\$" "$REC/calls"
+expect "…ребут не нужен, риска нет" test "$(grep -cE '^(REBOOT_NEEDED=0|XANMOD_RISK=)$' "$T/out")" = 2
+expect "…причина названа" grep -q 'к загрузке не годен (нет годного' "$T/out"
+expect "…метка пакета убрана" test ! -e "$T/state5c/xanmod.pkg"
+echo linux-xanmod-x64v3 > "$T/state5c/xanmod.pkg"; cp "$REC/pkgs.full" "$REC/pkgs"
+rm -f "$BIN/apt-get" "$BIN/dpkg" "$BIN/update-grub"
 echo x > "$T/boot/initrd.img-$KV"
 NA_TEST_INSTALL=ok pend
 expect "установка в этом прогоне: причина не задвоена" test "$(grep -o 'XanMod' "$T/out" | wc -l | tr -d ' ')" -le 2
@@ -631,9 +773,104 @@ expect "после перезагрузки (другой boot_id) прошлы�
 echo 5c1e1d0a-0000-4000-8000-000000000001 > "$T/proc/boot_id"
 ENABLE_XANMOD=0 NA_TEST_UNAME_R=6.18.52-x64v3-xanmod1 pend
 expect "уже загружены с XanMod — ребут не нужен" grep -qx 'REBOOT_NEEDED=0' "$T/out"
-ENABLE_XANMOD=0 NA_TEST_DPKG_STATUS='un ' pend
+ENABLE_XANMOD=0 NA_TEST_DPKG_STATUS=not-installed pend
 expect "пакет XanMod снят (dpkg: не установлен) — ребут не нужен" grep -qx 'REBOOT_NEEDED=0' "$T/out"
 rm -f "$BIN/uname" "$BIN/systemd-detect-virt" "$BIN/ip"
+
+echo "== 5d. GRUB: штатное ядро старше по номеру (Ubuntu 26.04: 7.0 против XanMod LTS 6.18) =="
+# v4.3 обещал «активируется после перезагрузки», а GRUB ставит первым СТАРШИЙ номер
+{ awk '/^grub_eff\(\) \{/{f=1} f{print} f && /^}$/{exit}' "$OPT"
+  awk '/^grub_first_kernel\(\) \{/{f=1} f{print} f && /^}$/{exit}' "$OPT"
+  awk '/^XANMOD_GRUB_CFG=/{f=1} f{print} f && /^}$/{exit}' "$OPT"; } \
+  | "$REAL_SED" -e "s#/etc/default/grub#$T/etc/default/grub#g" -e "s#/boot/#$T/boot/#g" > "$T/grub-sec.sh"
+grep -q 'GRUB_TOP_LEVEL' "$T/grub-sec.sh" || { echo "  ✘ не смог извлечь функции GRUB"; fail=1; }
+mkdir -p "$T/etc/default/grub.d" "$T/boot/grub"
+# update-grub как настоящий: конфиги по порядку, ядра по убыванию номера, GRUB_TOP_LEVEL — вперёд
+cat > "$BIN/update-grub" <<'UG'
+#!/usr/bin/env bash
+echo update-grub >> "$REC/calls"
+unset GRUB_TOP_LEVEL; . "$NA_T/etc/default/grub"
+for x in "$NA_T"/etc/default/grub.d/*.cfg; do [ -e "$x" ] && . "$x"; done
+l="$(ls "$NA_T"/boot/vmlinuz-* | sort -rV)"
+if [ -n "${GRUB_TOP_LEVEL:-}" ] && [ "${NA_TEST_OLD_GRUB:-0}" != 1 ]; then l="$(printf '%s\n' "$GRUB_TOP_LEVEL"; grep -vxF "$GRUB_TOP_LEVEL" <<<"$l")"; fi
+while read -r k; do printf 'menuentry x {\n\tlinux\t%s root=UUID=1 ro\n\tinitrd\tx\n}\n' "$k"; done <<<"$l" > "$NA_T/boot/grub/grub.cfg"
+UG
+chmod +x "$BIN/update-grub"
+cat > "$T/wrap-grub.sh" <<WRAP
+set -euo pipefail
+. "$REPO_ROOT/scripts/lib/common.sh"
+. "$T/grub-sec.sh"
+xanmod_grub_first
+echo "FIRST=\$(grub_first_kernel)"
+WRAP
+gr() { rc=0; : > "$REC/calls"; update-grub; "$WBASH" "$T/wrap-grub.sh" > "$T/out" 2>&1 || rc=$?; return 0; }
+echo 'GRUB_DEFAULT=0' > "$T/etc/default/grub"; : > "$T/boot/vmlinuz-7.0.0-56-generic"; : > "$T/boot/vmlinuz-6.18.69-x64v3-xanmod2"
+gr
+expect "rc=0" test "$rc" -eq 0
+expect "первым стал XanMod, а не 7.0" grep -qx 'FIRST=6.18.69-x64v3-xanmod2' "$T/out"
+expect "сказано, вместо чего" grep -q 'штатное 7.0.0-56-generic старше по номеру' "$T/out"
+: > "$T/boot/vmlinuz-6.18.70-x64v3-xanmod1"; : > "$T/boot/vmlinuz-7.0.0-60-generic"; update-grub
+expect "обновились оба ядра — первым новый XanMod (drop-in считает на лету)" grep -qm1 'vmlinuz-6.18.70-x64v3-xanmod1' <(sed -n 2p "$T/boot/grub/grub.cfg")
+rm -f "$T/etc/default/grub.d/98-na-xanmod.cfg"; NA_TEST_OLD_GRUB=1 gr
+expect "GRUB без GRUB_TOP_LEVEL (< 2.12): честный warn" grep -q 'GRUB по умолчанию загрузит 7.0.0-60-generic' "$T/out"
+expect "…и бесполезный drop-in не оставлен" test ! -e "$T/etc/default/grub.d/98-na-xanmod.cfg"
+rm -f "$T/boot"/vmlinuz-7.*; gr
+expect "XanMod и так старший (Debian 13) — ничего не пишем" test ! -e "$T/etc/default/grub.d/98-na-xanmod.cfg"
+: > "$T/boot/vmlinuz-7.0.0-60-generic"; echo 'GRUB_DEFAULT=saved' > "$T/etc/default/grub.d/50-ops.cfg"; gr
+expect "GRUB_DEFAULT=saved (закреплён оператором) — не трогаем, но говорим" grep -q 'GRUB закреплён на своём пункте (GRUB_DEFAULT=saved)' "$T/out"
+expect "…drop-in не создан" test ! -e "$T/etc/default/grub.d/98-na-xanmod.cfg"
+echo "GRUB_TOP_LEVEL=$T/boot/vmlinuz-7.0.0-60-generic" > "$T/etc/default/grub.d/50-ops.cfg"; : > "$T/boot/vmlinuz-6.18.70-x64v3-xanmod1"; gr
+expect "свой GRUB_TOP_LEVEL оператора не перебиваем" grep -q 'GRUB_TOP_LEVEL уже задан оператором' "$T/out"
+expect "…drop-in не создан" test ! -e "$T/etc/default/grub.d/98-na-xanmod.cfg"
+rm -f "$T/boot"/vmlinuz-* "$T/etc/default/grub" "$T/etc/default/grub.d"/*.cfg "$T/boot/grub/grub.cfg"
+
+echo "== 5e. оборванная установка ядра: причина видна, следующую сборку поверх не ставим =="
+awk '/^xanmod_drop\(\) \{/{f=1} f{print} f && /^}$/{exit}' "$OPT" | "$REAL_SED" "s#/boot/#$T/boot/#g" > "$T/inst-sec.sh"
+awk '/^install_xanmod\(\) \{/{f=1} f{print} f && /^}$/{exit}' "$OPT" >> "$T/inst-sec.sh"
+cat > "$BIN/apt-get" <<'AG'
+#!/bin/sh
+echo "apt-get $*" >> "$REC/calls"
+case "$*" in *install*)
+    echo "pmstatus:linux-image:50.2500:Unpacking"
+    echo "update-initramfs: failed: No space left on device"
+    echo "E: Sub-process /usr/bin/dpkg returned an error code (1)" >&2; exit 100 ;;
+  *purge*) : > "$REC/pkgs"; : > "$REC/clean" ;;
+esac
+AG
+printf '#!/bin/sh\nexit 0\n' > "$BIN/apt-cache"
+printf '#!/bin/sh\necho "dpkg $*" >> "$REC/calls"\n[ "$1" = --audit ] && [ ! -e "$REC/clean" ] && [ "${NA_TEST_AUDIT:-1}" = 1 ] && echo "The following packages are only half configured"\nexit 0\n' > "$BIN/dpkg"
+printf '#!/bin/sh\necho 6.12.48+deb13-amd64\n' > "$BIN/uname"   # тесты гоняют и на машинах с XanMod
+chmod +x "$BIN/apt-get" "$BIN/apt-cache" "$BIN/dpkg" "$BIN/uname"
+cat > "$T/wrap-inst.sh" <<WRAP
+set -euo pipefail
+. "$REPO_ROOT/scripts/lib/common.sh"
+APT_LOCK=(); STATE_DIR="$T/state5e"; REBOOT_NEEDED=0; REBOOT_WHY=""; XANMOD_RISK=""; XANMOD_FLAVOR=lts
+setup_xanmod_repo() { :; }; xanmod_candidates() { echo "linux-xanmod-lts-x64v3 linux-xanmod-lts-x64v2"; }
+draw_progress_bar() { :; }; progress_end() { :; }; pkg_ok() { [ "\${NA_TEST_REPAIRED:-0}" = 1 ]; }
+xanmod_kver() { echo 6.18.69; }; xanmod_postcheck() { :; }; xanmod_grub_first() { echo GRUB-FIRST; }
+. "$T/inst-sec.sh"
+r=0; install_xanmod || r=\$?
+echo "RC=\$r RISK=\$XANMOD_RISK NEED=\$REBOOT_NEEDED"
+WRAP
+ins() { rc=0; rm -f "$REC/clean"; : > "$REC/calls"; "$WBASH" "$T/wrap-inst.sh" > "$T/out" 2>&1 || rc=$?; return 0; }
+: > "$REC/pkgs"
+ins
+expect "причина из stdout dpkg показана (No space left)" grep -q 'No space left on device' "$T/out"
+expect "вторую сборку поверх недонастроенной не ставим" test "$(grep -c 'install -y' "$REC/calls")" = 1
+expect "риск записан — меню скажет «НЕ перезагружайся»" grep -q 'RC=1 RISK=установка linux-xanmod-lts-x64v3 оборвалась' "$T/out"
+# недоставленный пакет снимается (настроенные ядра — нет): нода остаётся на прежнем без «НЕ ПЕРЕЗАГРУЖАЙСЯ»
+printf '%s\n' "linux-xanmod-lts-x64v3 unpacked" "linux-image-6.18.69 half-configured" "linux-image-6.18.69-x64v3-xanmod2 half-configured" "linux-image-6.18.40-x64v3-xanmod1 installed" > "$REC/pkgs"
+ins
+expect "оборванная установка: недонастроенное ядро снято, риска нет" grep -q 'RC=1 RISK= NEED=0' "$T/out"
+expect "…снято только оно" grep -qE 'purge -y -qq linux-xanmod-lts-x64v3 linux-image-6.18.69-x64v3-xanmod2$' "$REC/calls"
+expect "…и сказано, что нода грузится в прежнее" grep -q 'недоставленное ядро снято, нода грузится в прежнее' "$T/out"
+: > "$REC/pkgs"
+NA_TEST_REPAIRED=1 ins
+expect "dpkg --configure -a докрутил — ядро считается установленным" grep -q 'RC=0 RISK= NEED=1' "$T/out"
+expect "…и порядок GRUB проверен" grep -qx 'GRUB-FIRST' "$T/out"
+NA_TEST_AUDIT=0 ins
+expect "отказ ДО распаковки (нет зависимостей) — пробуем следующую, как раньше" test "$(grep -c 'install -y' "$REC/calls")" = 2
+rm -f "$BIN/apt-get" "$BIN/apt-cache" "$BIN/dpkg" "$BIN/update-grub" "$BIN/uname"
 
 # ════════════════════════════════════════════════════════════════════════════
 echo "== 6. common: default_iface и apt_install =="
@@ -661,6 +898,13 @@ case "$*" in *" install "*) [ "${NA_TEST_APT_FAIL_ONCE:-0}" = 1 ] && [ ! -e "$RE
 exit 0
 AG
 printf '#!/bin/sh\nexit 0\n' > "$BIN/dpkg"; chmod +x "$BIN/apt-get" "$BIN/dpkg"
+# dpkg-query: пакеты из NA_TEST_HAVE стоят, остальных нет
+printf '#!/bin/sh\nfor p in $NA_TEST_HAVE; do [ "$p" = "$3" ] && { printf installed; exit 0; }; done\nexit 1\n' > "$BIN/dpkg-query"; chmod +x "$BIN/dpkg-query"
+: > "$REC/apt"
+rc=0; NA_TEST_HAVE="foo bar" "$WBASH" "$T/wrap-common.sh" apt > "$T/out" 2>&1 || rc=$?
+expect "всё стоит — apt-get не зовём (мёртвый репозиторий не держит ре-ран)" test "$rc|$(wc -l < "$REC/apt" | tr -d ' ')" = "0|0"
+rc=0; NA_TEST_HAVE="foo" "$WBASH" "$T/wrap-common.sh" apt > "$T/out" 2>&1 || rc=$?
+expect "не хватает одного — ставим" test "$rc|$(grep -c ' install -y -qq --no-install-recommends foo bar' "$REC/apt")" = "0|1"
 : > "$REC/apt"
 rc=0; "$WBASH" "$T/wrap-common.sh" apt > "$T/out" 2>&1 || rc=$?
 expect "apt_install rc=0" test "$rc" -eq 0
@@ -731,8 +975,8 @@ expect "…сказано, что отключать нечего" grep -q 'THP 
 echo "== 8. swapfile: размер без единицы — МБ; чужой неактивный /swapfile не трогаем (v4.3) =="
 # ════════════════════════════════════════════════════════════════════════════
 SW="$T/sw8"; mkdir -p "$SW/state" "$SW/bin"; : > "$SW/fstab"
-{ awk '/^swap_size_mb\(\) \{/,/^\}/' "$OPT"; awk '/^make_swapfile\(\) \{/,/^\}/' "$OPT"; } \
-  | "$REAL_SED" -e "s#\([^R]\)/swapfile#\1$SW/swapfile#g" -e "s#/etc/fstab#$SW/fstab#g" > "$SW/fn.sh"   # не $STATE_DIR/swapfile.created
+{ awk '/^swap_size_mb\(\) \{/,/^\}/' "$OPT"; awk '/^fstab_swapfile\(\) \{/,/^\}/' "$OPT"; awk '/^make_swapfile\(\) \{/,/^\}/' "$OPT"; } \
+  | "$REAL_SED" -e "s#\([^R/]\)/swapfile#\1$SW/swapfile#g" -e "s#/etc/fstab#$SW/fstab#g" > "$SW/fn.sh"   # не $STATE_DIR/swapfile.created
 grep -q '^make_swapfile() {' "$SW/fn.sh" || { echo "  ✘ не смог извлечь make_swapfile из optimize.sh"; fail=1; }
 # стабы: каждый вызов — в журнал; fallocate создаёт файл, swapon «включает» (STUB_SWAPON=0 — отказ)
 for c in fallocate dd mkswap swapon chmod; do
@@ -753,6 +997,11 @@ make_swapfile" > "$SW/out" 2>&1 || true
 sw_run 2048
 expect "REMNAWAVE_SWAP_SIZE=2048 → fallocate -l 2048M (а не 2048 байт)" grep -q "fallocate -l 2048M $SW/swapfile" "$SW/calls"
 expect "…и это наш файл (метка)" test -f "$SW/state/swapfile.created"
+expect "…запись в fstab есть" grep -qx "$SW/swapfile none swap sw 0 0" "$SW/fstab"
+# до v4.4 по префиксу «/swapfile» своей считалась строка /swapfile.old — swap жил до ребута
+rm -f "$SW/swapfile" "$SW/state/swapfile.created"; echo "$SW/swapfile.old none swap sw 0 0" > "$SW/fstab"
+sw_run 1G
+expect "чужая строка /swapfile.old в fstab — свою всё равно дописали" grep -qx "$SW/swapfile none swap sw 0 0" "$SW/fstab"
 rm -f "$SW/swapfile" "$SW/state/swapfile.created"
 sw_run 2G
 expect "REMNAWAVE_SWAP_SIZE=2G — как было" grep -q "fallocate -l 2G $SW/swapfile" "$SW/calls"
@@ -770,6 +1019,48 @@ date -Is > "$SW/state/swapfile.created"
 sw_run 2G
 expect "наш неактивный /swapfile: swapon без mkswap" grep -q "^swapon $SW/swapfile" "$SW/calls"
 expect_not "наш неактивный /swapfile: не переформатируется" grep -q '^mkswap' "$SW/calls"
+
+# ════════════════════════════════════════════════════════════════════════════
+echo "== 9. zram: снимаем только своё устройство, отказ — честный (v4.4) =="
+# ════════════════════════════════════════════════════════════════════════════
+ZT="$T/z9"; mkdir -p "$ZT/bin"
+awk "/^    cat > \/usr\/local\/sbin\/na-zram-setup <<'ZR'\$/{f=1;next} /^ZR\$/{f=0} f" "$OPT" \
+  | "$REAL_SED" -e "s#/run/na-zram.dev#$ZT/own#g" -e "s#/proc/swaps#$ZT/swaps#g" -e "s#/proc/meminfo#$T/proc/meminfo#g" > "$ZT/na-zram-setup"
+[ -s "$ZT/na-zram-setup" ] || { echo "  ✘ не смог извлечь na-zram-setup"; fail=1; }
+printf '#!/bin/sh\n[ "$1" = --show=NAME ] && { cat "%s/active" 2>/dev/null; exit 0; }\necho "swapon $*" >> "%s/calls"; exit "${STUB_SWAPON_RC:-0}"\n' "$ZT" "$ZT" > "$ZT/bin/swapon"
+printf '#!/bin/sh\necho "swapoff $*" >> "%s/calls"; exit "${STUB_SWAPOFF_RC:-0}"\n' "$ZT" > "$ZT/bin/swapoff"
+printf '#!/bin/sh\necho "zramctl $*" >> "%s/calls"; [ "$1" = --find ] && echo /dev/zram1; exit 0\n' "$ZT" > "$ZT/bin/zramctl"
+printf '#!/bin/sh\nexit 0\n' > "$ZT/bin/mkswap"; chmod +x "$ZT/bin"/*
+z9() { rc=0; : > "$ZT/calls"; PATH="$ZT/bin:$PATH" "$WBASH" "$ZT/na-zram-setup" "$@" > "$ZT/out" 2>&1 || rc=$?; }
+z9
+expect "включение: своё устройство записано" grep -qx /dev/zram1 "$ZT/own"
+# udev держит только что созданное устройство: первые попытки — «Device or resource busy»
+cp "$ZT/bin/zramctl" "$ZT/zramctl.ok"; rm -f "$ZT/own"
+cat > "$ZT/bin/zramctl" <<ZC
+#!/bin/sh
+echo "zramctl \$*" >> "$ZT/calls"; [ "\$1" = --find ] || exit 0
+n=\$(grep -c -- --find "$ZT/calls"); [ "\$n" -gt "\${STUB_ZRAM_BUSY:-3}" ] || { echo "zramctl: /dev/zram1: failed to reset: Device or resource busy" >&2; exit 1; }
+echo /dev/zram1
+ZC
+printf '#!/bin/sh\nexit 0\n' > "$ZT/bin/sleep"; cp "$ZT/bin/sleep" "$ZT/bin/udevadm"; chmod +x "$ZT/bin"/*
+z9
+expect "устройство занято udev — ждём и берём его" test "$rc $(cat "$ZT/own" 2>/dev/null)" = "0 /dev/zram1"
+expect "…с lz4, а не с алгоритмом по умолчанию" test "$(grep -- --find "$ZT/calls" | tail -1 | grep -c lz4)" = 1
+rm -f "$ZT/own"; STUB_ZRAM_BUSY=99 z9
+expect "так и не освободилось — код 1, а не зелёный юнит без swap'а" test "$rc" = 1
+cp "$ZT/zramctl.ok" "$ZT/bin/zramctl"; z9
+printf 'Filename Type Size Used Priority\n/dev/zram0 partition 1 0 100\n/dev/zram1 partition 1 0 100\n' > "$ZT/swaps"
+z9 stop
+expect "stop: снят только свой zram1" test "$(grep '^swapoff' "$ZT/calls")" = "swapoff /dev/zram1"
+expect "…и освобождён" grep -qx 'zramctl --reset /dev/zram1' "$ZT/calls"
+z9 stop
+expect "повторный stop: чужой zram0 не тронут" test ! -s "$ZT/calls"
+STUB_SWAPON_RC=1 z9
+expect "swapon не прошёл → юнит failed, а не зелёный без swap'а" test "$rc" -ne 0
+expect "…устройство освобождено" grep -qx 'zramctl --reset /dev/zram1' "$ZT/calls"
+echo /dev/zram1 > "$ZT/own"; STUB_SWAPOFF_RC=1 z9 stop
+expect "занятый swap не снялся → rc≠0, учёт на месте" test "$rc" -ne 0 -a -s "$ZT/own"
+expect "в юните остановка — через хелпер, без перебора /dev/zram*" grep -q '^ExecStop=/usr/local/sbin/na-zram-setup stop$' "$OPT"
 
 if [ "$fail" -ne 0 ]; then echo "OPTIMIZE-UNIT: FAIL"; exit 1; fi
 echo "OPTIMIZE-UNIT: OK (sysctl: виновник назван, резерв портов, снимок только при первом прогоне; journald 10-*, persistent; откат runtime; XanMod: Secure Boot//boot/initrd/драйвер NIC; default_iface после dev; apt ждёт лок)"

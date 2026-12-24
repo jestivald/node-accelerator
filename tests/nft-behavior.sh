@@ -212,7 +212,12 @@ ip netns exec "$SRV" nft add element inet na_filter whitelist_v4 '{ 10.77.0.18 }
 check "DNAT: whitelist сильнее autoban" 1 "$(connects 10.77.0.18 10.77.0.1 9090 1)"
 
 echo "== 8. SYNPROXY: рукопожатие на защищённом порту завершается =="
-if modprobe nft_synproxy 2>/dev/null || [[ -d /sys/module/nft_synproxy ]]; then
+IFS=. read -r KMAJ KMIN _ <<<"$(uname -r)"; KMIN="${KMIN%%[!0-9]*}"
+if (( KMAJ < 5 || ( KMAJ == 5 && KMIN < 14 ) )); then
+    # protect требует ядро 5.14+: на более старом ставит защиту без synproxy и говорит об этом
+    grep -q 'synproxy mss' "$T/ruleset-sp.nft" && fail_ "ядро $(uname -r): synproxy в ruleset, хотя protect обещает его только с 5.14" \
+        || ok_ "ядро $(uname -r) старше 5.14 — ruleset без synproxy, как и обещано"
+elif modprobe nft_synproxy 2>/dev/null || [[ -d /sys/module/nft_synproxy ]]; then
     ip netns exec "$SRV" sysctl -q -w net.netfilter.nf_conntrack_tcp_loose=0
     grep -q 'synproxy mss' "$T/ruleset-sp.nft" && ok_ "SYNPROXY в ruleset (не degraded: до v4.2 проверялся несуществующий модуль nf_synproxy)" \
         || fail_ "SYNPROXY-вариант сгенерирован без synproxy (degraded)"

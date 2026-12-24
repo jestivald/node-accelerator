@@ -206,7 +206,60 @@ unset SSH_CONNECTION SSH_CLIENT
 echo "\$(ssh_client_ip) \$(ssh_session_port)"
 ANC
 check "IP и порт сессии найдены у предка" "198.51.100.77 2200" "$("$WBASH" "$T/ancestor.sh" 2>&1)"
-check "без SSH_CONNECTION нигде — пусто, без ошибок" "" "$(env -u SSH_CONNECTION "$WBASH" -c ". '$PCOPY'; ssh_client_ip" 2>&1)"
+check "без SSH_CONNECTION нигде — пусто, без ошибок" "" "$(env -u SSH_CONNECTION -u SSH_CLIENT "$WBASH" -c ". '$PCOPY'; ssh_client_ip" 2>&1)"
+
+echo "== 9b. v4.4: адреса, TERM для пакетов, порядок сортировки, интерфейс без IPv4 =="
+v4() { run "ip4_ok '$1' && echo yes || echo no"; }; v6() { run "ip6_ok '$1' && echo yes || echo no"; }
+for a in 1.2.3.4 1.2.3.4/32 10.0.0.0/8 0.0.0.0/0; do check "ip4_ok $a" yes "$(v4 "$a")"; done
+for a in 1.2.3.400 1.2.3.4/33 1.2.3 01.2.3.4 1.2.3.4.5 '' '1.2.3.4;x'; do check "ip4_ok «$a» — отказ" no "$(v4 "$a")"; done
+for a in ::1 :: 2001:db8::1 2001:db8::/32 1:2:3:4:5:6:7:8 fe80::1; do check "ip6_ok $a" yes "$(v6 "$a")"; done
+for a in 2001:db8::/129 1:2:3:4:5:6:7 1:2:3:4:5:6:7:8:9 1::2::3 :1 1: fe80::12345 g::1 ''; do check "ip6_ok «$a» — отказ" no "$(v6 "$a")"; done
+# postinst баунсера CrowdSec зовёт tput setaf под set -e: без TERM пакет застревал half-configured
+for t in '' dumb unknown vt100 vt220; do check "TERM=«$t» → пакетам xterm" xterm "$(TERM="$t" run na_pkg_term)"; done
+check "TERM с цветом не подменяем" xterm "$(TERM=xterm run na_pkg_term)"
+cat > "$T/bin/apt-get" <<'APT'
+#!/bin/sh
+echo "TERM=$TERM DF=$DEBIAN_FRONTEND $*"
+APT
+chmod +x "$T/bin/apt-get"
+check "na_apt: TERM, неинтерактивность, ожидание лока" "TERM=xterm DF=noninteractive -o DPkg::Lock::Timeout=120 install x" \
+      "$(env -u TERM "$WBASH" -c ". '$REPO_ROOT/scripts/lib/common.sh'; na_apt install x")"
+rm -f "$T/bin/apt-get"
+if locale -a 2>/dev/null | grep -qiE '^en_US\.utf-?8$'; then
+    check "sort не зависит от локали входа" "1.2.3.4 10.0.0.1 5.6.7.8" \
+          "$(LC_ALL=en_US.UTF-8 run 'printf "%s\n" 5.6.7.8 10.0.0.1 1.2.3.4 | sort | paste -sd" " -')"
+fi
+cat > "$T/bin/ip" <<'IPS'
+#!/bin/sh
+case "$*" in *"-6 route show default"*) echo "default via fe80::1 dev ens3 proto ra metric 100" ;; *"-4 route show default"*) [ -z "$NA_T_V4" ] || echo "default via 10.0.0.1 dev $NA_T_V4" ;; esac
+IPS
+chmod +x "$T/bin/ip"
+check "default_iface: нода без IPv4 — по v6-маршруту" ens3 "$(run default_iface)"
+check "default_iface: IPv4 главнее" eth7 "$(NA_T_V4=eth7 run default_iface)"
+rm -f "$T/bin/ip"
+
+echo "== 9a. разбор адресов не зависит от вызывающего (v4.4) =="
+check "ip4_ok при IFS=, у вызывающего" "да нет" "$(run "IFS=,; ip4_ok 203.0.113.7 && printf 'да ' || printf 'нет '; ip4_ok 203.0.113.700 && printf да || printf нет")"
+check "ip6_ok при IFS=, у вызывающего" "да нет" "$(run "IFS=,; ip6_ok 2001:db8::7 && printf 'да ' || printf 'нет '; ip6_ok 2001:db8::12345 && printf да || printf нет")"
+check "v6_full: не адреса — как есть" "1::2::3 1:2:3:4:5:6:7: :1:2:3:4:5:6:7" "$(printf '1::2::3\n1:2:3:4:5:6:7:\n:1:2:3:4:5:6:7\n' | run v6_full_stream | paste -sd' ' -)"
+check "v6_full: края «::» разбираются" "0000:0000:0000:0000:0000:0000:0000:0001 2001:0db8:0000:0000:0000:0000:0000:0000/32" "$(printf '::1\n2001:db8::/32\n' | run v6_full_stream | paste -sd' ' -)"
+if command -v flock >/dev/null 2>&1; then
+    # фоновый процесс, унаследовавший замок, держал бы его и после выхода прогона
+    mkdir -p "$T/lk"
+    run "STATE_DIR='$T/lk'; na_lock protect; sleep 20 {NA_LOCK_FD}>&- & echo \$! > '$T/lk/pid'" >/dev/null
+    check "замок освобождён вместе с прогоном, фоновый процесс его не держит" взят "$(run "STATE_DIR='$T/lk'; na_lock protect && echo взят || echo занят")"
+    kill "$(cat "$T/lk/pid")" 2>/dev/null || true
+fi
+
+echo "== 9b. склейка auto-merge: a-b — один элемент (v4.4) =="
+cat > "$T/bin/nft" <<'NFTR'
+#!/bin/sh
+printf 'table inet na_filter {\n\tset s {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 198.51.100.4-198.51.100.6, 203.0.113.0/24,\n\t\t\t     2001:db8::4-2001:db8::8, 2001:db8:1::/48 }\n\t}\n}\n'
+NFTR
+chmod +x "$T/bin/nft"
+check "диапазон считается одним элементом, а не двумя концами" 4 "$(run 'nft_set_count inet na_filter s')"
+check "…и показан диапазоном" "198.51.100.4-198.51.100.6 2001:db8:1::/48 2001:db8::4-2001:db8::8 203.0.113.0/24" "$(run 'nft_set_elems inet na_filter s' | paste -sd' ' -)"
+rm -f "$T/bin/nft"
 
 NA_V="$(run 'echo "$NA_VERSION"')"
 echo "== 10. подтверждения: «д/Д» в любой локали, «нет» — не «да» (v4.3) =="
@@ -218,7 +271,7 @@ done
 for a in н нет n N т "" " y"; do
     check "LC_ALL=C: «$a» — нет" no  "$(LC_ALL=C run "is_yes '$a' && echo yes || echo no")"
 done
-check "UTF-8: «нет» — нет" no "$(LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 run "is_yes 'нет' && echo yes || echo no")"
+check "UTF-8: «нет» — нет" no "$(LANG=C.UTF-8 LC_ALL=C.UTF-8 run "is_yes 'нет' && echo yes || echo no")"
 check "confirm: «нет» в C-локали — отказ"  no  "$(printf 'нет\n' | LC_ALL=C run 'confirm "?" && echo yes || echo no' | tail -1)"
 check "confirm: EOF — отказ, а не падение" no  "$(LC_ALL=C run 'set -e; confirm "?" < /dev/null && echo yes || echo no' | tail -1)"
 

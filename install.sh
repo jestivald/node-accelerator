@@ -14,7 +14,7 @@
 # curl-bash (меню тоже работает: ввод берётся из терминала, а не из пайпа):
 #   curl -fsSL https://raw.githubusercontent.com/jestivald/node-accelerator/main/install.sh | sudo bash -s all
 #   # прод: пиньте тег (компрометация ветки main тогда не утечёт сразу на весь флот):
-#   export NA_REF=v4.3; curl -fsSL "https://raw.githubusercontent.com/jestivald/node-accelerator/$NA_REF/install.sh" | sudo -E bash -s all
+#   NA_REF=v4.4; curl -fsSL "https://raw.githubusercontent.com/jestivald/node-accelerator/$NA_REF/install.sh" | sudo env NA_REF="$NA_REF" bash -s all
 #   # + подписи модулей: NA_REQUIRE_SIG=1 NA_MINISIGN_PUBKEY=<ключ из README>
 #
 # ENV: NA_REF=<ветка|тег>  NA_REPO_URL=<база raw-URL, для форка/зеркала>
@@ -32,33 +32,59 @@ set -euo pipefail
 # по NA_REF И проверку подписей NA_REQUIRE_SIG=1. Из файла — та же ловушка в общей папке
 # (`curl -o /tmp/install.sh && sudo bash /tmp/install.sh` рядом с чужим /tmp/scripts),
 # поэтому соседние модули доверенные, только если их владелец — root или тот, кто зовёт
-# (SUDO_UID), запись группе/остальным закрыта и все модули на месте. Иначе — скачиваем.
+# (SUDO_UID), право записи есть только у доверенных пользователей и все модули на месте.
 NA_SELF="${BASH_SOURCE[0]:-}"
 NA_MODULES="lib/common.sh optimize.sh protect.sh diagnose.sh na-report.sh rollback.sh"
 SCRIPTS=""
-_na_trusted() {   # _na_trusted <путь> — владелец root/вызывающий, без записи для группы/остальных
-    local l mode uid
+_na_trusted() {
+    local l mode uid gid owner group members
     l="$(ls -ldn "$1" 2>/dev/null)" || return 1
-    mode="${l%% *}"; uid="$(awk '{print $3}' <<<"$l")"
-    [[ "${mode:5:1}" != w && "${mode:8:1}" != w ]] || return 1
-    [[ "$uid" == 0 || "$uid" == "$(id -u)" || ( -n "${SUDO_UID:-}" && "$uid" == "$SUDO_UID" ) ]]
+    read -r mode _ uid gid _ <<<"$l"
+    [[ "${mode:0:1}" != l && "${mode:8:1}" != w ]] || return 1
+    # «+» — есть ACL: бит группы тогда показывает маску, и запись может быть у кого угодно
+    [[ "$mode" != *+ || "${mode:5:1}" != w ]] || return 1
+    [[ "$uid" == 0 || "$uid" == "$(id -u)" || ( -n "${SUDO_UID:-}" && "$uid" == "$SUDO_UID" ) ]] || return 1
+    [[ "${mode:5:1}" == w && "$gid" != 0 ]] || return 0
+    # При umask 002 запись получает и личная группа владельца. Старый запрет
+    # отправлял такой клон в сеть; одноимённая общая группа всё ещё опасна.
+    owner="$(getent passwd "$uid")" || return 1
+    owner="${owner%%:*}"
+    IFS=: read -r group _ _ members < <(getent group "$gid") || return 1
+    [[ "$group" == "$owner" && ( -z "$members" || "$members" == "$owner" ) ]] || return 1
+    getent passwd | awk -F: -v gid="$gid" -v owner="$owner" '$4 == gid && $1 != owner { other=1 } END { exit other }'
+}
+# _na_dirs_safe <каталог> — никто посторонний не подменит scripts/ целиком: каталог, куда может писать кто угодно
+# (или чужая группа), без sticky-бита позволяет переименовать в нём чужую папку. /tmp со sticky — годится.
+_na_dirs_safe() {
+    local d="$1" mode
+    while :; do
+        mode="$(ls -ldn "$d" 2>/dev/null)" || return 1; mode="${mode%% *}"
+        if [[ "${mode:9:1}" != [tT] ]]; then
+            [[ "${mode:8:1}" != w ]] || return 1
+            [[ "${mode:5:1}" != w ]] || _na_trusted "$d" || return 1
+        fi
+        [[ "$d" != / ]] || return 0
+        d="$(dirname "$d")"
+    done
 }
 if [[ -n "$NA_SELF" && -f "$NA_SELF" ]]; then
-    _cand="$(cd "$(dirname "$NA_SELF")" && pwd)/scripts"
+    _cand="$(cd "$(dirname "$NA_SELF")" && pwd -P)/scripts"
     _ok=1
-    { _na_trusted "$_cand" && _na_trusted "$_cand/lib"; } || _ok=0
+    { _na_dirs_safe "$(dirname "$_cand")" && _na_trusted "$_cand" && _na_trusted "$_cand/lib"; } || _ok=0
     for _m in $NA_MODULES; do { [[ -f "$_cand/$_m" ]] && _na_trusted "$_cand/$_m"; } || _ok=0; done
     if [[ "$_ok" == 1 ]]; then
         SCRIPTS="$_cand"
     elif [[ -d "$_cand" ]]; then
-        echo "[!] $_cand не доверенный (чужой владелец, запись для группы/остальных или не все модули) — модули скачаю по NA_REF"
+        echo "[!] $_cand не доверенный (чужой владелец, запись для группы/остальных — в том числе в каталоге выше — или не все модули): модули скачаю по NA_REF" >&2
     fi
     unset _cand _ok _m
 fi
-# NA_REF — ветка/тег для curl|bash-режима (по умолчанию main). Для прода пиньте тег.
-NA_REF="${NA_REF:-main}"
+# sudo-rs может сбросить NA_REF. Иначе bootstrap с тега загружал модули
+# с main, особенно опасно, когда одновременно терялась настройка проверки подписи.
+NA_RELEASE="4.4"
+NA_REF="${NA_REF:-v$NA_RELEASE}"
 # NA_REF уходит в URL модулей — запрещаем path-traversal/инъекцию (увод на чужой репо).
-[[ "$NA_REF" =~ ^[A-Za-z0-9._/-]+$ && "$NA_REF" != *..* ]] || { echo "[x] NA_REF '$NA_REF' невалиден"; exit 1; }
+[[ "$NA_REF" =~ ^[A-Za-z0-9._/-]+$ && "$NA_REF" != *..* ]] || { echo "[x] NA_REF '$NA_REF' невалиден" >&2; exit 1; }
 REPO_URL="${NA_REPO_URL:-https://raw.githubusercontent.com/jestivald/node-accelerator/$NA_REF}"
 
 # Справка. В curl|bash-режиме $0 = "bash" (файла нет) — `sed по $0` там просто падал
@@ -100,13 +126,28 @@ NA_SIG_FINGERPRINT="${NA_SIG_FINGERPRINT:-}"
 # по умолчанию curl такой даунгрейд-редирект молча выполняет.
 CURL_PROTO=(--proto '=https' --proto-redir '=https')
 verify_sig() {  # verify_sig <файл> [url-без-расширения] — без url: подпись лежит рядом с файлом
-    local file="$1" url="${2:-}"
+    local file="$1" url="${2:-}" comment
+    local tag_re='^v[0-9]+\.[0-9]+(\.[0-9]+)?$'
     if [[ -n "$NA_MINISIGN_PUBKEY" ]] && command -v minisign >/dev/null 2>&1; then
         if [[ -n "$url" ]]; then
             curl -fsSL "${CURL_PROTO[@]}" "$url.minisig" -o "$file.minisig" 2>/dev/null || { echo "[x] нет .minisig для $(basename "$file")"; return 1; }
         fi
         [[ -f "$file.minisig" ]] || { echo "[x] нет .minisig для $(basename "$file")"; return 1; }
-        minisign -V -P "$NA_MINISIGN_PUBKEY" -m "$file" >/dev/null 2>&1
+        # Валидную подпись можно перенести вместе с чужим или старым модулем.
+        # Проверяем подписанный комментарий. Подписи до v4.4 доказывают только имя файла — под тегом
+        # v4.4 и новее им не место: иначе за новый релиз сошёл бы целый старый комплект.
+        comment="$(minisign -V -Q -P "$NA_MINISIGN_PUBKEY" -m "$file" 2>/dev/null)" || return 1
+        if [[ "$comment" =~ ^node-accelerator[[:blank:]](v[0-9]+\.[0-9]+(\.[0-9]+)?)[[:blank:]](scripts/[^[:space:]]+)$ ]]; then
+            [[ "${BASH_REMATCH[3]}" == "scripts/${file#"$SCRIPTS"/}" ]] || return 1
+            local signed_tag="${BASH_REMATCH[1]}"
+            [[ ! "$NA_REF" =~ $tag_re || "$signed_tag" == "$NA_REF" ]]
+        elif [[ "$comment" =~ ^timestamp:[0-9]+[[:blank:]]+file:([^[:space:]]+)([[:blank:]]|$) ]]; then
+            [[ "${BASH_REMATCH[1]}" == "${file##*/}" ]] || return 1
+            [[ "$NA_REF" =~ ^v([0-9]+)\.([0-9]+) ]] || return 0
+            (( 10#${BASH_REMATCH[1]} < 4 || ( 10#${BASH_REMATCH[1]} == 4 && 10#${BASH_REMATCH[2]} < 4 ) ))
+        else
+            return 1
+        fi
     elif [[ -n "$NA_SIG_FINGERPRINT" ]] && command -v gpg >/dev/null 2>&1; then
         if [[ -n "$url" ]]; then
             curl -fsSL "${CURL_PROTO[@]}" "$url.asc" -o "$file.asc" 2>/dev/null || { echo "[x] нет .asc для $(basename "$file")"; return 1; }
@@ -126,7 +167,12 @@ verify_sig() {  # verify_sig <файл> [url-без-расширения] — б
         st="$(gpg --status-fd=1 --verify "$file.asc" "$file" 2>/dev/null)" || rc=$?
         [[ "$rc" -eq 0 ]] || return 1
         grep -Eq '^\[GNUPG:\] (REVKEYSIG|EXPKEYSIG|EXPSIG|BADSIG|ERRSIG)( |$)' <<<"$st" && return 1
-        grep -Eq "^\[GNUPG:\] VALIDSIG ${NA_SIG_FINGERPRINT// /}( |\$)" <<<"$st"
+        # Подключ подписывает релиз, а оператор закрепляет первичный ключ.
+        # Сравниваем целые поля VALIDSIG, включая необязательный отпечаток в хвосте.
+        awk -v fpr="${NA_SIG_FINGERPRINT// /}" '
+            $1 == "[GNUPG:]" && $2 == "VALIDSIG" && ($3 == fpr || (NF == 12 && $12 == fpr)) { valid=1 }
+            END { exit !valid }
+        ' <<<"$st"
     else
         echo "[x] NA_REQUIRE_SIG=1, но нет minisign+NA_MINISIGN_PUBKEY или gpg+NA_SIG_FINGERPRINT"; return 1
     fi
@@ -137,13 +183,13 @@ if [[ -z "$SCRIPTS" || ! -d "$SCRIPTS" ]]; then
     NA_TMPD="$(mktemp -d)"
     trap 'rm -rf "$NA_TMPD"' EXIT
     SCRIPTS="$NA_TMPD/scripts"; mkdir -p "$SCRIPTS/lib"
-    echo "[*] Скачиваю модули из $REPO_URL ..."
+    echo "[*] Скачиваю модули из $REPO_URL ..." >&2
     for f in $NA_MODULES; do
-        curl -fsSL "${CURL_PROTO[@]}" "$REPO_URL/scripts/$f" -o "$SCRIPTS/$f" || { echo "[x] Не скачал $f"; exit 1; }
+        curl -fsSL "${CURL_PROTO[@]}" "$REPO_URL/scripts/$f" -o "$SCRIPTS/$f" || { echo "[x] Не скачал $f" >&2; exit 1; }
         if [[ "$NA_REQUIRE_SIG" == "1" ]]; then
-            verify_sig "$SCRIPTS/$f" "$REPO_URL/scripts/$f" \
-                && echo "[+] подпись $f валидна" \
-                || { echo "[x] подпись $f НЕ прошла — отказ (NA_REQUIRE_SIG=1)"; exit 1; }
+            verify_sig "$SCRIPTS/$f" "$REPO_URL/scripts/$f" >&2 \
+                && echo "[+] подпись $f валидна" >&2 \
+                || { echo "[x] подпись $f НЕ прошла — отказ (NA_REQUIRE_SIG=1)" >&2; exit 1; }
         fi
     done
 fi
@@ -151,16 +197,21 @@ fi
 # Локальные модули под NA_REQUIRE_SIG=1 проверяются так же, как скачанные (подписи в дереве).
 if [[ -z "${NA_TMPD:-}" && "$NA_REQUIRE_SIG" == "1" ]]; then
     for f in $NA_MODULES; do
-        verify_sig "$SCRIPTS/$f" \
-            && echo "[+] подпись $f валидна (локальный модуль)" \
-            || { echo "[x] подпись локального $f НЕ прошла — отказ (NA_REQUIRE_SIG=1)"; exit 1; }
+        verify_sig "$SCRIPTS/$f" >&2 \
+            && echo "[+] подпись $f валидна (локальный модуль)" >&2 \
+            || { echo "[x] подпись локального $f НЕ прошла — отказ (NA_REQUIRE_SIG=1)" >&2; exit 1; }
     done
 fi
 
 # shellcheck source=scripts/lib/common.sh
 . "$SCRIPTS/lib/common.sh"
-require_root
-detect_os
+# Bootstrap тоже запускает диагностику без root: права проверяют только команды
+# с изменениями. Сами diagnose и report умеют читать данные с доступными правами.
+case "${1:-}" in
+    diagnose|diag|report) ;;
+    "") detect_os ;;
+    *) require_root; detect_os ;;
+esac
 
 # ─── Персист CLI (na-diagnose / na-report) ───────────────────────────────────
 # curl|bash гоняет модули из временной папки → после установки на ноде НЕ остаётся
@@ -326,7 +377,8 @@ menu_style() {
         M_OK=$'\033[32m' M_WARN=$'\033[33m' M_FAIL=$'\033[31m'
     fi
     # ширина — с терминала меню: `tput cols` внутри $(…) смотрит на пайп и отдаёт 80
-    cols="$(stty size <&"${M_IN:-0}" 2>/dev/null || true)"
+    # TTOU — см. na_clear: stty из uutils под sudo-rs вставал навсегда (Ubuntu 26.04)
+    cols="$(trap '' TTOU; stty size <&"${M_IN:-0}" 2>/dev/null || true)"
     cols="${cols##* }"
     [[ "$cols" =~ ^[0-9]+$ && "$cols" -gt 0 ]] || cols="$(tput cols 2>/dev/null || true)"
     [[ "$cols" =~ ^[0-9]+$ && "$cols" -gt 0 ]] || cols=80
@@ -446,20 +498,9 @@ _m_wrap() {
     M_WRAP+=("$line")
     return 0
 }
-# _m_safety_pid <pid-файл> — фолбэк-таймер сейфти (нет systemd-run) ещё жив. Мало kill -0:
-# файл в /var/lib переживает ребут, и его номер достаётся постороннему процессу — шапка
-# врала бы «взведён». Сверяем, что это всё ещё процесс сейфти.
-_m_safety_pid() {
-    local p
-    [[ -f "$1" && ! -L "$1" ]] || return 1
-    p="$(cat "$1" 2>/dev/null || true)"
-    [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null || return 1
-    [[ "$(ps -o args= -p "$p" 2>/dev/null || true)" == *na-fw-safety-revert* ]]
-}
-
 # menu_status — строки «ГЛИФ|метка|текст» в M_ST
 menu_status() {
-    local host os virt tail kern cc qd g t f ver cs=1
+    local host os virt tail kern cc qd g t f ver cs="" safety_pid
     M_ST=()
     host="$(hostname 2>/dev/null || uname -n 2>/dev/null || true)"
     os="${NAME:-${OS_ID:-linux}}"
@@ -520,27 +561,31 @@ menu_status() {
             g=FAIL; t+=" · na_filter НЕ загружена — защиты нет"
         fi
         if [[ "$(_m_kv crowdsec "$f")" == 1 ]]; then
-            if systemctl is-active --quiet crowdsec 2>/dev/null; then
+            # CrowdSec выдаёт решения, но без bouncer они не доходят до файрвола.
+            # Две проверки нужны, чтобы зелёная строка не скрыла отсутствие блокировок.
+            if ! systemctl is-active --quiet crowdsec 2>/dev/null; then
+                cs="CrowdSec не запущен: systemctl status crowdsec"
+            elif ! systemctl is-active --quiet crowdsec-firewall-bouncer 2>/dev/null; then
+                cs="bouncer CrowdSec не запущен — решения не применяются"
+            else
                 ver="$(_m_clip "$(_m_kv crowdsec_scope "$f")" 6)"
                 t+=" · CrowdSec${ver:+ ($ver)}"
-            else
-                cs=0
             fi
         fi
         M_ST+=("$g|Защита|$t")
         if [[ "$g" == FAIL && "$STATE_DIR/safety-fired.last" -nt "$f" ]]; then
             M_ST+=("||сработал сейфти-таймер: доступ не подтвердили — пункт 2")
         fi
-        if (( ! cs )); then M_ST+=("WARN||CrowdSec не запущен: systemctl status crowdsec"); fi
+        if [[ -n "$cs" ]]; then M_ST+=("WARN||$cs"); fi
         # «снимется сама» — только про загруженную таблицу: при ✘ «НЕ загружена» снимать нечего
         if [[ "$g" == FAIL ]]; then
             :
         elif systemctl is-active --quiet na-fw-safety.timer 2>/dev/null; then
             M_ST+=("WARN||сейфти-таймер взведён — na_filter снимется сама")
-            M_ST+=("||подтвердить доступ: systemctl stop na-fw-safety.timer")
-        elif _m_safety_pid "$STATE_DIR/na-fw-safety.pid"; then
+            M_ST+=("||подтвердить доступ: $(na_confirm_cmd)")
+        elif safety_pid="$(na_safety_pid "$STATE_DIR/na-fw-safety.pid")"; then
             M_ST+=("WARN||сейфти-таймер взведён — na_filter снимется сама")
-            M_ST+=("||подтвердить доступ: kill \$(cat $STATE_DIR/na-fw-safety.pid)")
+            M_ST+=("||подтвердить доступ: kill $safety_pid")
         fi
     else
         M_ST+=("NONE|Защита|не установлена — пункт 2")
@@ -724,15 +769,28 @@ H
 }
 
 show_menu() {
+    local first=1
     if ! menu_open_input; then
         err "Меню нужен терминал: stdin не терминал, а $NA_TTY не открывается. Команды без меню:"
         usage >&2
         exit 2
     fi
+    # не root: шапка читала бы nft без прав и писала «na_filter НЕ загружена» на здоровой ноде
+    [[ ! -t "$M_IN" ]] || require_root
     trap menu_on_int INT
     while :; do
         menu_render
-        menu_ask " Выбор › " || exit 0
+        if ! menu_ask " Выбор › "; then
+            # Первый EOF без терминала означает запуск без ввода (cron/CI).
+            # После ответа EOF оставляем штатным выходом, в том числе из потока.
+            if (( first )) && [[ ! -t "$M_IN" ]]; then
+                err "Меню нужен ввод. Команды без меню:"
+                usage >&2
+                exit 2
+            fi
+            exit 0
+        fi
+        if (( first )); then require_root; first=0; fi
         case "$REPLY" in
             1) menu_exec "⚡ Оптимизатор" run_optimize ;;
             2) menu_exec "🛡  Защита" run_protect ;;

@@ -64,6 +64,11 @@ STATE="$T/state"
 # ── Стабы ───────────────────────────────────────────────────────────────────────
 cat > "$T/bin/systemctl" <<'ST'
 #!/bin/sh
+echo "$*" >> "$REC/systemctl.argv"
+case "$*" in
+  "cat logrotate.service")        [ "${NA_TEST_NO_LR_UNIT:-0}" = 1 ] && exit 1 ;;
+  "is-enabled logrotate.service") [ "${NA_TEST_LR_MASKED:-0}" = 1 ] && { echo masked; exit 1; }; echo static ;;
+esac
 exit 0
 ST
 # Эмуляция «logrotate -d <conf>»: дедуп по РАСКРЫТЫМ файлам, как у настоящего.
@@ -121,8 +126,34 @@ expect "станса создана" test -f "$STANZA"
 expect "глоб nginx в стансе КАК ЗАДАН (не раскрыт по живым файлам)" grep -qF "$T/var/log/nginx/*.log" "$STANZA"
 expect "глоб remnanode в стансе" grep -qF "$T/var/log/remnanode/*.log" "$STANZA"
 expect_not "явных раскрытых путей в стансе нет" grep -qF "access.log" "$STANZA"
-expect "сервис-юнит записан" test -f "$T/systemd/na-logrotate.service"
 expect "таймер-юнит записан" test -f "$T/systemd/na-logrotate.timer"
+# v4.4: свой сервис с тем же logrotate.conf дрался с системным за замок state-файла
+expect "таймер запускает СИСТЕМНЫЙ logrotate.service" grep -qx 'Unit=logrotate.service' "$T/systemd/na-logrotate.timer"
+expect_not "второго исполнителя (na-logrotate.service) нет" test -e "$T/systemd/na-logrotate.service"
+expect "таймер перезапускается (иначе остался бы прежний Unit=)" grep -qx 'restart na-logrotate.timer' "$REC/systemctl.argv"
+
+echo "== апгрейд с ≤4.3 и системы без logrotate.service =="
+printf '[Service]\nExecStart=/usr/sbin/logrotate /etc/logrotate.conf\n' > "$T/systemd/na-logrotate.service"
+expect "секция отработала (rc=0)" run_section
+expect_not "старый na-logrotate.service снят" test -e "$T/systemd/na-logrotate.service"
+export NA_TEST_NO_LR_UNIT=1
+expect "нет системного юнита: rc=0" run_section
+expect "…свой сервис записан" grep -q 'ExecStart=/usr/sbin/logrotate' "$T/systemd/na-logrotate.service"
+expect "…и таймер ведёт на него" grep -qx 'Unit=na-logrotate.service' "$T/systemd/na-logrotate.timer"
+unset NA_TEST_NO_LR_UNIT; export NA_TEST_LR_MASKED=1
+expect "системный юнит замаскирован: rc=0" run_section
+expect "…тоже свой сервис" grep -qx 'Unit=na-logrotate.service' "$T/systemd/na-logrotate.timer"
+unset NA_TEST_LR_MASKED
+
+echo "== логи вне /var: системному сервису каталоги закрыты (ProtectSystem=full) =="
+RWF="$T/systemd/logrotate.service.d/50-na-node-logs.conf"
+expect_not "логи в /var — drop-in не нужен" test -e "$RWF"
+KEEP="$MASKS"; MASKS="$MASKS /usr/local/x-ui/*.log /usr/local/x-ui/access/*.log /etc/xray/logs/*.log"
+expect "секция отработала (rc=0)" run_section
+expect "каталоги своих масок открыты на запись, каждый один раз" test "$(grep '^ReadWritePaths' "$RWF" 2>/dev/null | paste -sd' ' -)" = "ReadWritePaths=-/usr/local/x-ui ReadWritePaths=-/usr/local/x-ui/access ReadWritePaths=-/etc/xray/logs"
+expect "…в секции [Service]" grep -qx '\[Service\]' "$RWF"
+MASKS="$KEEP"; expect "маски снова в /var (rc=0)" run_section
+expect_not "…и drop-in убран" test -e "$RWF"
 
 # ── Кейс 2: ре-ран на настроенной ноде (issue #24) ──────────────────────────────
 echo "== ре-ран (станса уже существует — #24) =="
@@ -147,6 +178,11 @@ expect "владелец уступленной маски назван (nginx-l
 expect "у владельца daily БЕЗ maxsize — warn об этом" grep -q "daily БЕЗ maxsize/size" "$T/out.log"
 expect "состояние уступки записано (logrotate.ceded)" test -s "$STATE/logrotate.ceded"
 expect "в ceded: маска → владелец → none" grep -qE "^$T/var/log/nginx/\*\.log	$LRD/nginx-legacy	none$" "$STATE/logrotate.ceded"
+# чужая станса держит только access.log — error.log под отданной маской не ротирует никто
+printf '%s\n' "$T/var/log/nginx/access.log" '{ daily }' > "$LRD/nginx-legacy"; rm -f "$STANZA"
+expect "секция отработала (rc=0)" run_section
+expect "непокрытый файл отданной маски назван" grep -q "не ротирует никто: $T/var/log/nginx/error.log" "$T/out.log"
+printf '%s\n' "$T/var/log/nginx/*" '{ daily }' > "$LRD/nginx-legacy"; rm -f "$STANZA"; run_section
 expect "в owned: оставшаяся маска remnanode" grep -qF "$T/var/log/remnanode/*.log" "$STATE/logrotate.owned"
 expect_not "в owned НЕТ уступленной маски nginx" grep -qF "$T/var/log/nginx" "$STATE/logrotate.owned"
 
@@ -190,6 +226,9 @@ echo "== ENABLE_LOGROTATE=0 снимает состояние =="
 : > "$REC/logrotate.argv"
 ENABLE_LOGROTATE=0 NA_LOG_PATHS="$MASKS" "$WBASH" "$T/wrap.sh" > "$T/out.log" 2>&1 || true
 expect_not "ceded снят при ENABLE_LOGROTATE=0" test -e "$STATE/logrotate.ceded"
+expect_not "…таймер прошлого прогона снят, а не крутит логи дальше" test -e "$T/systemd/na-logrotate.timer"
+expect_not "…и наша станса" test -e "$STANZA"
+expect "…таймер остановлен" grep -qx 'disable --now na-logrotate.timer' "$REC/systemctl.argv"
 
 if [ "$fail" -ne 0 ]; then echo "LOGROTATE-UNIT: FAIL"; exit 1; fi
 echo "LOGROTATE-UNIT: OK (ре-ран жив, конфликты решает вердикт logrotate, глобы не раскрываются, чужие дубликаты не наши, уступка видна: владелец/кап/состояние)"

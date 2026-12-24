@@ -28,6 +28,8 @@
 #   PORTSCAN_LOG_RATE=60               строк [na portscan] в МИНУТУ в журнал (0 = не
 #   PORTSCAN_LOG_BURST=30              логировать вовсе; на бан не влияет — он по meter'ам)
 #   ENABLE_PORTSCAN_BAN=1  ENABLE_CROWDSEC=1  ENABLE_SYNPROXY=0
+#   NA_LOCAL_RULES=keep|drop             правила, вписанные руками в na_filter.nft: перенести в na_filter.d
+#                                        и продолжить | стереть. Не задан — прогон остановится (код 4)
 #   CROWDSEC_STRICT=1                  ставить CrowdSec ТОЛЬКО из пиннингованного APT-репо;
 #                                      не поднялся — пропустить (0 = разрешить curl|bash)
 #   UDP_BULK_PORTS=""                  порты объёмного UDP-туннеля (Hysteria2/TUIC): свой,
@@ -50,16 +52,18 @@ detect_os
 # Один прогон protect за раз. Параллельные запуски (оркестратор из панели + руками)
 # не рвут nft-транзакцию, но перекрываются сейфти-таймером: таймер прогона A удалит
 # таблицу, которую прогон B уже применил и подтвердил. NA_NO_LOCK=1 — отключить.
-if [[ "${NA_NO_LOCK:-0}" != "1" ]] && command -v flock >/dev/null 2>&1 && mkdir -p "$STATE_DIR" 2>/dev/null; then
+if [[ "${NA_NO_LOCK:-0}" != "1" && "${DRY_RUN:-0}" != "1" ]] && command -v flock >/dev/null 2>&1 && mkdir -p "$STATE_DIR" 2>/dev/null; then
     exec 9>"$STATE_DIR/protect.lock"
     flock -n 9 || { err "уже идёт другой прогон protect.sh (лок $STATE_DIR/protect.lock) — не мешаю"; exit 1; }
 fi
 
-BACKUP="$(backup_dir)"
+# DRY_RUN ничего не оставляет на системе: ни каталога бэкапа, ни пакетов, ни модулей ядра
+if [[ "${DRY_RUN:-0}" == "1" ]]; then BACKUP=/nonexistent; else BACKUP="$(backup_dir)"; mkdir -p "$CONF_DIR"; fi
 
 # SSH_PORT задан оператором (ENV сейчас) — запоминаем ДО подхвата conf: после него ключ
 # «задан» всегда, и отличить намерение оператора от сохранённого автодетекта уже нельзя.
 NA_SSH_PORT_ENV="${SSH_PORT:-}"
+NA_NPWL_ENV="${NODE_PORT_WHITELIST_ONLY:-}"
 
 # Подхватываем сохранённый конфиг ноды (если есть): ре-ран без ENV не сбрасывает
 # поднятые под эту ноду ручки на дефолты. ENV по-прежнему всё переопределяет. Пустой ENV
@@ -101,11 +105,12 @@ WHITELIST="${WHITELIST:-}"
 SYN_RATE="${SYN_RATE:-200}";  SYN_BURST="${SYN_BURST:-400}"
 UDP_RATE="${UDP_RATE:-200}";  UDP_BURST="${UDP_BURST:-400}"
 # Порты, по которым идёт объёмный туннельный UDP (Hysteria2/TUIC), а не запросы к сервису.
-# Общий UDP_RATE=200 пакетов/с на IP при ~1200 Б/пакет — это потолок около 2 Мбит/с: живая
-# HY2-сессия упирается в него сразу, лишнее уходит в drop, клиент ретранслитит и видит
-# огромную задержку либо N/A на хосте. Перечисленные здесь порты получают свой, намного
-# более высокий per-IP потолок — настоящий флуд он всё ещё срезает. Пусто по умолчанию:
-# ослабление лимита должно быть осознанным. Порт должен присутствовать и в UDP_PORTS.
+# UDP-лимит видит только НОВЫЕ потоки: после первого ответа сервиса поток established и проходит
+# правилом выше. Но до ответа клиент успевает отправить пачку (0-RTT, port hopping — каждый
+# прыжок порта это новый поток), и за CGNAT таких клиентов много: 200 пакетов/с на адрес режут
+# их рукопожатия, клиент ретранслитит и видит огромную задержку либо N/A. Перечисленные здесь
+# порты получают свой, намного более высокий per-IP потолок. Пусто по умолчанию: ослабление
+# лимита должно быть осознанным. Порт должен присутствовать и в UDP_PORTS.
 UDP_BULK_PORTS="${UDP_BULK_PORTS:-}"
 UDP_BULK_RATE="${UDP_BULK_RATE:-50000}"; UDP_BULK_BURST="${UDP_BULK_BURST:-100000}"
 # CONN_LIMIT — потолок ОДНОВРЕМЕННЫХ конн. с одного IP. За CGNAT (мобильные операторы,
@@ -161,6 +166,21 @@ SUSPECT_TIME="${SUSPECT_TIME:-30m}"        # окно наблюдения за 
 # whitelist-only, если оператор задал WHITELIST (значит, знает свой доверенный набор);
 # если WHITELIST пуст — оставляем мягкий лимит, чтобы не отрезать неизвестную панель.
 NODE_PORT_WHITELIST_ONLY="${NODE_PORT_WHITELIST_ONLY:-auto}"
+# До v4.4 в conf сохранялось уже ВЫЧИСЛЕННОЕ 0/1, и на ре-ране оно выглядело выбором оператора:
+# нода, поставленная без WHITELIST, держала контрол-порт открытым миру и после того, как
+# WHITELIST задали, а поставленная с ним переставала подхватывать адрес панели. Значение без
+# метки explicit, которое и так дало бы auto при тогдашнем WHITELIST, — это прежнее auto.
+if [[ -n "$NA_NPWL_ENV" ]]; then
+    [[ "$NA_NPWL_ENV" == auto ]] || NA_EXPLICIT_KEYS+=" NODE_PORT_WHITELIST_ONLY"
+elif conf_is_explicit "$CONF_DIR/protect.conf" NODE_PORT_WHITELIST_ONLY; then
+    NA_EXPLICIT_KEYS+=" NODE_PORT_WHITELIST_ONLY"
+elif [[ "$NODE_PORT_WHITELIST_ONLY" =~ ^[01]$ ]]; then
+    _wl_conf="$(sed -nE 's/^: "\$\{WHITELIST:?=([^}]*)\}".*/\1/p' "$CONF_DIR/protect.conf" 2>/dev/null | tail -1)"
+    _was=1; [[ -z "$_wl_conf" || "$_wl_conf" == none ]] && _was=0
+    if [[ "$NODE_PORT_WHITELIST_ONLY" == "$_was" ]]; then NODE_PORT_WHITELIST_ONLY=auto
+    else NA_EXPLICIT_KEYS+=" NODE_PORT_WHITELIST_ONLY"; fi
+    unset _wl_conf _was
+fi
 # Анти-самоотстрел панели: при whitelist-only текущие established-пиры node-порта
 # (= панель, даже если её IP забыли в WHITELIST) пускаются отдельным сетом
 # na_nodeport_wl_* (ТОЛЬКО этот порт, не общий whitelist) и персистятся. 'auto' =
@@ -261,12 +281,23 @@ fi
 # только после установки CrowdSec. Пробелы именно заменяются на запятые, а не вырезаются:
 # «443 80» иначе склеилось бы в валидный порт 44380. Список из одних разделителей — ошибка,
 # а не «портов нет»: закрыть все порты сервиса — осознанное слово none.
+# Ведущие нули снимаем: `0443` nft читает как восьмеричное — открывался порт 291, а не 443.
 _norm_port_list() {
-    local v="${1//[[:space:]]/,}"
-    while [[ "$v" == *,,* ]]; do v="${v//,,/,}"; done
-    v="${v#,}"; v="${v%,}"
-    printf '%s' "$v"
+    local v="${1//[[:space:]]/,}" x out=""
+    for x in ${v//,/ }; do
+        [[ "$x" =~ ^[0-9]{1,9}$ ]] && x=$(( 10#$x ))
+        [[ ",$out," == *",$x,"* ]] && continue   # «443,443» nft до 1.0.6 отвергал вместе со всем файлом
+        out+="${out:+,}$x"
+    done
+    printf '%s' "$out"
 }
+# WHITELIST из оркестратора бывает многострочным (YAML «|»): пробелы и переводы строк — те же
+# разделители. Перевод строки в значении save_conf записать не может — список выпадал из conf.
+for _k in WHITELIST NODE_PORT_PEERS; do
+    _v="${!_k:-}"; _v="${_v//[[:space:]]/,}"
+    while [[ "$_v" == *,,* ]]; do _v="${_v//,,/,}"; done
+    _v="${_v#,}"; printf -v "$_k" '%s' "${_v%,}"
+done
 for _k in SSH_PORT TCP_PORTS UDP_PORTS NODE_PORT UDP_BULK_PORTS; do
     _v="$(_norm_port_list "${!_k:-}")"
     if [[ -n "${!_k:-}" && -z "$_v" ]]; then
@@ -308,21 +339,29 @@ validate_port_list "$NODE_PORT_LAST" NODE_PORT_LAST 2>/dev/null || NODE_PORT_LAS
 # Числовые/duration параметры тоже валидируем: они разворачиваются в nft-ruleset и
 # (SAFETY_DELAY) в sh-таймер. Тулкит параметризуется неинтерактивно из панели/оркестратора,
 # поэтому непровалидированный ENV здесь — не «root сам себе», а реальный вектор.
-_is_uint()     { [[ "$1" =~ ^[0-9]+$ ]]; }
-_is_duration() { [[ "$1" =~ ^[0-9]+(s|m|h|d)?$ ]]; }
+_is_uint()     { [[ "$1" =~ ^[0-9]{1,9}$ ]]; }
+_is_duration() { [[ "$1" =~ ^[0-9]{1,9}(s|m|h|d)?$ ]]; }
 # systemd-time (OnUnitActiveSec): один числовой терм с опц. словом-единицей. Уходит
 # в .timer-юнит → валидируем, чтобы непровалидированный ENV не дописал директив.
-_is_systime()  { [[ "$1" =~ ^[0-9]+(s|sec|m|min|h|hr|d|day)?$ ]]; }
+_is_systime()  { [[ "$1" =~ ^[0-9]{1,9}(s|sec|m|min|h|hr|d|day)?$ ]]; }
+# Ведущие нули снимаем и здесь: `SSH_RATE=08` — «целое число», но $(( )) читает его восьмеричным и падает,
+# а Bash при этом бросает весь блок файрвола и идёт дальше мимо set -e: прогон писал «Готово» с кодом 0,
+# не применив ни одного правила, и сохранял то же значение для следующих.
+_no_zeros() { local n="${1%%[a-z]*}"; printf '%s%s' "$((10#$n))" "${1#"$n"}"; }
 for _k in SYN_RATE SYN_BURST UDP_RATE UDP_BURST UDP_BULK_RATE UDP_BULK_BURST CONN_LIMIT ICMP_RATE ICMP_BURST \
           SSH_RATE SSH_BURST PORTSCAN_RATE PORTSCAN_BURST PORTSCAN_LOG_RATE PORTSCAN_LOG_BURST SAFETY_DELAY \
           NA_CTG_PHANTOM_MIN NA_CTG_LIVE_FLOOR NA_CTG_COARSE_MULT; do
-    _is_uint "${!_k}" || { err "$_k='${!_k}' — ожидается целое число"; exit 1; }
+    _is_uint "${!_k}" || { err "$_k='${!_k}' — ожидается целое число (до 9 цифр)"; exit 1; }
+    printf -v "$_k" '%s' "$(_no_zeros "${!_k}")"
 done
 for _k in SSH_BAN_TIME PORTSCAN_BAN_TIME SUSPECT_TIME NA_CTG_BANTIME; do
     _is_duration "${!_k}" || { err "$_k='${!_k}' — ожидается число с опц. суффиксом s|m|h|d"; exit 1; }
+    printf -v "$_k" '%s' "$(_no_zeros "${!_k}")"
 done
 for _k in BLOCKLIST_REFRESH FLEET_SYNC_INTERVAL NA_CTG_INTERVAL; do
-    _is_systime "${!_k}" || { err "$_k='${!_k}' — ожидается systemd-интервал (напр. 12h, 5min)"; exit 1; }
+    # ноль — таймер без паузы: хелпер запускался бы без остановки
+    _is_systime "${!_k}" && (( 10#${!_k%%[a-z]*} > 0 )) || { err "$_k='${!_k}' — ожидается systemd-интервал больше нуля (напр. 12h, 5min)"; exit 1; }
+    printf -v "$_k" '%s' "$(_no_zeros "${!_k}")"
 done
 # enum-флаги 0/1 (+auto где уместно)
 for _k in ENABLE_PORTSCAN_BAN ENABLE_CROWDSEC ENABLE_SYNPROXY ENABLE_BANONCE \
@@ -337,18 +376,22 @@ done
 # Сейфти короче 30с снёс бы правила раньше, чем оператор успеет проверить вход (0 — сразу,
 # наперегонки с nft -f и включением автозагрузки).
 (( SAFETY_DELAY >= 30 )) || { err "SAFETY_DELAY=$SAFETY_DELAY — минимум 30 секунд"; exit 1; }
+# в адресе источника бывают логин с паролем и подпись — на экран и в журнал оркестратора им не надо
+_redact_url() { printf '%s' "$1" | sed -E 's|[?#].*$|?***|; s|^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@|\1***@|'; }
 if [[ -n "$REMNAWAVE_URL" && ! "$REMNAWAVE_URL" =~ ^https?://[A-Za-z0-9._~:/?#=%@-]+$ ]]; then
-    err "REMNAWAVE_URL='$REMNAWAVE_URL' — ожидается http(s)://… без спецсимволов"; exit 1
+    err "REMNAWAVE_URL='$(_redact_url "$REMNAWAVE_URL")' — ожидается http(s)://… без спецсимволов"; exit 1
 fi
-if [[ -n "$REMNAWAVE_NODES_URL" && ! "$REMNAWAVE_NODES_URL" =~ ^https?://[A-Za-z0-9._~:/?#=%@-]+$ ]]; then
-    err "REMNAWAVE_NODES_URL='$REMNAWAVE_NODES_URL' — ожидается http(s)://… без спецсимволов"; exit 1
+# `&`, `+` и `,` нужны подписанным ссылкам (?expires=…&signature=…); в fleet.env значение пишется
+# через %q, а в curl уходит файлом конфигурации — оболочка их не увидит
+if [[ -n "$REMNAWAVE_NODES_URL" && ! "$REMNAWAVE_NODES_URL" =~ ^https?://[A-Za-z0-9._~:/?#=%@\&+,-]+$ ]]; then
+    err "REMNAWAVE_NODES_URL='$(_redact_url "$REMNAWAVE_NODES_URL")' — ожидается http(s)://… без спецсимволов"; exit 1
 fi
 # http:// + секрет = токен уходит по проводу открытым текстом. Редирект-даунгрейд мы
 # блокируем (--proto-redir), а вот явно заданную cleartext-схему запретить нельзя
 # (бывают внутренние сети) — но молчать об этом нельзя тем более.
 if [[ -n "$CADDY_AUTH_API_TOKEN" || -n "$REMNAWAVE_TOKEN" ]]; then
     for _u in "$REMNAWAVE_URL" "$REMNAWAVE_NODES_URL"; do
-        [[ "$_u" == http://* ]] && warn "'$_u' по http:// — токен панели/Caddy уйдёт открытым текстом. Возьми https."
+        [[ "$_u" == http://* ]] && warn "'$(_redact_url "$_u")' по http:// — токен панели/Caddy уйдёт открытым текстом. Возьми https."
     done
     unset _u
 fi
@@ -383,10 +426,11 @@ SSH_NFT="${SSH_EFF//,/, }"
 # WHITELIST (знает доверенный набор). Пустой WHITELIST → мягкий лимит (не отрезаем панель).
 # NPWL_SRC помнит, откуда взялось решение: авто-вывод из WHITELIST vs явный intent
 # оператора — от этого зависит дефолт авто-допуска пиров (NODE_PORT_AUTOWL=auto).
-NPWL_SRC="explicit"
+# Вычисленное — в отдельной NPWL_EFF: в conf уходит то, что задал оператор (auto|0|1).
+NPWL_SRC="explicit"; NPWL_EFF="$NODE_PORT_WHITELIST_ONLY"
 if [[ "$NODE_PORT_WHITELIST_ONLY" == "auto" ]]; then
     NPWL_SRC="auto"
-    [[ -n "$WHITELIST" ]] && NODE_PORT_WHITELIST_ONLY=1 || NODE_PORT_WHITELIST_ONLY=0
+    [[ -n "$WHITELIST" ]] && NPWL_EFF=1 || NPWL_EFF=0
 fi
 
 # strict на машине с 3x-ui — почти наверняка отрежет панель и inbound'ы. Громко.
@@ -446,12 +490,14 @@ add_wl() {   # add_wl <csv> [auto]  — 'auto' = служебный источн
         if [[ "$x" == *:* ]]; then
             # строго hex+двоеточия (+опц. /prefix) — иначе значение уходит дословно в
             # nft-heredoc 'elements = { ... }' и может дописать произвольные правила
-            [[ "$x" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ ]] || { err "WHITELIST: '$x' не валидный IPv6/CIDR"; return 1; }
+            # + это настоящий адрес (ip6_ok): опечатка доезжала до whitelist CrowdSec раньше,
+            # чем nft -c отвергал прогон, и CrowdSec не поднимался после перезапуска
+            ip6_ok "$x" || { err "WHITELIST: '$x' не валидный IPv6/CIDR"; return 1; }
             [[ "$x" == */128 ]] && x="${x%/128}"
             if [[ ",${WL6//, /,}," == *",$x,"* ]]; then wl_warn_dup "$x" "$src"; continue; fi
             wl_warn_wide "$x" 128 64
             WL6+="${WL6:+, }$x"
-        elif [[ "$x" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]]; then
+        elif ip4_ok "$x"; then
             [[ "$x" == */32 ]] && x="${x%/32}"
             if [[ ",${WL4//, /,}," == *",$x,"* ]]; then wl_warn_dup "$x" "$src"; continue; fi
             wl_warn_wide "$x" 32 29
@@ -462,8 +508,8 @@ add_wl() {   # add_wl <csv> [auto]  — 'auto' = служебный источн
 add_wl "$WHITELIST" || exit 1
 ADMIN_IP="$(ssh_client_ip || true)"
 if [[ -n "$ADMIN_IP" ]]; then
-    add_wl "$ADMIN_IP" auto || true
-    info "Авто-whitelist твоего SSH-IP: $ADMIN_IP (защита от самоблокировки)"
+    if add_wl "$ADMIN_IP" auto; then info "Авто-whitelist твоего SSH-IP: $ADMIN_IP (защита от самоблокировки)"
+    else warn "твой SSH-IP «$ADMIN_IP» в whitelist не попал (link-local с зоной?) — проверь доступ из второго окна до снятия сейфти"; ADMIN_IP=""; fi
 elif [[ -t 0 && "$FW_MODE" != "skip" && "$DRY_RUN" != "1" ]]; then
     # Сессия есть (терминал), а SSH_CONNECTION не нашли ни у себя, ни у предков: screen/tmux,
     # su без -l, нестандартный sudo. Молчать нельзя — защиты от самоблокировки сейчас нет.
@@ -472,8 +518,14 @@ fi
 
 # ─── Зависимости ─────────────────────────────────────────────────────────────
 title "Зависимости"
-apt_install nftables curl ca-certificates iproute2 gnupg
-ok "ok"
+if [[ "$DRY_RUN" == "1" && "${CROWDSEC_PROBE:-0}" != "1" ]]; then
+    # «только сгенерировать и проверить» не должно ставить пакеты и чинить dpkg
+    command -v nft >/dev/null 2>&1 || { err "DRY_RUN: нет nft, проверить правила нечем (apt install nftables)"; exit 1; }
+    ok "DRY_RUN: пакеты не ставлю"
+else
+    apt_install nftables curl ca-certificates iproute2 gnupg
+    ok "ok"
+fi
 
 # ─── CrowdSec: пиннингованный APT-репозиторий (supply-chain) ─────────────────
 # Вместо curl|bash с install.crowdsec.net — их packagecloud-репо с проверкой ПОЛНОГО
@@ -496,8 +548,7 @@ setup_crowdsec_repo() {
     fb=bookworm; [[ "$os" == "ubuntu" ]] && fb=noble
     mkdir -p /etc/apt/keyrings
     tmpkey="$(mktemp)" || return 1
-    if ! curl -fsSL --connect-timeout 5 --max-time 20 \
-            https://packagecloud.io/crowdsec/crowdsec/gpgkey -o "$tmpkey"; then
+    if ! curl "${NA_CURL_RETRY[@]}" https://packagecloud.io/crowdsec/crowdsec/gpgkey -o "$tmpkey"; then
         warn "ключ CrowdSec (packagecloud) недоступен"; rm -f "$tmpkey"; return 1
     fi
     if ! import_pinned_key "$tmpkey" "$CROWDSEC_FP" "$keyring"; then
@@ -509,20 +560,21 @@ setup_crowdsec_repo() {
     # ЛЮБОГО постороннего битого источника на боксе (протухший сторонний репо — типовой
     # съёмный VPS), и пиннинг ложно самоотключился бы на живом packagecloud. Скоуп через
     # Dir::Etc даёт вердикт именно о нашем репо.
-    local -a UPDSC=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0)
+    # Error-Mode=any: обрыв сети `apt-get update` сам по себе ошибкой не считает (код 0)
+    local -a UPDSC=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any)
     for cand in "any any" "$os $codename" "$os $fb"; do
         path="${cand%% *}"; suite="${cand##* }"
         [[ ",$seen," == *",$path/$suite,"* ]] && continue
         seen+="${seen:+,}$path/$suite"
         echo "deb [signed-by=$keyring] https://packagecloud.io/crowdsec/crowdsec/$path $suite main" > "$list"
-        if apt-get update -qq "${UPDSC[@]}" 2>/dev/null; then okrepo=1; break; fi
+        if na_apt update -qq "${UPDSC[@]}" 2>/dev/null; then okrepo=1; break; fi
         warn "репо CrowdSec '$path $suite' не поднялся — пробую следующий вариант"
     done
     if [[ "$okrepo" != "1" ]]; then
-        rm -f "$list"; apt-get update -qq 2>/dev/null || true; return 1
+        rm -f "$list"; na_apt update -qq 2>/dev/null || true; return 1
     fi
     # общий кэш подтянуть (наш list валиден); чужие битые источники тут не фатальны
-    apt-get update -qq 2>/dev/null || true
+    na_apt update -qq 2>/dev/null || true
     return 0
 }
 
@@ -569,7 +621,10 @@ CS_LEGACY_FLAG="$STATE_DIR/crowdsec-legacy-scope.disabled"
 _cs_bouncer_up() {   # _cs_bouncer_up [<таблица> <набор>] — bouncer active (и набор на месте)
     local n=0
     until systemctl is-active --quiet crowdsec-firewall-bouncer 2>/dev/null; do
-        (( ++n > 10 )) && return 1
+        (( ++n > 45 )) && return 1
+        # LAPI, перечитывая настройки, отвечает баунсеру «access forbidden», тот выходит, а systemd повторит
+        # его только через RestartSec (10 с). Ждали мы те же 10 с — и область уезжала на все порты
+        (( n % 5 )) || systemctl start crowdsec-firewall-bouncer >/dev/null 2>&1 || true
         sleep 1
     done
     [[ -z "${1:-}" ]] || nft list set ip "$1" "$2" >/dev/null 2>&1
@@ -595,8 +650,21 @@ _cs_to_all() {   # bouncer снова сам ставит правила (на �
     nft delete table ip6 "$t6" 2>/dev/null || true
     systemctl start crowdsec-firewall-bouncer >/dev/null 2>&1 || true
 }
+# Коллекции уже стоят — в сеть не ходим: `install` сперва обновляет индекс Hub, а он отвечает не отовсюду, и
+# ре-ран молча ждал его две минуты. Не поставились — говорим: без них CrowdSec не видит перебор паролей SSH.
+cs_collections() {
+    local c have missing=()
+    have="$(timeout 10 cscli collections list -o raw 2>/dev/null | cut -d, -f1 || true)"
+    for c in crowdsecurity/sshd crowdsecurity/linux; do
+        grep -qxF "$c" <<<"$have" || missing+=("$c")
+    done
+    (( ${#missing[@]} )) || return 0
+    timeout 90 cscli collections install "${missing[@]}" >/dev/null 2>&1 \
+        || warn "CrowdSec: коллекции не поставились (${missing[*]}) — Hub не ответил? Повторить: cscli hub update && cscli collections install ${missing[*]}"
+}
 crowdsec_scope_apply() {
-    local want="$CROWDSEC_SCOPE" t4 t6 s4 s6 wl4 wl6 legacy=crowdsec-nft-scope.service
+    local want="$CROWDSEC_SCOPE" t4 t6 s4 s6 wl4 wl6 legacy=crowdsec-nft-scope.service was_ssh=0
+    if [[ -f "$CS_SCOPE_UNIT" ]] || systemctl is-enabled --quiet "$legacy" 2>/dev/null; then was_ssh=1; fi
     [[ -f "$CS_BOUNCER_YAML" ]] || { info "CrowdSec scope: конфига bouncer'а нет ($CS_BOUNCER_YAML) — пропуск"; return 0; }
     if [[ "$want" == ssh ]] && ! grep -qE '^[[:space:]]+set-only:' "$CS_BOUNCER_YAML"; then
         warn "CrowdSec scope: bouncer без опции set-only (старая версия) — блок-листы остаются на ВСЕХ портах (как CROWDSEC_SCOPE=all)"
@@ -664,7 +732,7 @@ CSN
 [Unit]
 Description=node-accelerator: CrowdSec blocklists on SSH only (set-only bouncer)
 DefaultDependencies=no
-After=local-fs.target
+After=local-fs.target nftables.service
 Before=crowdsec-firewall-bouncer.service network-pre.target
 Wants=network-pre.target
 [Service]
@@ -681,10 +749,27 @@ CSU
     fi
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable na-crowdsec-scope.service >/dev/null 2>&1 || true
-    nft -f "$CS_SCOPE_NFT" 2>/dev/null || warn "CrowdSec scope: nft -f $CS_SCOPE_NFT не прошёл"
+    # через сам юнит, а не голым `nft -f`: до v4.4 он оставался enabled, но ни разу не
+    # запущенным — systemctl показывал inactive при живых правилах, и работает ли он вообще,
+    # выяснялось только на ребуте
+    local loaded=1 n=0
+    # баунсеру нужна готовая LAPI, а её настройки мы перечитали только что
+    if command -v cscli >/dev/null 2>&1; then
+        until timeout 5 cscli lapi status >/dev/null 2>&1; do (( ++n > 20 )) && break; sleep 1; done
+    fi
+    systemctl restart na-crowdsec-scope.service >/dev/null 2>&1 || nft -f "$CS_SCOPE_NFT" 2>/dev/null || loaded=0
     systemctl start crowdsec-firewall-bouncer >/dev/null 2>&1 || true
-    if ! _cs_bouncer_up "$t4" "$s4"; then
-        warn "CrowdSec scope: bouncer не поднялся в set-only (или нет набора $s4) — возвращаю CROWDSEC_SCOPE=all, чтобы CrowdSec не остался без правил"
+    # не загрузились — на месте могла остаться таблица прошлого прогона со старым портом SSH: bouncer
+    # с ней «жив», а маркер обещал бы новый порт
+    if [[ "$loaded" == 0 ]] || ! _cs_bouncer_up "$t4" "$s4"; then
+        # Область уже работала до нас, и правила на месте: не поднялся только баунсер. Открыть блок-листам все
+        # порты — отрезать клиентов за CGNAT ради SSH; systemd поднимет его сам, как только ответит LAPI.
+        if [[ "$loaded" == 1 && "$was_ssh" == 1 ]]; then
+            warn "CrowdSec: баунсер не поднялся за 45 с — область остаётся на SSH, баны пока не действуют. Проверь: systemctl status crowdsec-firewall-bouncer"
+            CROWDSEC_SCOPE_EFF=ssh
+            return 0
+        fi
+        warn "CrowdSec scope: правила не загрузились или bouncer не поднялся в set-only (нет набора $s4) — возвращаю CROWDSEC_SCOPE=all, чтобы CrowdSec не остался без правил"
         _cs_to_all
         CROWDSEC_SCOPE_EFF=all
         return 0
@@ -693,56 +778,198 @@ CSU
     ok "CrowdSec: блок-листы — только на SSH (:${SSH_EFF}); whitelist исключён; клиентские порты их не видят (CROWDSEC_SCOPE=all — как раньше)"
 }
 
+# ─── Allowlist CrowdSec ──────────────────────────────────────────────────────
+# Whitelist парсера (s02-enrich) действует только на журнал ЭТОЙ ноды. Решения community-листа
+# CAPI и подписок приходят готовыми и его не спрашивают: адрес админа или панели, попавший в
+# чужой список, bouncer резал, хотя тот стоял в WHITELIST. `cscli allowlists` (CrowdSec 1.6.6+)
+# LAPI сверяет для любого решения и снимает уже действующие. Ведём СВОЙ список с одним именем:
+# чужие allowlist'ы оператора не трогаем.
+CS_ALLOWLIST=node-accelerator
+cs_allowlist_sync() {
+    local n=0 have want x
+    timeout 10 cscli allowlists --help >/dev/null 2>&1 || return 0   # старый CrowdSec
+    # LAPI после старта отвечает не сразу
+    until timeout 5 cscli lapi status >/dev/null 2>&1; do (( ++n > 10 )) && break; sleep 1; done
+    timeout 10 cscli allowlists create "$CS_ALLOWLIST" -d "node-accelerator: WHITELIST из protect.conf" >/dev/null 2>&1 || true
+    have="$(timeout 10 cscli allowlists inspect "$CS_ALLOWLIST" -o raw 2>/dev/null | awk -F, 'NR > 1 && $3 != "" { print $3 }' | sort -u || true)"
+    want="$(tr -d ' ' <<<"$WL4,$WL6" | tr ',' '\n' | grep . | sort -u || true)"
+    for x in $(comm -13 <(printf '%s\n' "$have") <(printf '%s\n' "$want")); do
+        timeout 10 cscli allowlists add "$CS_ALLOWLIST" "$x" >/dev/null 2>&1 || { warn "CrowdSec allowlist: $x не добавлен (cscli allowlists add $CS_ALLOWLIST $x)"; return 0; }
+    done
+    for x in $(comm -23 <(printf '%s\n' "$have") <(printf '%s\n' "$want")); do
+        timeout 10 cscli allowlists remove "$CS_ALLOWLIST" "$x" >/dev/null 2>&1 || true
+    done
+    [[ -n "$want" ]] && ok "CrowdSec allowlist «$CS_ALLOWLIST»: $(grep -c . <<<"$want") адрес(ов) — решения CAPI и списков их не касаются"
+    return 0
+}
+
 # ─── Сейфти-таймер: если потеряем SSH — снести нашу таблицу через N сек ───────
 # Действие сработавшей подстраховки. Снимает и живую таблицу, И автозагрузку правил.
 # Почему второе обязательно: раньше сейфти удалял ТОЛЬКО таблицу, а na-firewall.service
 # оставался enabled — доступ возвращался, оператор видел живой бокс и уходил, а ПЕРВЫЙ
 # ЖЕ ребут применял тот самый локаут-руллсет заново, теперь уже без всякого сейфти.
+#
+# Ребут внутри окна (доступ отрезан → перезагрузка из панели хостера, первое, что делают) до
+# v4.4 снимал подстраховку: таймер был transient, жил в памяти, а автозагрузка возвращала те же
+# правила уже без него. Теперь таймер — обычный юнит на диске, а взвод — файл safety.pending: пока он
+# есть, таймер запускает сам systemd на каждом буте (ConditionPathExists). Из na-firewall.service его
+# взводить нельзя: `systemd-run --on-active` ждёт задание таймера (--no-block для него не действует), оно —
+# sysinit.target, а в облачных образах sysinit ждёт сеть, которая стоит за нашим юнитом, — нода не
+# поднималась вовсе. Отсчёт OnActiveSec любой `systemctl daemon-reload` начинает заново (apt, docker, наш же
+# прогон): окно растягивалось. Поэтому на текущую загрузку срок — абсолютный, от старта systemd (OnStartupSec
+# drop-in'ом в /run); после ребута /run пуст, и действует обычный отсчёт с диска.
+# Кто первым забрал safety.pending, тот и решил: откат — снимать правила, подтверждение — нет. Откат
+# переименовывает её в safety.firing; оборвали его ребутом — по ней же таймер запустится на буте и доведёт.
+SAFETY_PENDING="$STATE_DIR/safety.pending"
 write_safety_revert() {
     cat > /usr/local/sbin/na-fw-safety-revert <<'SREV'
 #!/bin/sh
-# na-fw-safety-revert — аварийный откат файрвола (ставится protect.sh, снимается rollback).
-/usr/sbin/nft delete table inet na_filter 2>/dev/null
-systemctl disable na-firewall.service >/dev/null 2>&1
-mkdir -p /var/lib/node-accelerator 2>/dev/null
-date +%s > /var/lib/node-accelerator/safety-fired.last 2>/dev/null
-rm -f /var/lib/node-accelerator/na-fw-safety.pid 2>/dev/null
+# na-fw-safety-revert [<метка>] — аварийный откат файрвола (ставится protect.sh, снимается rollback).
+S=/var/lib/node-accelerator
+# метка — у запасного таймера (nohup): от прошлого прогона он не вправе снять новые правила
+[ -z "${1:-}" ] || [ "$(sed -n 's/^token=//p' "$S/safety.pending" 2>/dev/null | head -n 1)" = "$1" ] || exit 0
+# записи нет — доступ подтвердили в ту же секунду, когда таймер уже запустил нас: откатывать нечего. Осталась
+# (mv не смог — диск только на чтение) или лежит firing от оборванного отката — снимаем.
+mv "$S/safety.pending" "$S/safety.firing" 2>/dev/null || [ -e "$S/safety.firing" ] || [ -e "$S/safety.pending" ] || exit 0
+# Готово — только когда таблицы нет И автозагрузка выключена. Иначе запись остаётся: таймер на буте повторит,
+# а не оставит ноду под теми же правилами уже без подстраховки.
+for try in 1 2 3; do
+    /usr/sbin/nft delete table inet na_filter 2>/dev/null
+    systemctl disable na-firewall.service >/dev/null 2>&1
+    left=""
+    [ "$(/usr/sbin/nft list tables 2>/dev/null | grep -c 'inet na_filter$')" = 0 ] || left="таблица na_filter"
+    [ "$(systemctl is-enabled na-firewall.service 2>/dev/null)" != enabled ] || left="${left:+$left, }автозагрузка правил"
+    [ -n "$left" ] || break
+    sleep 1
+done
+date +%s > "$S/safety-fired.last" 2>/dev/null
+if [ -n "$left" ]; then
+    logger -t na-fw-safety "СЕЙФТИ СРАБОТАЛ, но не всё снято: $left. Повторю после перезагрузки; руками: nft delete table inet na_filter; systemctl disable na-firewall"
+    exit 1
+fi
+rm -f "$S/na-fw-safety.pid" "$S/safety.firing" "$S/safety.pending" 2>/dev/null
 logger -t na-fw-safety "СЕЙФТИ СРАБОТАЛ: na_filter удалена, автозагрузка правил выключена — защиты сейчас НЕТ, нужен повторный прогон protect"
 exit 0
 SREV
-    chmod +x /usr/local/sbin/na-fw-safety-revert
+    # Сторож живёт ровно столько, сколько таймер (BindsTo): `systemctl stop na-fw-safety.timer` —
+    # привычное подтверждение доступа — останавливает и его, и взвод снимается. При выключении ноды —
+    # нет: запись остаётся, и таймер запустится на буте. Сам таймер, сработав, гаснет только после
+    # отката, когда запись уже забрана.
+    cat > /usr/local/sbin/na-fw-safety-guard <<'SGRD'
+#!/bin/sh
+# na-fw-safety-guard — таймер na-fw-safety остановлен: руками — доступ подтверждён, при выключении
+# ноды — нет (ставит protect.sh, снимает rollback).
+# protect взводит таймер заново — прежняя запись нужна, пока не готова новая
+[ ! -e /run/na-fw-safety.rearm ] || exit 0
+[ "$(systemctl is-system-running 2>/dev/null)" != stopping ] || exit 0
+# systemd 245 (Ubuntu 20.04), выключая недогруженную систему, отвечает «starting» — смотрим очередь заданий
+case "$(systemctl list-jobs --no-legend 2>/dev/null)" in *shutdown.target*) exit 0 ;; esac
+rm -f /var/lib/node-accelerator/safety.pending /var/lib/node-accelerator/safety.firing
+exit 0
+SGRD
+    chmod +x /usr/local/sbin/na-fw-safety-revert /usr/local/sbin/na-fw-safety-guard
+    cat > /etc/systemd/system/na-fw-safety.service <<'EOF'
+[Unit]
+Description=node-accelerator: доступ не подтверждён — снять na_filter и автозагрузку правил
+# не oneshot: тот во время работы «activating», и is-active — им ждут конца отката — его не видел
+[Service]
+ExecStart=/usr/local/sbin/na-fw-safety-revert
+EOF
+    cat > /etc/systemd/system/na-fw-safety.timer <<EOF
+[Unit]
+Description=node-accelerator: сейфти-таймер (подтвердить доступ: na-fw confirm)
+ConditionPathExists=|$SAFETY_PENDING
+ConditionPathExists=|$STATE_DIR/safety.firing
+[Timer]
+OnActiveSec=${SAFETY_DELAY}s
+AccuracySec=1s
+RemainAfterElapse=no
+[Install]
+WantedBy=timers.target
+EOF
+    cat > /etc/systemd/system/na-fw-safety-guard.service <<EOF
+[Unit]
+Description=node-accelerator: остановка сейфти-таймера руками — подтверждение доступа
+ConditionPathExists=|$SAFETY_PENDING
+ConditionPathExists=|$STATE_DIR/safety.firing
+BindsTo=na-fw-safety.timer
+After=na-fw-safety.timer
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/na-fw-safety-guard
+[Install]
+WantedBy=na-fw-safety.timer
+EOF
+}
+
+# safety_wait — откат уже выполняется: ждём, чем он кончится (до 5 с)
+safety_wait() {
+    local _i
+    for _i in 1 2 3 4 5 6 7 8 9 10; do systemctl is-active --quiet na-fw-safety.service 2>/dev/null || break; sleep 0.5; done
+    return 0
 }
 
 arm_safety() {
     [[ "$DRY_RUN" == "1" ]] && return 0
     title "Подстраховка от блокировки"
     warn "Если SSH отвалится — через ${SAFETY_DELAY}s na_filter удалится И автозагрузка правил выключится (доступ вернётся, в т.ч. после ребута)."
+    local tok pid pidf="$STATE_DIR/na-fw-safety.pid" logf="$STATE_DIR/na-fw-safety.log"
+    tok="$(date +%s)-$$"
+    mkdir -p "$STATE_DIR"
+    # запасной таймер прошлого прогона — раньше он переживал взвод через systemd-run и снимал
+    # уже НОВЫЕ правила
+    pid="$(na_safety_pid "$pidf" || true)"; [[ -n "$pid" ]] && { kill "$pid" 2>/dev/null || true; }
+    # таймер прошлого прогона (до v4.4 — transient с тем же именем) и начатый им откат — до конца: он не
+    # должен забрать новую запись о взводе. Прежняя запись живёт, пока её не сменит новая: обрыв питания между
+    # ними оставил бы неподтверждённые правила без таймера (метка — в /run, сторож по ней запись не сотрёт)
+    : > /run/na-fw-safety.rearm 2>/dev/null || true
+    systemctl stop na-fw-safety.timer 2>/dev/null || true
+    systemctl stop na-fw-safety-guard.service 2>/dev/null || true
+    safety_wait
+    systemctl reset-failed na-fw-safety.timer na-fw-safety.service na-fw-safety-guard.service 2>/dev/null || true
+    rm -f "$pidf" "$STATE_DIR/safety.confirmed" "$STATE_DIR/safety.firing"
     write_safety_revert
-    if command -v systemd-run >/dev/null 2>&1; then
-        systemctl stop na-fw-safety.timer 2>/dev/null || true
-        systemd-run --quiet --unit=na-fw-safety --on-active="${SAFETY_DELAY}s" \
-            /usr/local/sbin/na-fw-safety-revert >/dev/null 2>&1 \
-            && { ok "safety: systemd-таймер na-fw-safety на ${SAFETY_DELAY}s"; return 0; }
+    printf 'token=%s\narmed_at=%s\ndelay=%s\n' "$tok" "$(date +%s)" "$SAFETY_DELAY" > "$SAFETY_PENDING.new"
+    mv -f "$SAFETY_PENDING.new" "$SAFETY_PENDING"
+    # срок прошлого взвода — убрать ДО перезапуска: он уже в прошлом, и таймер сработал бы в ту же секунду
+    local t0 u0 dl=/run/systemd/system/na-fw-safety.timer.d/10-deadline.conf
+    rm -f "$dl"
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable na-fw-safety.timer na-fw-safety-guard.service >/dev/null 2>&1 || true
+    if systemctl restart na-fw-safety.timer >/dev/null 2>&1 && systemctl is-active --quiet na-fw-safety.timer 2>/dev/null; then
+        rm -f /run/na-fw-safety.rearm
+        # время берём у самого systemd: /proc/uptime в контейнере — не его часы
+        t0="$(systemctl show -p ActiveEnterTimestampMonotonic --value na-fw-safety.timer 2>/dev/null || true)"
+        u0="$(systemctl show -p UserspaceTimestampMonotonic --value 2>/dev/null || true)"
+        if [[ "$t0" =~ ^[1-9][0-9]{0,17}$ && "$u0" =~ ^[0-9]{1,18}$ ]] && (( t0 > u0 )) && mkdir -p "${dl%/*}" 2>/dev/null \
+           && printf '[Timer]\nOnActiveSec=\nOnStartupSec=%ss\n' "$(( (t0 - u0) / 1000000 + SAFETY_DELAY ))" > "$dl" 2>/dev/null; then
+            systemctl daemon-reload 2>/dev/null || true
+        else rm -f "$dl" 2>/dev/null || true; fi
+        ok "safety: systemd-таймер na-fw-safety на ${SAFETY_DELAY}s"; return 0
     fi
-    # fallback (нет systemd-run): nohup-таймер. Стейт в $STATE_DIR (root-only), НЕ в общей
+    rm -f /run/na-fw-safety.rearm
+    # fallback (systemd таймер не взял): nohup-таймер. Стейт в $STATE_DIR (root-only), НЕ в общей
     # /tmp — убирает симлинк/TOCTOU через предсказуемый путь. SAFETY_DELAY и pid передаём
     # позиционными аргументами в sh -c (без интерполяции в строку оболочки).
-    mkdir -p "$STATE_DIR"
-    local pidf="$STATE_DIR/na-fw-safety.pid" logf="$STATE_DIR/na-fw-safety.log"
-    [[ -f "$pidf" && ! -L "$pidf" ]] && { kill "$(cat "$pidf")" 2>/dev/null || true; }
     # 9>&- — лок protect (exec 9> в начале прогона) фоновому таймеру не нужен: унаследовав
     # его, `sleep` держал лок весь SAFETY_DELAY — и после «y» (kill гасит sh, а не sleep):
     # ре-ран protect и na-fw отказывались запускаться («идёт прогон protect»).
-    nohup sh -c 'sleep "$1"; /usr/local/sbin/na-fw-safety-revert 2>/dev/null; rm -f "$2"' \
-        _ "$SAFETY_DELAY" "$pidf" >"$logf" 2>&1 9>&- &
+    nohup sh -c 'sleep "$1"; /usr/local/sbin/na-fw-safety-revert "$3" 2>/dev/null; rm -f "$2"' \
+        _ "$SAFETY_DELAY" "$pidf" "$tok" >"$logf" 2>&1 9>&- &
     echo $! > "$pidf"
     ok "safety: nohup pid $(cat "$pidf")"
 }
 disarm_safety() {
+    local pid pidf="$STATE_DIR/na-fw-safety.pid"
+    # запись о взводе — первой: таймер мог сработать прямо сейчас, и откат без неё ничего не тронет
+    mv -f "$SAFETY_PENDING" "$STATE_DIR/safety.confirmed" 2>/dev/null \
+        || mv -f "$STATE_DIR/safety.firing" "$STATE_DIR/safety.confirmed" 2>/dev/null || true
     systemctl stop na-fw-safety.timer 2>/dev/null || true
-    local pidf="$STATE_DIR/na-fw-safety.pid"
-    [[ -f "$pidf" && ! -L "$pidf" ]] && { kill "$(cat "$pidf")" 2>/dev/null || true; rm -f "$pidf"; }
-    rm -f /tmp/na-fw-safety.pid /tmp/na-fw-safety.log 2>/dev/null || true   # legacy-стейт старых версий
+    pid="$(na_safety_pid "$pidf" || true)"; [[ -n "$pid" ]] && { kill "$pid" 2>/dev/null || true; }
+    safety_wait   # проверка «таблица на месте» идёт сразу после нас
+    rm -f "$pidf"
 }
 
 # ─── FW_MODE=skip: nftables-файрвол не ставим ────────────────────────────────
@@ -774,6 +1001,7 @@ if [[ "$FW_MODE" == "skip" ]]; then
     if [[ "$DRY_RUN" != "1" ]] && { nft -t list table inet na_filter >/dev/null 2>&1 || [[ -f /etc/systemd/system/na-firewall.service ]]; }; then
         warn "Найден ранее установленный файрвол na_filter — FW_MODE=skip сам его НЕ удаляет."
         if [[ -t 0 && -z "${REMNAWAVE_NONINTERACTIVE:-}" ]] && confirm "Удалить na_filter сейчас (порты разблокируются)?"; then
+            disarm_safety   # иначе через SAFETY_DELAY в диагностике — «СЕЙФТИ СРАБОТАЛ»
             nft delete table inet na_filter 2>/dev/null || true
             systemctl disable --now na-firewall.service >/dev/null 2>&1 || true
             systemctl disable --now na-fleet-sync.timer na-blocklist.timer >/dev/null 2>&1 || true
@@ -795,12 +1023,15 @@ fi
 # Стоит ДО файрвола: установка CrowdSec — самая долгая сетевая операция прогона, и раньше
 # она шла уже под взведённым сейфти — таймер мог сработать посреди прогона, а на «y» скрипт
 # всё равно печатал «защита активна». В DRY_RUN не ставим ничего.
+# Настройка — функцией: файрвол она ждёт (проверку ручных правил и nft -c), иначе остановленный прогон оставлял бы
+# CrowdSec с новым whitelist и областью при старых правилах. При FW_MODE=skip ждать нечего.
+crowdsec_step() {
 if [[ "$ENABLE_CROWDSEC" == "1" && "$DRY_RUN" != "1" ]]; then
     title "CrowdSec + nftables firewall-bouncer"
     if ! command -v cscli >/dev/null 2>&1; then
         info "Подключаю APT-репозиторий CrowdSec (пиннингованный ключ $CROWDSEC_FP)…"
         if setup_crowdsec_repo; then
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crowdsec >/dev/null 2>&1 || warn "crowdsec не установился"
+            na_apt install -y -qq crowdsec >/dev/null 2>&1 || warn "crowdsec не установился"
         elif [[ "$CROWDSEC_STRICT" == "1" ]]; then
             warn "пиннингованный репо CrowdSec не поднялся, CROWDSEC_STRICT=1 → CrowdSec пропущен (curl|bash-фоллбэк запрещён)"
         else
@@ -810,13 +1041,13 @@ if [[ "$ENABLE_CROWDSEC" == "1" && "$DRY_RUN" != "1" ]]; then
             # сюда свалиться — кто параноит, ставит CROWDSEC_STRICT=1.
             warn "пиннингованный репо не поднялся — fallback на официальный установщик (curl|bash; отключается CROWDSEC_STRICT=1)"
             curl -fsSL https://install.crowdsec.net | bash >/dev/null 2>&1 || warn "install.crowdsec.net недоступен"
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crowdsec >/dev/null 2>&1 || warn "crowdsec не установился"
+            na_apt install -y -qq crowdsec >/dev/null 2>&1 || warn "crowdsec не установился"
         fi
     fi
     if command -v cscli >/dev/null 2>&1; then
         systemctl enable --now crowdsec >/dev/null 2>&1 || true
         sleep 2
-        cscli collections install crowdsecurity/sshd crowdsecurity/linux >/dev/null 2>&1 || true
+        cs_collections
 
         # whitelist админа/панели в самом CrowdSec — чтобы IPS их не банил.
         # Ключи ip:/cidr: пишем ТОЛЬКО при наличии записей (пустые ключи валят парсер).
@@ -861,12 +1092,16 @@ ACQ
         systemctl reload crowdsec >/dev/null 2>&1 || systemctl restart crowdsec >/dev/null 2>&1 || true
 
         # firewall-bouncer (nftables-режим): своя таблица crowdsec/crowdsec6, priority -10
-        if ! dpkg -s crowdsec-firewall-bouncer-nftables >/dev/null 2>&1; then
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crowdsec-firewall-bouncer-nftables >/dev/null 2>&1 \
-                || warn "bouncer не установился"
+        # na_apt даёт годный TERM: postinst баунсера под set -e зовёт `tput setaf` и без него
+        # падал — пакет half-configured, apt сломан на всей ноде. `dpkg -s` на такой пакет
+        # отвечает «стоит», и ре-ран его не чинил.
+        if ! pkg_ok crowdsec-firewall-bouncer-nftables; then
+            na_apt install -y -qq crowdsec-firewall-bouncer-nftables >/dev/null 2>&1 || na_dpkg_repair
+            pkg_ok crowdsec-firewall-bouncer-nftables || warn "bouncer не установился (dpkg --audit; TERM=xterm dpkg --configure -a)"
         fi
         systemctl enable --now crowdsec-firewall-bouncer >/dev/null 2>&1 || true
         crowdsec_scope_apply
+        cs_allowlist_sync
 
         # опциональный enroll в Console
         if [[ -n "${CROWDSEC_ENROLL_KEY:-}" ]]; then
@@ -884,10 +1119,13 @@ ACQ
 elif [[ "$ENABLE_CROWDSEC" != "1" ]]; then
     info "ENABLE_CROWDSEC=0 — CrowdSec пропущен"
 fi
+}
+[[ "$FW_MODE" != "skip" ]] || crowdsec_step
 
 
 # fleet-sync живёт в сетах таблицы na_filter → при FW_MODE=skip невозможен.
 FLEET_ON=0
+FW_DONE=0
 if [[ "$FW_MODE" != "skip" ]]; then
     case "$FLEET_SYNC" in
         1) FLEET_ON=1;;
@@ -898,6 +1136,18 @@ elif [[ "$FLEET_SYNC" == "1" || -n "$REMNAWAVE_NODES_URL" || ( -n "$REMNAWAVE_UR
     info "FW_MODE=skip: fleet-sync живёт в сетах na_filter — пропущен"
 fi
 [[ "$FW_MODE" == "skip" && "$ENABLE_BLOCKLISTS" == "1" ]] && info "FW_MODE=skip: блоклисты живут в сетах na_filter — пропущены"
+
+# Зависимости только под включённые модули (jq — fleet/blocklists, conntrack — ctguard). Ставим
+# ДО взвода сейфти: apt, ждущий чужой dpkg-лок, съедал окно, и таймер снимал рабочие правила
+# раньше, чем оператора спрашивали про доступ.
+if [[ "$DRY_RUN" != "1" ]]; then
+    _dep_list=()
+    { [[ "$FLEET_ON" == "1" ]] || [[ "$ENABLE_BLOCKLISTS" == "1" && "$FW_MODE" != "skip" ]]; } && _dep_list+=(jq)
+    [[ "$ENABLE_CTGUARD" == "1" ]] && _dep_list+=(conntrack)
+    if [[ "${#_dep_list[@]}" -gt 0 ]]; then
+        apt_install "${_dep_list[@]}" || warn "не доустановил зависимости: ${_dep_list[*]}"
+    fi
+fi
 
 # ═══ ФАЙРВОЛ (nftables) — весь блок до CrowdSec пропускается при FW_MODE=skip ═══
 NP_EFF="$NODE_PORT"   # skip-режим: детект не гоняем, в маркер значение уходит как есть
@@ -943,6 +1193,14 @@ else
 fi
 [[ -n "$NP_DETECTED" ]] && NODE_PORT_LAST="$NP_DETECTED"
 NP_NFT="${NP_EFF//,/, }"
+# Порт агента, перечисленный и в TCP_PORTS, открыт миру правилом сервисного порта — оно выше.
+# Обещание «whitelist-only» в отчёте тогда ложь: говорим прямо, решает оператор.
+if [[ "$NPWL_EFF" == 1 && "$FW_MODE" == strict ]]; then
+    for _p in ${NP_EFF//,/ }; do
+        [[ ",$TCP_PORTS," == *",$_p,"* ]] && warn "порт node-агента $_p указан и в TCP_PORTS — он ОТКРЫТ МИРУ, whitelist-only на него не действует; убери $_p из TCP_PORTS"
+    done
+    unset _p
+fi
 
 # ─── Наборы per-IP лимитеров ─────────────────────────────────────────────────
 # До v4.1.3 каждый per-IP лимит был голым `meter … { ip saddr limit rate … } accept`:
@@ -965,7 +1223,7 @@ NP_NFT="${NP_EFF//,/, }"
 NA_RATE_SET_SIZE="${NA_RATE_SET_SIZE:-65535}"
 NA_RATE_TO_SEC="${NA_RATE_TO_SEC:-60s}"
 NA_RATE_TO_MIN="${NA_RATE_TO_MIN:-10m}"
-_is_uint "$NA_RATE_SET_SIZE" && (( NA_RATE_SET_SIZE > 0 )) || { err "NA_RATE_SET_SIZE='$NA_RATE_SET_SIZE' — ожидается целое > 0"; exit 1; }
+_is_uint "$NA_RATE_SET_SIZE" && NA_RATE_SET_SIZE="$(_no_zeros "$NA_RATE_SET_SIZE")" && (( NA_RATE_SET_SIZE > 0 )) || { err "NA_RATE_SET_SIZE='$NA_RATE_SET_SIZE' — ожидается целое > 0"; exit 1; }
 for _k in NA_RATE_TO_SEC NA_RATE_TO_MIN; do
     # 0 = запись без срока, то есть ровно та вечная корзина, от которой и уходим
     _is_duration "${!_k}" && (( $(systime_to_s "${!_k}") > 0 )) || { err "$_k='${!_k}' — ожидается длительность > 0 (напр. 60s, 10m)"; exit 1; }
@@ -1051,16 +1309,25 @@ fi
 # «0 established в моменте» — норма) идут в отдельный сет na_nodeport_wl_* (допуск
 # ТОЛЬКО к node-порту, НЕ общий whitelist) и персистятся в NODE_PORT_PEERS.
 harvest_node_port_peers() {   # stdout: IP через запятую (v4/v6, без портов/скобок)
-    local filt="" p
+    local filt="" p self
     for p in ${NP_EFF//,/ }; do filt="${filt:+$filt or }sport = :$p"; done
     [[ -n "$filt" ]] || return 0
     {
         ss -Hnt state established "( $filt )" 2>/dev/null | awk '{print $NF}' \
             | sed -E 's/:[0-9]+$//; s/^\[//; s/\]$//'
+        # из conntrack — только входящие НА ЭТОТ ХОСТ: с тем же dport там лежат исходящие ноды к
+        # соседям по флоту и DNAT-трафик чужого контейнера, и их адреса получали постоянный
+        # допуск к контрол-порту (а больше 16 таких стирали и адрес панели)
         if command -v conntrack >/dev/null 2>&1; then
+            self=" $(ip -o addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); printf "%s ", $4}')"
             for p in ${NP_EFF//,/ }; do
                 conntrack -L -p tcp --dport "$p" --state ESTABLISHED 2>/dev/null \
-                    | awk '{for(i=1;i<=NF;i++) if($i ~ /^src=/){print substr($i,5); break}}'
+                    | awk -v self="$self" '{ s = d = rs = ""
+                        for (i = 1; i <= NF; i++) {
+                            if ($i ~ /^src=/) { if (s == "") s = substr($i, 5); else if (rs == "") rs = substr($i, 5) }
+                            else if ($i ~ /^dst=/ && d == "") d = substr($i, 5)
+                        }
+                        if (s != "" && index(self, " " d " ") && rs == d && !index(self, " " s " ")) print s }'
             done
         fi
     } | sed -E 's/^::ffff:([0-9.]+)$/\1/' \
@@ -1072,9 +1339,9 @@ add_npwl() {   # как add_wl, но в сет только-node-порта; б�
     for x in ${1//,/ }; do
         [[ -z "$x" ]] && continue
         if [[ "$x" == *:* ]]; then
-            [[ "$x" =~ ^[0-9a-fA-F:]+$ ]] || { warn "node-port peers: '$x' не IPv6 — пропущен"; continue; }
+            [[ "$x" != */* ]] && ip6_ok "$x" || { warn "node-port peers: '$x' не IPv6 — пропущен"; continue; }
             [[ ",$NPWL6," == *",$x,"* ]] || NPWL6+="${NPWL6:+,}$x"
-        elif [[ "$x" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        elif [[ "$x" != */* ]] && ip4_ok "$x"; then
             [[ ",$NPWL4," == *",$x,"* ]] || NPWL4+="${NPWL4:+,}$x"
         else warn "node-port peers: '$x' не IP — пропущен"; fi
     done
@@ -1084,9 +1351,9 @@ if [[ -z "$NP_EFF" ]]; then
     NODE_RULES=""   # NODE_PORT=none
 elif [[ "$FW_MODE" == "open" ]]; then
     NODE_RULES=""
-    [[ "$NODE_PORT_WHITELIST_ONLY" == "1" ]] && \
+    [[ "$NPWL_EFF" == "1" ]] && \
         info "FW_MODE=open: node-port правила не ставятся — NODE_PORT_WHITELIST_ONLY не действует (на 3x-ui порт(ы) ${NP_EFF} могут быть inbound'ом)"
-elif [[ "$NODE_PORT_WHITELIST_ONLY" == "1" ]]; then
+elif [[ "$NPWL_EFF" == "1" ]]; then
     # авто-допуск пиров: auto = вкл, когда whitelist-only ВЫВЕЛСЯ из WHITELIST;
     # явный NODE_PORT_WHITELIST_ONLY=1 — уважаем строгий intent (warn вместо допуска)
     NP_AUTOWL_ON=0
@@ -1111,11 +1378,12 @@ elif [[ "$NODE_PORT_WHITELIST_ONLY" == "1" ]]; then
     NP_WL6_LINE=""; [[ -n "$NPWL6" ]] && NP_WL6_LINE="elements = { ${NPWL6//,/, } }"
     NP_SETS="    set na_nodeport_wl_v4 { type ipv4_addr; $NP_WL4_LINE }
     set na_nodeport_wl_v6 { type ipv6_addr; $NP_WL6_LINE }"
-    NODE_RULES="        # node-agent: ТОЛЬКО whitelist (общий — принят выше) + пиры панели из
-        # @na_nodeport_wl_* (допуск лишь к этому порту) — остальным drop (контрол-порт не светим).
+    # выше autoban и блок-листов: панель из чужого списка теряла ноду, хотя допуск ей был выдан
+    NP_ACCEPT="        # node-agent: пиры панели из @na_nodeport_wl_* — допуск лишь к этому порту.
         # Пожарно пустить панель без ре-рана: nft add element inet na_filter na_nodeport_wl_v4 '{ <IP> }'
         tcp dport { ${NP_NFT} } ip  saddr @na_nodeport_wl_v4 accept
-        tcp dport { ${NP_NFT} } ip6 saddr @na_nodeport_wl_v6 accept
+        tcp dport { ${NP_NFT} } ip6 saddr @na_nodeport_wl_v6 accept"
+    NODE_RULES="        # node-agent: whitelist и пиры панели приняты выше — остальным drop (контрол-порт не светим)
         tcp dport { ${NP_NFT} } ct state new counter name c_nodeport drop"
     info "node-agent порт(ы) ${NP_EFF}: whitelist-only (WHITELIST задан)"
     if [[ "$NP_AUTOWL_ON" == "1" && -n "$NODE_PORT_PEERS" ]]; then
@@ -1216,7 +1484,7 @@ fi
 # уходил в degraded. Запрошен, но недоступен →
 # fail-loud (маркер degraded + warn), БЕЗ тихой деградации; synproxy-правила не ставятся.
 SYNPROXY_PRE=""; SYNPROXY_IN=""; SP_MODPROBE=""; SYNPROXY_OK=0
-rm -f "$STATE_DIR/.synproxy-degraded" 2>/dev/null || true
+[[ "$DRY_RUN" == "1" ]] || rm -f "$STATE_DIR/.synproxy-degraded" 2>/dev/null || true
 if [[ "$ENABLE_SYNPROXY" == "1" && -z "$TCP_PORTS" ]]; then
     # пустой TCP_PORTS дал бы `tcp dport {  }` — nft -c падает и прерывает весь прогон
     warn "SYNPROXY запрошен, но TCP_PORTS пуст — защищать нечего, synproxy не ставлю"
@@ -1259,7 +1527,7 @@ elif [[ "$ENABLE_SYNPROXY" == "1" ]]; then
         ok "SYNPROXY: ядро $(uname -r) ок, mss ${SP_MSS} wscale 7 (notrack только host-local)"
     else
         warn "SYNPROXY запрошен, но недоступен (нужно ядро ≥5.14 + модуль nft_synproxy). Защита БЕЗ synproxy."
-        mkdir -p "$STATE_DIR"; echo "kernel=$(uname -r) reason=no_nft_synproxy at=$(date -Is)" > "$STATE_DIR/.synproxy-degraded"
+        [[ "$DRY_RUN" == "1" ]] || { mkdir -p "$STATE_DIR"; echo "kernel=$(uname -r) reason=no_nft_synproxy at=$(date -Is)" > "$STATE_DIR/.synproxy-degraded"; }
     fi
 fi
 
@@ -1378,21 +1646,24 @@ rate_set icmp6 ipv6_addr "$ICMP_RATE" "$ICMP_BURST" second
 #   na_filter.d/input/*.nft — в цепочку input сразу после whitelist/fleet (accept-правила
 #                             своих адресов идут раньше автобана и лимитов).
 NA_INCLUDE_DIR="$CONF_DIR/na_filter.d"
-INCLUDE_TABLE=""; INCLUDE_INPUT=""; INCLUDE_N=0
-for _kind in table input; do
-    for _f in "$NA_INCLUDE_DIR/$_kind"/*.nft; do
-        [[ -f "$_f" && ! -L "$_f" ]] || continue
-        _body="$(cat "$_f")"
-        if [[ "$_kind" == table ]]; then
-            INCLUDE_TABLE+=$'\n'"    # ── локальное: $_f"$'\n'"$_body"$'\n'
-        else
-            INCLUDE_INPUT+=$'\n'"        # ── локальное: $_f"$'\n'"$_body"$'\n'
-        fi
-        INCLUDE_N=$((INCLUDE_N+1))
+load_includes() {
+    local _kind _f _body
+    INCLUDE_TABLE=""; INCLUDE_INPUT=""; INCLUDE_N=0
+    for _kind in table input; do
+        for _f in "$NA_INCLUDE_DIR/$_kind"/*.nft; do
+            [[ -f "$_f" && ! -L "$_f" ]] || continue
+            _body="$(cat "$_f")"
+            if [[ "$_kind" == table ]]; then
+                INCLUDE_TABLE+=$'\n'"    # ── локальное: $_f"$'\n'"$_body"$'\n'"    # ── конец локального"$'\n'
+            else
+                INCLUDE_INPUT+=$'\n'"        # ── локальное: $_f"$'\n'"$_body"$'\n'"        # ── конец локального"$'\n'
+            fi
+            INCLUDE_N=$((INCLUDE_N+1))
+        done
     done
-done
+}
+load_includes
 [[ "$INCLUDE_N" -gt 0 ]] && info "локальные правила оператора: $INCLUDE_N файл(ов) из $NA_INCLUDE_DIR"
-unset _kind _f _body
 
 # ─── Опубликованные Docker-порты (forward) ───────────────────────────────────
 # Трафик к контейнеру с `-p` (bridge) после DNAT идёт через hook forward, а не input: на
@@ -1441,7 +1712,6 @@ unset _c
 # печатал «ничего не применено», а битый файл уже лежал на месте рабочего — и первый же
 # ребут поднимал ноду без файрвола. В DRY_RUN кандидат и есть результат (/tmp).
 NFT_FILE="$CONF_DIR/na_filter.nft"
-mkdir -p "$CONF_DIR"
 if [[ "$DRY_RUN" == "1" ]]; then
     NFT_FILE="$(mktemp /tmp/na_filter.XXXXXX.nft)"; NFT_NEW="$NFT_FILE"
 else
@@ -1451,6 +1721,7 @@ fi
 NFT_REJECTED="$CONF_DIR/na_filter.nft.rejected"
 title "Генерация nftables → $NFT_FILE"
 
+gen_ruleset() {
 cat > "$NFT_NEW" <<NFT
 #!/usr/sbin/nft -f
 # node-accelerator / protect.sh @ $(date -Is)
@@ -1535,6 +1806,7 @@ $SYNPROXY_IN
         ip6 saddr @whitelist_v6 accept
 $FLEET_ACCEPT
 $INCLUDE_INPUT
+${NP_ACCEPT:-}
         # уже забаненные
         ip  saddr @autoban_v4 counter name c_autoban drop
         ip6 saddr @autoban_v6 counter name c_autoban drop
@@ -1585,6 +1857,170 @@ $DNAT_JUMP
     chain output  { type filter hook output  priority filter; policy accept; }
 }
 NFT
+}
+gen_ruleset
+
+# ─── Ручные правила в na_filter.nft ──────────────────────────────────────────
+# Правило, вписанное прямо в na_filter.nft или в живую таблицу (вход с соседнего сервера, свой порт), любой
+# ре-ран стирал молча — и у ноды пропадал тот вход, который на нём держался. Аудит флота: такие правила — на
+# каждой четвёртой ноде, под трафиком клиентов. Теперь прогон показывает их и останавливается (код 4), пока
+# оператор не выберет: NA_LOCAL_RULES=keep — перенести в na_filter.d и продолжить, drop — больше не нужны.
+# lost_rules <прежнее> <основа…> — правила, наборы и цепочки прежнего файла, которых в новом не будет.
+# Сравниваем не строки (между версиями меняется оформление), а то, на что правило ссылается: порты, адреса,
+# наборы, протоколы, интерфейсы. Основа — новый файл, маркер и conf: порты прошлой настройки — не ручные.
+# stdout: «<цепочка><TAB><правило>», «set|map|flowtable|chain<TAB><имя>».
+lost_rules() {
+    local prev="$1"; shift
+    awk '
+        # DHCP генератор ставит, только если нашёл внешний интерфейс, — без него это не ручные правила
+        BEGIN { k = split("порт 67|порт 68|порт 546|порт 547|адрес fe80::/10", a, "|"); for (i = 1; i <= k; i++) base[a[i]] = 1 }
+        # refs: на что ссылается строка — в T[1..n]; комментарии и префиксы лога — не ссылки
+        function refs(s, T,  n, l, m, a, i, k) {
+            n = 0; gsub(/(comment|prefix) "[^"]*"/, "", s); sub(/#.*$/, "", s)
+            l = s
+            while (match(l, /[ds]port (!= |== )?(\{[^}]*\}|[0-9][0-9-]*)/)) {
+                m = substr(l, RSTART + 6, RLENGTH - 6); l = substr(l, RSTART + RLENGTH); if (sub(/^!= /, "", m)) T[++n] = "отрицание порта"; sub(/^== /, "", m)
+                gsub(/[{},]/, " ", m); k = split(m, a, " "); for (i = 1; i <= k; i++) T[++n] = "порт " a[i]
+            }
+            l = s
+            while (match(l, /(ip protocol|ip6 nexthdr|meta l4proto) (\{[^}]*\}|[a-z0-9-]+)/)) {
+                m = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH)
+                sub(/^(ip protocol|ip6 nexthdr|meta l4proto) /, "", m); gsub(/[{},]/, " ", m)
+                k = split(m, a, " "); for (i = 1; i <= k; i++) T[++n] = "протокол " a[i]
+            }
+            l = s
+            if (l ~ /(accept|return|jump|goto)/) while (match(l, /[io]if(name)? (\{[^}]*\}|"[^"]*"|[A-Za-z0-9_.*-]+)/)) {
+                m = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH)
+                sub(/^[io]if(name)? /, "", m); gsub(/[{},"]/, " ", m)
+                k = split(m, a, " "); for (i = 1; i <= k; i++) T[++n] = "интерфейс " a[i]
+            }
+            if (match(s, /(jump|goto) [A-Za-z0-9_.-]+/)) { m = substr(s, RSTART, RLENGTH); sub(/^(jump|goto) /, "", m); if (!ourchain(m)) T[++n] = "цепочка " m }
+            gsub(/[{},;"]/, " ", s); k = split(s, a, " ")
+            for (i = 1; i <= k; i++) {
+                if (a[i] ~ /^@/) T[++n] = a[i]
+                else if (a[i] ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ || (a[i] ~ /:.*:/ && a[i] ~ /^[0-9a-fA-F:.\/-]+$/)) T[++n] = "адрес " tolower(a[i])
+            }
+            return n
+        }
+        # имена наборов генератора, в том числе прошлых версий
+        function ours(n) {
+            return n ~ /^(whitelist|autoban|suspect|blocklist|bogon|na_fleet|na_nodeport_wl)_v[46]$/ \
+                || n ~ /^(ssh|sshs|icmp|na|psc?|spsyn|osyn|oudp|occ)[46]$/ || n ~ /^(syn|udp|cc|amp)[46]_[0-9]+$/
+        }
+        function ourchain(n) { return n ~ /^(input|forward|output|prerouting|scan_drop|synflood_drop|ssh_flood|dnat_guard|ps_(ban|suspect)[46])$/ }
+        FNR == 1 { chain = "" }
+        { line = $0; gsub(/^[ \t]+|[ \t]+$/, "", line) }
+        line ~ /^(set|map|flowtable) [^ ]+ \{/ { name = $2; if (!old) known[name] = 1; else if (!(name in known) && !ours(name) && !seen["s" name]++) print $1 "\t" name; if (old) next }
+        line ~ /^chain [^ ]+ *\{/      { chain = $2; if (!old) { chains[chain] = 1; base["цепочка " chain] = 1 } else if (!(chain in chains) && !ourchain(chain) && !seen["c" chain]++) print "chain\t" chain; if (old) next }
+        !old {
+            n = refs(line, T); for (i = 1; i <= n; i++) base[T[i]] = 1
+            # conf и маркер: KEY:=443,8443 и tcp_ports=443,8443
+            if (line ~ /^(: "\$\{)?[A-Za-z_]+(:=|=)/) { gsub(/^[^=]*=|[}"]/, "", line); k = split(line, a, /[, ]+/)
+                for (i = 1; i <= k; i++) { base["порт " a[i]] = 1; base["адрес " tolower(a[i])] = 1 } }
+            next
+        }
+        {
+            gsub(/counter packets [0-9]+ bytes [0-9]+/, "counter", line); bare = line
+            gsub(/(comment|prefix) "[^"]*"/, "", bare); sub(/#.*$/, "", bare)
+            if (bare !~ /(^|[ \t}])(accept|drop|reject|return|masquerade|notrack|queue|(jump|goto|dnat|snat|redirect)( .*)?|(mark|dscp|size) set .*|vmap .*|flow (add|offload) .*)[ \t;]*$/) next
+            # одно правило из файла и из живой таблицы — один раз; похожие, но разные (ct state) — оба
+            n = refs(bare, T); lost = 0; id = chain "|" bare; gsub(/[ \t]+/, " ", id); sub(/ counter /, " ", id); sub(/[ ;]+$/, "", id)
+            for (i = 1; i <= n; i++) { if (!(T[i] in base) && !(T[i] ~ /^@/ && (substr(T[i], 2) in known || ours(substr(T[i], 2))))) lost = 1 }
+            if (lost && !seen[id]++) print (chain == "" ? "?" : chain) "\t" line
+        }
+    ' "$@" old=1 "$prev"
+}
+
+# nft_block <set|chain> <имя> — определение целиком со stdin, по балансу скобок
+nft_block() {
+    awk -v kind="$1" -v name="$2" '
+        !on && $1 == kind && $2 == name { on = 1 }
+        on { gsub(/ expires [0-9a-z]+/, ""); sub(/^[ \t]+/, "        "); print; line = $0; gsub(/"[^"]*"|#.*$/, "", line)
+             depth += gsub(/\{/, "", line); depth -= gsub(/\}/, "", line); if (depth <= 0) exit }'
+}
+# hand_lines <файл> <эталон> <новый> — строки файла, которых не было ни в сгенерированном, ни в новом. Эталон есть с
+# v4.4 и ловит то, чего не видно по ссылкам: `tcp dport 443 drop` — порт-то известный.
+hand_lines() {
+    awk 'function norm(s) { gsub(/#.*$/, "", s); gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); return s }
+        FNR == 1 { file++; chain = "" }
+        { l = norm($0) }
+        file < 3 { have[l] = 1; if (file == 2 && $1 ~ /^(set|map|flowtable|chain)$/) named[$2] = 1; next }
+        $1 == "chain" { chain = $2 }
+        l == "" || (l in have) || l ~ /^[{}]*$/ || $1 == "chain" || ($1 == "set" && $2 ~ /^whitelist_v[46]$/) { next }
+        $1 ~ /^(set|map|flowtable)$/ { if (!($2 in named)) print $1 "\t" $2; next }
+        chain != "" { sub(/^[ \t]+/, ""); print chain "\t" $0 }' "$2" "$3" "$1"
+}
+keep_local_rules() {   # keep_local_rules <список lost_rules> <прежний файл> — в na_filter.d и сгенерировать заново
+    local kind what ts f_in f_tb other="" block b_in="" b_tb=""
+    ts="$(date +%Y%m%d-%H%M%S)"; f_in="$NA_INCLUDE_DIR/input/40-kept-$ts.nft"; f_tb="$NA_INCLUDE_DIR/table/40-kept-$ts.nft"
+    while IFS=$'\t' read -r kind what; do
+        case "$kind" in
+            input) b_in+="        $what"$'\n' ;;
+            set|map|flowtable|chain)   # живое определение — с адресами, которые в нём сейчас; нет — из файла
+                block="$(nft list "$kind" inet na_filter "$what" 2>/dev/null | nft_block "$kind" "$what" || true)"
+                [[ -n "$block" ]] || block="$(nft_block "$kind" "$what" < "$2" 2>/dev/null || true)"
+                if [[ -z "$block" ]]; then other+="${other:+; }$kind $what (определение не прочитано)"
+                elif [[ "$block" == *" expires "* ]]; then other+="${other:+; }$kind $what (адреса с истекающим сроком)"
+                else b_tb+="$block"$'\n'; fi ;;
+            *) other+="${other:+; }[$kind] $what" ;;
+        esac
+    done <<<"$1"
+    [[ -z "$other" ]] || { err "автоматически переношу правила цепочки input и обычные наборы; это перенеси сам: $other"; return 1; }
+    mkdir -p "$NA_INCLUDE_DIR/input" "$NA_INCLUDE_DIR/table" || { err "не создан каталог $NA_INCLUDE_DIR"; return 1; }
+    if [[ -n "$b_in" ]]; then printf '%s' "$b_in" > "$f_in" || { rm -f "$f_in"; err "не записан $f_in"; return 1; }; fi
+    if [[ -n "$b_tb" ]]; then printf '%s' "$b_tb" > "$f_tb" || { rm -f "$f_in" "$f_tb"; err "не записан $f_tb"; return 1; }; fi
+    load_includes; gen_ruleset
+    if ! nft -c -f "$NFT_NEW" || [[ -n "$(local_rules_lost "$2")" ]]; then
+        rm -f "$f_in" "$f_tb"; err "перенос не удался: nft -c не принял фрагмент или часть правил в него не попала — перенеси сам"; return 1
+    fi
+    ok "ручные правила перенесены — теперь они переживут любой ре-ран: $(ls "$f_in" "$f_tb" 2>/dev/null | paste -sd' ' - || true)"
+    [[ -z "$b_in" ]] || info "они встали сразу после whitelist — раньше autoban, блок-листов и лимитов"
+}
+local_rules_lost() {   # local_rules_lost <прежний файл> — что из действующего не попало в $NFT_NEW
+    local cur="$1" tmp
+    tmp="$(mktemp -d)" || return 0
+    nft -t list table inet na_filter > "$tmp/live" 2>/dev/null || : > "$tmp/live"
+    cat "$STATE_DIR/protect.installed" "$CONF_DIR/protect.conf" > "$tmp/known" 2>/dev/null || true
+    : > "$tmp/frag"; : > "$tmp/all"
+    if [[ -r "$cur" ]]; then
+        # фрагмент из na_filter.d, который оператор убрал сам, — не потеря
+        awk '/# ── локальное: /{f=1} /# ── конец локального|# уже забаненные/{f=0} f' "$cur" > "$tmp/frag"
+        cat "$cur" > "$tmp/all"
+    fi
+    # контрольной сумме в маркере не верим: na-fw до v4.4 пересчитывал её и поверх ручных правок
+    cat "$tmp/live" >> "$tmp/all"
+    { lost_rules "$tmp/all" "$NFT_NEW" "$tmp/known" "$tmp/frag" || true
+      [[ ! -s "$STATE_DIR/na_filter.generated" || ! -r "$cur" ]] || hand_lines "$cur" "$STATE_DIR/na_filter.generated" "$NFT_NEW" || true
+    } | awk '!seen[$0]++'
+    rm -rf "${tmp:?}"
+}
+local_rules_guard() {
+    local cur="$CONF_DIR/na_filter.nft" lost mark
+    lost="$(local_rules_lost "$cur")" || lost=""
+    if [[ -z "$lost" && -r "$cur" ]]; then
+        # правка есть, а по ссылкам её не видно (эталона от прошлой версии нет) — хотя бы сказать
+        mark="$(sed -n 's/^nft_sha256=//p' "$STATE_DIR/protect.installed" 2>/dev/null | tail -n 1 || true)"
+        [[ -z "$mark" || "$(sha256sum "$cur" | awk '{print $1}')" == "$mark" ]] \
+            || warn "$cur правлен руками после прошлого прогона; своих адресов, портов и наборов в нём не нашёл. Прежний файл — в $BACKUP"
+    fi
+    [[ -n "$lost" ]] || return 0
+    warn "в действующем файрволе есть своё — вписано руками в na_filter.nft или в живую таблицу, в новом файле его не будет:"
+    awk -F'\t' '{ print "      " ($1 == "set" ? "набор " $2 : $1 == "chain" ? "цепочка " $2 : ($1 == "input" ? "" : "[" $1 "] ") $2) }' <<<"$lost" >&2
+    case "${NA_LOCAL_RULES:-}" in
+        drop) warn "NA_LOCAL_RULES=drop — не переношу"; return 0 ;;
+        keep) if [[ "$DRY_RUN" == 1 ]]; then info "DRY-RUN: NA_LOCAL_RULES=keep перенёс бы их в $NA_INCLUDE_DIR"; return 0; fi
+              if keep_local_rules "$lost" "$cur"; then return 0; fi ;;
+        *)  [[ "$DRY_RUN" != 1 ]] || { info "DRY-RUN: настоящий прогон на этом остановится (NA_LOCAL_RULES=keep|drop)"; return 0; }
+            if [[ -t 0 && -z "${REMNAWAVE_NONINTERACTIVE:-}" ]] && confirm "Перенести их в $NA_INCLUDE_DIR и продолжить?"; then
+                if keep_local_rules "$lost" "$cur"; then return 0; fi
+            fi ;;
+    esac
+    rm -f "$NFT_NEW"
+    err "остановлено до изменений файрвола: действующие правила прежние. Перенести свои правила в $NA_INCLUDE_DIR (встанут сразу после whitelist) и продолжить — NA_LOCAL_RULES=keep; больше не нужны — NA_LOCAL_RULES=drop"
+    exit 4
+}
+[[ -z "${NA_LOCAL_RULES:-}" || "$NA_LOCAL_RULES" == keep || "$NA_LOCAL_RULES" == drop ]] || { err "NA_LOCAL_RULES='$NA_LOCAL_RULES' — ожидается keep|drop"; exit 1; }
+local_rules_guard
 
 # ─── Проверка синтаксиса ДО применения ───────────────────────────────────────
 chmod 0644 "$NFT_NEW"
@@ -1598,6 +2034,7 @@ if ! nft -c -f "$NFT_NEW"; then
     exit 1
 fi
 ok "nft -c: синтаксис валиден"
+crowdsec_step
 
 # ─── Бюджет журнала под лог анти-скана (issue #35) ───────────────────────────
 # Тулкит одной рукой включает поток `[na portscan]`, другой (optimize) ограничивает
@@ -1704,10 +2141,11 @@ snapshot_bans
 # Был ли сейфти взведён ДО нас (прошлый неинтерактивный прогон без подтверждения):
 # arm_safety его перевзводит, и при отказе nft -f его надо вернуть, а не снять.
 SAFETY_PRE=0
-{ systemctl is-active --quiet na-fw-safety.timer 2>/dev/null \
-  || { [[ -f "$STATE_DIR/na-fw-safety.pid" ]] && kill -0 "$(cat "$STATE_DIR/na-fw-safety.pid" 2>/dev/null)" 2>/dev/null; }; } && SAFETY_PRE=1
+{ systemctl is-active --quiet na-fw-safety.timer 2>/dev/null || na_safety_pid "$STATE_DIR/na-fw-safety.pid" >/dev/null; } && SAFETY_PRE=1
+: > "$STATE_DIR/protect.applying"   # na-fw confirm: правила меняются прямо сейчас
 arm_safety
 if ! nft -f "$NFT_NEW"; then
+    rm -f "$STATE_DIR/protect.applying"
     # Ядро отвергло транзакцию целиком — живая таблица осталась прежней. Взведённый сейфти
     # через SAFETY_DELAY снёс бы её И выключил автозагрузку: нода, которой ре-ран не
     # изменил ничего, осталась бы без защиты. Чужой (прошлого прогона) сейфти — оставляем.
@@ -1717,13 +2155,14 @@ if ! nft -f "$NFT_NEW"; then
     err "nft -f не применил ruleset (ядро отвергло транзакцию) — живые правила и файл автозагрузки прежние. Отвергнутый ruleset: $NFT_REJECTED"
     exit 1
 fi
+rm -f "$STATE_DIR/protect.applying"
 backup_file "$NFT_FILE" "$BACKUP"
 mv -f "$NFT_NEW" "$NFT_FILE"
+cp -f "$NFT_FILE" "$STATE_DIR/na_filter.generated" 2>/dev/null || true   # эталон: чем файл был до ручных правок
 rm -f "$NFT_REJECTED" 2>/dev/null || true
 # хэш файла автозагрузки: ручная правка na_filter.nft видна в na-diagnose (ре-ран её сотрёт)
 NFT_SHA="$(sha256sum "$NFT_FILE" 2>/dev/null | awk '{print $1}')"
 ok "nftables na_filter применён"
-restore_bans
 # новый руллсет применён → прошлое срабатывание сейфти больше не актуально
 rm -f "$STATE_DIR/safety-fired.last" 2>/dev/null || true
 
@@ -1735,7 +2174,9 @@ cat > /etc/systemd/system/na-firewall.service <<EOF
 [Unit]
 Description=node-accelerator nftables (na_filter)
 DefaultDependencies=no
-After=local-fs.target
+# после nftables.service: включённый дистрибутивный юнит начинает с flush ruleset, и если он
+# грузился вторым, правила исчезали на каждом буте при «зелёном» na-firewall
+After=local-fs.target nftables.service
 Wants=network-pre.target
 Before=network-pre.target shutdown.target
 Conflicts=shutdown.target
@@ -1745,7 +2186,13 @@ Type=oneshot
 RemainAfterExit=yes
 $SP_MODPROBE
 ExecStart=/usr/sbin/nft -f $NFT_FILE
+# последние удачные списки fleet-sync и блок-листов: файл выше создаёт их пустыми, и до
+# первого тика (а при лежащей панели — неограниченно) нода жила без них
+ExecStartPost=-/usr/sbin/nft -f $STATE_DIR/fleet.nft
+ExecStartPost=-/usr/sbin/nft -f $STATE_DIR/blocklist.nft
 ExecReload=/usr/sbin/nft -f $NFT_FILE
+ExecReload=-/usr/sbin/nft -f $STATE_DIR/fleet.nft
+ExecReload=-/usr/sbin/nft -f $STATE_DIR/blocklist.nft
 
 [Install]
 WantedBy=multi-user.target
@@ -1766,7 +2213,17 @@ else
     fi
 fi
 systemctl daemon-reload
-systemctl enable na-firewall.service >/dev/null 2>&1 || true
+systemctl enable na-firewall.service >/dev/null 2>&1 || warn "na-firewall.service не включился — после ребута правил не будет (systemctl enable na-firewall)"
+# Первый прогон: юнит ещё ни разу не запускался. До v4.4 он так и оставался enabled/inactive:
+# `systemctl reload na-firewall` отвечал ошибкой, а поднимает ли юнит правила, выяснялось на
+# ребуте. Запуск грузит тот же файл (одной транзакцией); активный юнит start не трогает.
+systemctl start na-firewall.service >/dev/null 2>&1 || warn "na-firewall.service не стартовал — journalctl -u na-firewall.service (правила сейчас загружены напрямую)"
+restore_bans
+# наборы, которые наполняют таймеры, — из последней удачной копии, не дожидаясь тика
+[[ "$FLEET_ON" == "1" ]] || rm -f "$STATE_DIR/fleet.nft"
+[[ "$ENABLE_BLOCKLISTS" == "1" ]] || rm -rf "${STATE_DIR:?}/blocklist.nft" "${STATE_DIR:?}/blocklist.d"
+for _f in fleet blocklist; do [[ -s "$STATE_DIR/$_f.nft" ]] && { nft -f "$STATE_DIR/$_f.nft" 2>/dev/null || true; }; done
+unset _f
 # Дистрибутивный nftables.service НЕ включаем (до v4.1.2 включали «для персиста»):
 # его конфиг /etc/nftables.conf тулкит не пишет, а дефолтный шаблон начинается с
 # `flush ruleset` и ExecStop у юнита = `nft flush ruleset` — любой stop/restart/reload
@@ -1775,32 +2232,356 @@ systemctl enable na-firewall.service >/dev/null 2>&1 || true
 # ни на первом прогоне, ни на ре-ране.
 ok "na-firewall.service включён (правила переживут reboot — если не сработает сейфти-таймер: он теперь снимает и автозагрузку)"
 
+FW_DONE=1
 fi  # ═══ конец блока файрвола (FW_MODE=skip его пропускает) ═══
+# Ошибка внутри $(( )) обрывает весь блок выше и продолжает прогон мимо set -e — «Готово» было бы неправдой
+if [[ "$FW_MODE" != "skip" && "${FW_DONE:-0}" != 1 ]]; then
+    err "прогон оборвался внутри блока файрвола (см. ошибку выше) — новые правила НЕ применены, настройки не сохранены"
+    exit 1
+fi
 
 # ═══ v3.0 МОДУЛИ: fleet-sync · blocklists · ctguard ═══════════════════════════
-# Зависимости только под включённые модули (jq — fleet/blocklists, conntrack — ctguard).
-_dep_list=()
-{ [[ "$FLEET_ON" == "1" ]] || [[ "$ENABLE_BLOCKLISTS" == "1" && "$FW_MODE" != "skip" ]]; } && _dep_list+=(jq)
-[[ "$ENABLE_CTGUARD" == "1" ]] && _dep_list+=(conntrack)
-if [[ "${#_dep_list[@]}" -gt 0 ]]; then
-    apt_install "${_dep_list[@]}" || warn "не доустановил зависимости: ${_dep_list[*]}"
+
+# Хелперы, которые остаются на ноде, — самостоятельные скрипты: каталога с библиотекой рядом с ними
+# может не быть (curl|bash гоняет модули из временной папки), поэтому общие функции из common.sh
+# вшиваются в них через `declare -f`.
+write_fleet_sync() {
+    {
+        echo '#!/usr/bin/env bash'
+        echo '# na-fleet-sync — держит адреса нод флота в nft-наборах na_fleet_v4/v6 (ставит protect.sh,'
+        echo '# снимает rollback). Функции ниже вшиты из lib/common.sh.'
+        declare -f ip4_ok ip6_ok v6_full_stream nft_set_replace
+        cat <<'FSYNC'
+# Наборы принимаются сразу после whitelist. Источник (из /etc/node-accelerator/fleet.env):
+#   1) REMNAWAVE_NODES_URL — статический список БЕЗ токена панели на ноде: JSON того же
+#      вида, что /api/nodes, ИЛИ plain-text «адрес на строку» (# — комментарий).
+#   2) REMNAWAVE_URL + REMNAWAVE_TOKEN — GET /api/nodes по Bearer. Токен уходит ТОЛЬКО
+#      на заданный оператором URL. CADDY_AUTH_API_TOKEN (опц.) → X-Api-Key для Caddy
+#      Security / Tiny Auth перед панелью.
+# Fail-safe: источник недоступен, ответ оборван или не разобран → прошлый список НЕ трогаем
+# (last-known-good). Набор меняется целиком (nft_set_replace), а удачный список ложится и на диск
+# (fleet.nft): его поднимает na-firewall.service, не дожидаясь панели. Успех отмечается в
+# fleet-sync.last — na-diagnose показывает его возраст (протухший токен виден, а не молчит).
+set -u
+export LC_ALL=C
+umask 077   # адреса флота — не для всех пользователей ноды
+TAG=na-fleet-sync
+ENVF=/etc/node-accelerator/fleet.env
+STATE=/var/lib/node-accelerator
+STAMP="$STATE/fleet-sync.last"
+SNAP="$STATE/fleet.nft"
+NAMES="$STATE/fleet-names"   # «имя адрес» последнего удачного разрешения
+MAX=2000
+log() { logger -t "$TAG" "$*"; }
+[ -r "$ENVF" ] || { log "нет $ENVF — выкл"; exit 0; }
+# shellcheck disable=SC1090
+. "$ENVF"
+URL="${REMNAWAVE_URL:-}"; TOKEN="${REMNAWAVE_TOKEN:-}"; NURL="${REMNAWAVE_NODES_URL:-}"
+CADDY="${CADDY_AUTH_API_TOKEN:-}"
+{ [ -n "$NURL" ] || { [ -n "$URL" ] && [ -n "$TOKEN" ]; }; } || { log "источник не задан — выкл"; exit 0; }
+command -v curl >/dev/null 2>&1 || { log "нет curl"; exit 1; }
+nft list set inet na_filter na_fleet_v4 >/dev/null 2>&1 || { log "сет na_fleet нет (protect без fleet) — выкл"; exit 0; }
+
+has_elems() { nft list set inet na_filter "$1" 2>/dev/null | awk '/elements = \{/ { f = 1 } END { exit !f }'; }
+# источник подвёл: список остаётся прежним; а если наборы пусты (таблицу перезагрузили руками) —
+# поднимаем их из последней удачной копии
+keep() {
+    log "$* — last-known-good"
+    if [ -s "$SNAP" ] && ! has_elems na_fleet_v4 && ! has_elems na_fleet_v6 && nft -f "$SNAP" 2>/dev/null; then
+        log "наборы были пусты — подняты из копии $SNAP"
+    fi
+    exit 0
+}
+# в журнал — URL без userinfo и query: README сам предлагает закрывать список basic-auth'ом
+# (https://user:pass@host/nodes.json), бывают и подписанные ссылки (?sig=…), а журнал читает кто
+# угодно с доступом к journalctl — секрет повторялся бы там каждый тик
+redact_url() { printf '%s' "$1" | sed -E 's|[?#].*$|?***|; s|^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@|\1***@|'; }   # до последней @: в пароле она тоже бывает
+
+TMP="$(mktemp -d)" && [ -d "$TMP" ] || { logger -t "$TAG" "не создан временный каталог (диск полон?)"; exit 1; }
+trap 'rm -rf "$TMP"' EXIT
+# Секреты — в ФАЙЛАХ внутри 0700-каталога, а не в argv: аргументы процесса видны всей системе
+# через /proc/<pid>/cmdline на всё время запроса. Токены — файлом заголовков, URL (с тем самым
+# basic-auth и подписью) — файлом конфигурации curl.
+HDRF="$TMP/hdr"; CFG="$TMP/curl.cfg"
+: > "$HDRF"
+[ -n "$CADDY" ] && printf 'X-Api-Key: %s\n' "$CADDY" >> "$HDRF"
+# curl срезает Authorization на кросс-хост редиректе, но кастомный X-Api-Key — НЕТ:
+# с -L токен Caddy утёк бы на хост-цель редиректа. При заданном токене редиректы НЕ
+# следуем (оператор задаёт финальный https-URL сам). Без токена -L оставляем, но
+# --proto-redir '=https' не даёт редиректу увести фетч списка нод на cleartext http.
+if [ -n "$NURL" ]; then
+    SRC="$NURL"
+    FS_REDIR=(-L --max-redirs 3 --proto-redir '=https')
+    [ -n "$CADDY" ] && FS_REDIR=(--max-redirs 0 --proto-redir '=https')
+else
+    command -v jq >/dev/null 2>&1 || { log "нет jq (нужен для /api/nodes)"; exit 1; }
+    SRC="${URL%/}/api/nodes"
+    FS_REDIR=()
+    { printf 'Authorization: Bearer %s\n' "$TOKEN"; printf 'Accept: application/json\n'; } >> "$HDRF"
 fi
+CURL_HDR=(); [ -s "$HDRF" ] && CURL_HDR=(-H @"$HDRF")
+u="${SRC//\\/\\\\}"; printf 'url = "%s"\n' "${u//\"/\\\"}" > "$CFG"
+# ulimit: --max-filesize у curl до 8.4 не действует на ответ без Content-Length
+HTTP="$(ulimit -f 8192; curl -fsS "${FS_REDIR[@]}" --connect-timeout 10 --max-time 30 --max-filesize 8388608 -K "$CFG" \
+        "${CURL_HDR[@]}" -o "$TMP/r" -w '%{http_code}' 2>/dev/null)"; RC=$?
+# код curl важен и при 200: оборванный ответ уже отдал статус, и кусок списка заменял весь список
+{ [ "$RC" -eq 0 ] && [ "$HTTP" = 200 ] && [ -s "$TMP/r" ]; } \
+    || keep "источник недоступен (curl=$RC, HTTP=${HTTP:-нет}) $(redact_url "$SRC")"
+
+# ── разбор: JSON (/api/nodes и его копия) или plain-text ──
+sed -i '1s/^\xEF\xBB\xBF//' "$TMP/r"   # BOM из Windows-редактора прилипал к первому адресу
+case "$(tr -d ' \t\r\n' < "$TMP/r" | head -c 1)" in
+    '{'|'[')
+        command -v jq >/dev/null 2>&1 || keep "ответ — JSON, а jq нет (apt install jq)"
+        jq -r '.. | objects | .address? // empty | strings' "$TMP/r" > "$TMP/addr" 2>/dev/null || keep "JSON не разобран" ;;
+    '<')
+        keep "пришла HTML-страница (вход в панель?), а не список нод" ;;
+    *)
+        [ -n "$NURL" ] || keep "ответ /api/nodes — не JSON"
+        # CRLF-файлы (Windows/панель/CDN) иначе оставляют \r в адресе → 0 валидных навсегда
+        sed -E 's/\r$//; s/#.*$//' "$TMP/r" | awk 'NF { print $1 }' > "$TMP/addr" ;;
+esac
+sort -u -o "$TMP/addr" "$TMP/addr"
+[ "$(wc -l < "$TMP/addr")" -le "$MAX" ] || keep "в ответе больше $MAX адресов — это не список нод"
+
+# ── адреса и имена ──
+: > "$TMP/v4"; : > "$TMP/v6"; : > "$TMP/names"
+bad=0; lost=""; stale=""; dns_fail=0
+while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    case "$a" in
+        # подсети не берём: опечатка в источнике открыла бы ноду целому диапазону
+        */*) bad=$((bad+1)); continue ;;
+        *:*) if ip6_ok "$a"; then echo "$a" >> "$TMP/v6"; else bad=$((bad+1)); fi; continue ;;
+    esac
+    if ip4_ok "$a"; then echo "$a" >> "$TMP/v4"; continue; fi
+    # имя: буква обязательна (1.2.3.400 — опечатка в адресе, а не имя)
+    case "$a" in *[!A-Za-z0-9._-]*|[.-]*) bad=$((bad+1)); continue ;; *[A-Za-z]*) ;; *) bad=$((bad+1)); continue ;; esac
+    got=""
+    # три отказа подряд — лежит резолвер: дальше не спрашиваем, иначе тик ждал бы таймаут на каждом имени
+    if [ "$dns_fail" -lt 3 ]; then
+        got="$(timeout 10 getent ahosts "$a" 2>/dev/null | awk '{ print $1 }' | sort -u)"
+        if [ -n "$got" ]; then dns_fail=0; else dns_fail=$((dns_fail+1)); fi
+    fi
+    # не разрешилось — берём прошлые адреса этого имени: до v4.4 нода с таким именем молча выпадала из whitelist
+    if [ -z "$got" ]; then
+        got="$(awk -v n="$a" '$1 == n { print $2 }' "$NAMES" 2>/dev/null)"
+        if [ -n "$got" ]; then stale="$stale $a"; else lost="$lost $a"; fi
+    fi
+    for x in $got; do
+        if ip4_ok "$x"; then echo "$x" >> "$TMP/v4"; elif ip6_ok "$x"; then echo "$x" >> "$TMP/v6"; else continue; fi
+        printf '%s %s\n' "$a" "$x" >> "$TMP/names"
+    done
+done < "$TMP/addr"
+sort -u -o "$TMP/v4" "$TMP/v4"
+# один IPv6 в двух записях (2001:db8::1 и 2001:0db8::1) nft считает повтором и отвергает весь список
+paste -d' ' <(v6_full_stream < "$TMP/v6") "$TMP/v6" | sort -u -k1,1 | cut -d' ' -f2 | awk 'NF' > "$TMP/v6.u"
+{ [ -s "$TMP/v4" ] || [ -s "$TMP/v6.u" ]; } || keep "в ответе нет ни одного адреса (строк не с адресами: $bad)"
+err="$({ nft_set_replace inet na_filter na_fleet_v4 < "$TMP/v4" && nft_set_replace inet na_filter na_fleet_v6 < "$TMP/v6.u"; } 2>&1)" \
+    || keep "nft не принял список: $err"
+{
+    echo "flush set inet na_filter na_fleet_v4"
+    [ -s "$TMP/v4" ] && echo "add element inet na_filter na_fleet_v4 { $(paste -sd, "$TMP/v4") }"
+    echo "flush set inet na_filter na_fleet_v6"
+    [ -s "$TMP/v6.u" ] && echo "add element inet na_filter na_fleet_v6 { $(paste -sd, "$TMP/v6.u") }"
+} > "$TMP/upd.nft"
+# копия на диск — через переименование: ребут посреди записи не должен оставить половину файла
+put() { cp "$1" "$2.new" && mv -f "$2.new" "$2"; }
+mkdir -p "$STATE"
+put "$TMP/upd.nft" "$SNAP"; put "$TMP/names" "$NAMES"
+date +%s > "$STAMP"; chmod 0644 "$STAMP"
+msg="whitelist нод обновлён: $(wc -l < "$TMP/v4") v4 + $(wc -l < "$TMP/v6.u") v6 (из $(redact_url "$SRC"))"
+[ "$bad" -gt 0 ] && msg="$msg; пропущено строк не с адресами: $bad"
+[ -n "$stale" ] && msg="$msg; не разрешились, взяты прошлые адреса:$stale"
+[ -n "$lost" ] && msg="$msg; не разрешились:$lost"
+log "$msg"
+FSYNC
+    } > /usr/local/sbin/na-fleet-sync
+    chmod +x /usr/local/sbin/na-fleet-sync
+}
+
+write_blocklist_update() {
+    {
+        echo '#!/usr/bin/env bash'
+        echo '# na-blocklist-update — обновляет nft-наборы blocklist_v4/v6 из публичных threat-фидов (ставит'
+        echo '# protect.sh, снимает rollback). Функции ниже вшиты из lib/common.sh.'
+        declare -f ip6_ok v6_full_stream nft_set_replace
+        cat <<'BLUP'
+# Источники: Spamhaus DROP (json v4+v6), FireHOL Level 1 (v4), опц. Tor exit-list.
+# Плюс /etc/node-accelerator/custom-blocklist.txt (локальные дополнения оператора).
+# У каждого фида своя копия на диске (blocklist.d/<фид>.v4|v6): меняется, только когда фид скачался
+# и разобрался целиком, а набор — это объединение копий. До v4.4 всё сливалось в один файл: лежащий
+# Spamhaus при живом FireHOL просто пропадал из набора, а журнал писал «обновлён». v4 и v6 уходят в
+# nft порознь — ошибка в одном семействе не держит другое. Удачный набор ложится в blocklist.nft:
+# его поднимает na-firewall.service, не дожидаясь первого тика.
+set -u
+export LC_ALL=C
+TAG=na-blocklist
+BLOCK_TOR_FLAG="${1:-0}"
+CUSTOM=/etc/node-accelerator/custom-blocklist.txt
+STATE=/var/lib/node-accelerator
+D="$STATE/blocklist.d"
+log() { logger -t "$TAG" "$*"; }
+nft list set inet na_filter blocklist_v4 >/dev/null 2>&1 || { log "сет blocklist нет — выкл"; exit 0; }
+command -v curl >/dev/null 2>&1 || { log "нет curl"; exit 1; }
+TMP="$(mktemp -d)" && [ -d "$TMP" ] || { logger -t "$TAG" "не создан временный каталог (диск полон?)"; exit 1; }
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$D"
+
+# clean4 — строки → «адрес-сети-числом длина». Берём запись ЦЕЛИКОМ (выдирание подстрокой делало из
+# ::ffff:1.2.3.4 блок на 1.2.3.4). Приватные, CGNAT, loopback и 224.0.0.0/3 — молча мимо: их и так
+# режет анти-спуф, а FireHOL L1 перечисляет их намеренно. Остальное шире /8 — отказ: одна строка
+# `x.x.x.x/0` в custom-blocklist.txt или в испорченном фиде заблокировала бы весь интернет.
+clean4() {
+    awk -v note="$TMP/note" '
+        { sub(/[#;].*/, ""); gsub(/\r/, ""); if (!NF || $1 ~ /:/) next
+          p = 32
+          if ($1 !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) { junk++; next }
+          if (split($1, s, "/") == 2) p = s[2] + 0
+          split(s[1], o, ".")
+          if (o[1] > 255 || o[2] > 255 || o[3] > 255 || o[4] > 255 || p > 32) { junk++; next }
+          if (o[1] >= 224) next
+          if (p < 8) { wide++; next }
+          if (o[1] == 0 || o[1] == 10 || o[1] == 127 || (o[1] == 100 && o[2] >= 64 && o[2] <= 127) || (o[1] == 169 && o[2] == 254) || (o[1] == 172 && o[2] >= 16 && o[2] <= 31) || (o[1] == 192 && o[2] == 168)) next
+          ip = ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4]
+          ip -= ip % (2 ^ (32 - p))
+          printf "%.0f %d\n", ip, p }
+        END { printf "%d %d\n", wide, junk > note }'
+}
+# merge4 — «число длина» → список для nft без вложенных сетей: адрес одного фида внутри сети другого
+# старые nft считают наложением интервалов, да и набор так вдвое короче
+merge4() {
+    sort -k1,1n -k2,2n | awk '
+        $1 < end { next }
+        { end = $1 + 2 ^ (32 - $2)
+          a = int($1 / 16777216); r = $1 - a * 16777216; b = int(r / 65536); r -= b * 65536; c = int(r / 256)
+          printf "%d.%d.%d.%d%s\n", a, b, c, r - c * 256, ($2 < 32 ? "/" $2 : "") }'
+}
+# clean6/merge6 — то же для IPv6: «32 hex-цифры сети длина». Источником снаружи бывает только 2000::/3
+MASK6='function mask(h, p,   k, m, d) {
+           k = int(p / 4); if (p % 4 == 0) return substr(h, 1, k) substr("00000000000000000000000000000000", 1, 32 - k)
+           m = 2 ^ (4 - p % 4); d = index("0123456789abcdef", substr(h, k + 1, 1)) - 1
+           return substr(h, 1, k) substr("0123456789abcdef", d - d % m + 1, 1) substr("00000000000000000000000000000000", 1, 31 - k) }'
+clean6() {
+    sed -E 's/[#;].*//; s/\r//g' | awk '$1 ~ /:/ { print $1 }' | {
+        junk=0
+        while IFS= read -r t; do if ip6_ok "$t"; then printf '%s\n' "$t"; else junk=$((junk+1)); fi; done
+        echo "junk $junk"
+    } | v6_full_stream | awk -v note="$TMP/note" "$MASK6"'
+        $1 == "junk" { junk = $2; next }
+        { p = 128; if (split($1, s, "/") == 2) p = s[2] + 0
+          h = s[1]; gsub(/:/, "", h)
+          if (p < 19) { wide++; next }
+          if (h !~ /^[23]/) next
+          print mask(h, p), p }
+        END { printf "%d %d\n", wide, junk > note }'
+}
+merge6() {
+    sort -k1,1 -k2,2n | awk "$MASK6"'
+        last != "" && $2 >= lp && mask($1, lp) == last { next }
+        { last = $1; lp = $2; out = substr($1, 1, 4)
+          for (i = 5; i <= 29; i += 4) out = out ":" substr($1, i, 4)
+          print out ($2 < 128 ? "/" $2 : "") }'
+}
+rows() { grep -c . "$1" 2>/dev/null || true; }   # на пустом файле grep -c сам печатает 0 (и rc=1)
+say_note() {   # say_note <откуда> — что clean4/clean6 отбросили
+    local wide=0 junk=0
+    read -r wide junk < "$TMP/note" 2>/dev/null || true
+    [ "${wide:-0}" -gt 0 ] && log "$1: отброшено $wide префиксов шире /8 (v6 — /19): ошибка фида или опечатка"
+    [ "${junk:-0}" -gt 0 ] && log "$1: не разобрано строк: $junk"
+    return 0
+}
+
+stale=""
+feed() {   # feed <имя> <4|6> <json|text> <url>
+    local copy="$D/$1.v$2" rc
+    # только https, в том числе на редиректах: подменённый по пути фид блокирует кого угодно
+    # ulimit: --max-filesize у curl до 8.4 не действует на ответ без Content-Length
+    ( ulimit -f 32768; curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 10 \
+        --max-time 60 --max-filesize 33554432 -o "$TMP/raw" "$4" ) 2>/dev/null; rc=$?
+    if [ "$rc" = 0 ]; then
+        if [ "$3" = json ]; then jq -r '.cidr // empty' "$TMP/raw" > "$TMP/lst" 2>/dev/null || rc="битый JSON"
+        else cp "$TMP/raw" "$TMP/lst"; fi
+    fi
+    if [ "$rc" = 0 ]; then
+        "clean$2" < "$TMP/lst" > "$TMP/clean"
+        if [ -s "$TMP/clean" ]; then
+            say_note "фид $1 (v$2)"
+            cp "$TMP/clean" "$copy.new" && mv -f "$copy.new" "$copy" && return 0
+        fi
+        rc="ни одной записи"
+    fi
+    stale="$stale $1(v$2)"
+    if [ -s "$copy" ]; then log "фид $1 (v$2) не обновился: $rc — действует копия от $(date -r "$copy" '+%F %R'), записей: $(rows "$copy")"
+    else log "фид $1 (v$2) не скачался: $rc — прошлой копии нет"; fi
+}
+if command -v jq >/dev/null 2>&1; then
+    feed spamhaus 4 json https://www.spamhaus.org/drop/drop_v4.json
+    feed spamhaus 6 json https://www.spamhaus.org/drop/drop_v6.json
+else
+    stale=" spamhaus"; log "нет jq — Spamhaus DROP не обновляется (apt install jq)"
+fi
+feed firehol 4 text https://iplists.firehol.org/files/firehol_level1.netset
+if [ "$BLOCK_TOR_FLAG" = 1 ]; then feed tor 4 text https://check.torproject.org/torbulkexitlist; else rm -f "$D/tor.v4"; fi
+# локальные дополнения оператора (v4 и v6 вперемешку) — читаются заново на каждом прогоне
+: > "$TMP/custom.v4"; : > "$TMP/custom.v6"
+if [ -r "$CUSTOM" ]; then
+    clean4 < "$CUSTOM" > "$TMP/custom.v4"; say_note "$CUSTOM (v4)"
+    clean6 < "$CUSTOM" > "$TMP/custom.v6"; say_note "$CUSTOM (v6)"
+fi
+
+apply() {   # apply <4|6> — набор семейства целиком
+    local set="$TMP/set$1" err
+    cat "$D"/*.v"$1" "$TMP/custom.v$1" 2>/dev/null | "merge$1" > "$set"
+    if [ ! -s "$set" ]; then
+        [ "$1" = 4 ] && log "0 v4-записей (фиды недоступны?) — last-known-good"
+        return 1
+    fi
+    if err="$(nft_set_replace inet na_filter "blocklist_v$1" < "$set" 2>&1)"; then
+        { echo "flush set inet na_filter blocklist_v$1"
+          echo "add element inet na_filter blocklist_v$1 { $(paste -sd, "$set") }"; } > "$D/live$1.nft"
+        return 0
+    fi
+    log "blocklist_v$1: nft не принял список — last-known-good: $err"
+    # замена в два шага (nft 0.9.3) могла оставить набор пустым — возвращаем прошлый удачный
+    nft list set inet na_filter "blocklist_v$1" 2>/dev/null | awk '/elements = \{/ { f = 1 } END { exit !f }' \
+        || { [ -s "$D/live$1.nft" ] && nft -f "$D/live$1.nft" 2>/dev/null; }
+    return 1
+}
+ok=0
+apply 4 && ok=1
+apply 6 && ok=1
+[ "$ok" = 1 ] || exit 0
+cat "$D"/live[46].nft > "$STATE/blocklist.nft.new" 2>/dev/null && mv -f "$STATE/blocklist.nft.new" "$STATE/blocklist.nft"
+# возраст набора — по самому старому фиду: свежий FireHOL не должен скрывать давно мёртвый Spamhaus
+date +%s > "$STATE/blocklist.last"
+for f in "$D"/*.v4 "$D"/*.v6; do [ -e "$f" ] && stat -c %Y "$f"; done | sort -n | head -n 1 > "$TMP/oldest"
+[ -s "$TMP/oldest" ] && cat "$TMP/oldest" > "$STATE/blocklist.last"
+log "blocklist обновлён: $(rows "$TMP/set4") v4 + $(rows "$TMP/set6") v6${stale:+; из прошлых копий или без них:$stale}"
+BLUP
+    } > /usr/local/sbin/na-blocklist-update
+    chmod +x /usr/local/sbin/na-blocklist-update
+}
 
 # ── Fleet auto-sync: ноды флота из Remnawave-панели → nft-сет na_fleet_* ──────
 if [[ "$FLEET_ON" == "1" ]]; then
     title "Fleet auto-sync (ноды флота → whitelist)"
     if [[ -n "$REMNAWAVE_NODES_URL" ]] || [[ -n "$REMNAWAVE_URL" && -n "$REMNAWAVE_TOKEN" ]]; then
-        umask 077; mkdir -p "$CONF_DIR"
         # fleet.env хелпер подключает через `.` от root каждые 5 минут: до v4.2 значения
         # писались как есть, и токен вида `abc;cmd` исполнял cmd, а `abc def` молча давал
         # пустой токен (синк навсегда на last-known-good). Набор символов токена проверен в
-        # валидации (до применения), значения пишем в экранированном виде (%q).
-        {
-            [[ -z "$REMNAWAVE_URL"            ]] || printf 'REMNAWAVE_URL=%q\n' "$REMNAWAVE_URL"
-            [[ -z "$REMNAWAVE_TOKEN"          ]] || printf 'REMNAWAVE_TOKEN=%q\n' "$REMNAWAVE_TOKEN"
-            [[ -z "$REMNAWAVE_NODES_URL"      ]] || printf 'REMNAWAVE_NODES_URL=%q\n' "$REMNAWAVE_NODES_URL"
-            [[ -z "$CADDY_AUTH_API_TOKEN"     ]] || printf 'CADDY_AUTH_API_TOKEN=%q\n' "$CADDY_AUTH_API_TOKEN"
-        } > "$CONF_DIR/fleet.env"
+        # валидации (до применения), значения пишем в экранированном виде (%q). umask — в
+        # подоболочке: до v4.4 он доставался всему остатку прогона, и юниты systemd с хелперами
+        # ложились с правами 0600.
+        (
+            umask 077; mkdir -p "$CONF_DIR"
+            {
+                [[ -z "$REMNAWAVE_URL"            ]] || printf 'REMNAWAVE_URL=%q\n' "$REMNAWAVE_URL"
+                [[ -z "$REMNAWAVE_TOKEN"          ]] || printf 'REMNAWAVE_TOKEN=%q\n' "$REMNAWAVE_TOKEN"
+                [[ -z "$REMNAWAVE_NODES_URL"      ]] || printf 'REMNAWAVE_NODES_URL=%q\n' "$REMNAWAVE_NODES_URL"
+                [[ -z "$CADDY_AUTH_API_TOKEN"     ]] || printf 'CADDY_AUTH_API_TOKEN=%q\n' "$CADDY_AUTH_API_TOKEN"
+            } > "$CONF_DIR/fleet.env"
+        )
         chmod 0600 "$CONF_DIR/fleet.env"; chown root:root "$CONF_DIR/fleet.env" 2>/dev/null || true
         if [[ -n "$REMNAWAVE_NODES_URL" ]]; then
             ok "источник нод сохранён в $CONF_DIR/fleet.env (NODES_URL — без API-токена на ноде)"
@@ -1810,102 +2591,7 @@ if [[ "$FLEET_ON" == "1" ]]; then
     elif [[ -f "$CONF_DIR/fleet.env" ]]; then
         info "использую сохранённый $CONF_DIR/fleet.env"
     fi
-    cat > /usr/local/sbin/na-fleet-sync <<'FSYNC'
-#!/usr/bin/env bash
-# na-fleet-sync — держит адреса нод флота в nft-сете na_fleet_v4/v6 (accept сразу
-# после whitelist). Источник (из /etc/node-accelerator/fleet.env):
-#   1) REMNAWAVE_NODES_URL — статический список БЕЗ токена панели на ноде: JSON того же
-#      вида, что /api/nodes, ИЛИ plain-text «адрес на строку» (# — комментарий).
-#   2) REMNAWAVE_URL + REMNAWAVE_TOKEN — GET /api/nodes по Bearer. Токен уходит ТОЛЬКО
-#      на заданный оператором URL. CADDY_AUTH_API_TOKEN (опц.) → X-Api-Key для Caddy
-#      Security / Tiny Auth перед панелью.
-# Fail-safe: источник недоступен / кривой ответ / 0 валидных IP → текущий whitelist нод
-# НЕ трогаем (last-known-good). Применение отдельной nft-транзакцией: битые данные не
-# ломают na_filter. Успех отмечается в /var/lib/node-accelerator/fleet-sync.last —
-# na-diagnose показывает возраст последнего синка (протухший токен виден, а не молчит).
-set -u
-TAG=na-fleet-sync
-ENVF=/etc/node-accelerator/fleet.env
-STAMP=/var/lib/node-accelerator/fleet-sync.last
-[ -r "$ENVF" ] || { logger -t "$TAG" "нет $ENVF — выкл"; exit 0; }
-# shellcheck disable=SC1090
-. "$ENVF"
-URL="${REMNAWAVE_URL:-}"; TOKEN="${REMNAWAVE_TOKEN:-}"; NURL="${REMNAWAVE_NODES_URL:-}"
-CADDY="${CADDY_AUTH_API_TOKEN:-}"
-{ [ -n "$NURL" ] || { [ -n "$URL" ] && [ -n "$TOKEN" ]; }; } || { logger -t "$TAG" "источник не задан — выкл"; exit 0; }
-command -v curl >/dev/null 2>&1 || { logger -t "$TAG" "нет curl"; exit 1; }
-nft list set inet na_filter na_fleet_v4 >/dev/null 2>&1 || { logger -t "$TAG" "сет na_fleet нет (protect без fleet) — выкл"; exit 0; }
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-# Секреты уходят в ФАЙЛ заголовков (внутри 0700-каталога), а не в argv: аргументы
-# процесса видны всей системе через /proc/<pid>/cmdline на всё время запроса.
-HDRF="$TMP/hdr"
-: > "$HDRF"; chmod 600 "$HDRF"
-[ -n "$CADDY" ] && printf 'X-Api-Key: %s\n' "$CADDY" >> "$HDRF"
-# В journald пишем URL без userinfo: README сам предлагает закрывать статический список
-# basic-auth'ом (https://user:pass@host/nodes.json), а лог читает кто угодно с доступом
-# к journalctl — пароль там жил бы вечно и повторялся каждый тик синка.
-redact_url() { printf '%s' "$1" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1***@#'; }
-# curl срезает Authorization на кросс-хост редиректе, но кастомный X-Api-Key — НЕТ:
-# с -L токен Caddy утёк бы на хост-цель редиректа. При заданном токене редиректы НЕ
-# следуем (оператор задаёт финальный https-URL сам). Без токена -L оставляем, но
-# --proto-redir '=https' не даёт редиректу увести фетч списка нод на cleartext http.
-FS_REDIR=(-L --max-redirs 3)
-[ -n "$CADDY" ] && FS_REDIR=(--max-redirs 0)
-if [ -n "$NURL" ]; then
-    SRC="$NURL"
-    CURL_HDR=()
-    [ -s "$HDRF" ] && CURL_HDR=(-H @"$HDRF")
-    HTTP="$(curl -fsS "${FS_REDIR[@]}" --proto-redir '=https' --max-time 15 -o "$TMP/r" -w '%{http_code}' \
-            "${CURL_HDR[@]}" "$NURL" 2>/dev/null || true)"
-else
-    command -v jq >/dev/null 2>&1 || { logger -t "$TAG" "нет jq (нужен для /api/nodes)"; exit 1; }
-    URL="${URL%/}"; SRC="$URL/api/nodes"
-    printf 'Authorization: Bearer %s\n' "$TOKEN" >> "$HDRF"
-    printf 'Accept: application/json\n' >> "$HDRF"
-    HTTP="$(curl -fsS --max-time 15 -o "$TMP/r" -w '%{http_code}' \
-            -H @"$HDRF" "$SRC" 2>/dev/null || true)"
-fi
-[ "$HTTP" = "200" ] && [ -s "$TMP/r" ] || { logger -t "$TAG" "источник недоступен (HTTP=$HTTP) — last-known-good"; exit 0; }
-: > "$TMP/addr"
-if command -v jq >/dev/null 2>&1; then
-    jq -r '.. | objects | .address? // empty' "$TMP/r" 2>/dev/null | awk 'NF' >> "$TMP/addr" || true
-fi
-if [ ! -s "$TMP/addr" ] && [ -n "$NURL" ]; then
-    # plain-text режим NODES_URL: адрес/hostname на строку (валидация/резолв ниже).
-    # s/\r$//: CRLF-файлы (Windows/панель/CDN) иначе оставляют \r в токене → 0 валидных
-    # адресов навсегда. head -n 200: кэп на случай, если по URL прилетела HTML-страница
-    # логина — не делать сотни getent-резолвов мусора каждый тик.
-    sed -E 's/\r$//; s/#.*$//' "$TMP/r" | awk 'NF{print $1}' | head -n 200 >> "$TMP/addr"
-fi
-sort -u -o "$TMP/addr" "$TMP/addr"
-[ -s "$TMP/addr" ] || { logger -t "$TAG" "в ответе нет адресов — last-known-good"; exit 0; }
-: > "$TMP/v4"; : > "$TMP/v6"
-while IFS= read -r a; do
-    [ -n "$a" ] || continue
-    if printf '%s' "$a" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then echo "$a" >> "$TMP/v4"; continue; fi
-    if printf '%s' "$a" | grep -qE '^[0-9a-fA-F:]+$' && printf '%s' "$a" | grep -q ':'; then echo "$a" >> "$TMP/v6"; continue; fi
-    getent ahostsv4 "$a" 2>/dev/null | awk '{print $1}' >> "$TMP/v4"
-    getent ahostsv6 "$a" 2>/dev/null | awk '{print $1}' >> "$TMP/v6"
-done < "$TMP/addr"
-V4="$(grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' "$TMP/v4" 2>/dev/null | sort -u | paste -sd, -)"
-V6="$(grep -E '^[0-9a-fA-F:]+$' "$TMP/v6" 2>/dev/null | grep ':' | sort -u | paste -sd, -)"
-[ -n "$V4" ] || [ -n "$V6" ] || { logger -t "$TAG" "0 валидных IP — last-known-good"; exit 0; }
-{
-    echo "flush set inet na_filter na_fleet_v4"
-    [ -n "$V4" ] && echo "add element inet na_filter na_fleet_v4 { $V4 }"
-    echo "flush set inet na_filter na_fleet_v6"
-    [ -n "$V6" ] && echo "add element inet na_filter na_fleet_v6 { $V6 }"
-} > "$TMP/upd.nft"
-n4=$(printf '%s' "$V4" | tr ',' '\n' | grep -c . || true)
-n6=$(printf '%s' "$V6" | tr ',' '\n' | grep -c . || true)
-if nft -f "$TMP/upd.nft" 2>/dev/null; then
-    mkdir -p /var/lib/node-accelerator && date +%s > "$STAMP"
-    logger -t "$TAG" "whitelist нод обновлён: ${n4} v4 + ${n6} v6 (из $(redact_url "$SRC"))"
-else
-    logger -t "$TAG" "nft apply не прошёл — last-known-good сохранён"
-fi
-FSYNC
-    chmod +x /usr/local/sbin/na-fleet-sync
+    write_fleet_sync
     cat > /etc/systemd/system/na-fleet-sync.service <<'EOF'
 [Unit]
 Description=node-accelerator fleet whitelist sync (Remnawave /api/nodes)
@@ -1926,75 +2612,20 @@ WantedBy=timers.target
 EOF
     systemctl daemon-reload
     systemctl enable --now na-fleet-sync.timer >/dev/null 2>&1 || true
-    /usr/local/sbin/na-fleet-sync >/dev/null 2>&1 || true
+    # первый синк — самим юнитом и в фоне: прямой вызов отсюда шёл наперегонки с тиком таймера
+    # (поздний ответ перезаписывал свежий) и съедал окно сейфти, пока панель молчит
+    systemctl start --no-block na-fleet-sync.service >/dev/null 2>&1 || true
     ok "fleet-sync включён (интервал $FLEET_SYNC_INTERVAL). Лог: journalctl -t na-fleet-sync"
+elif [[ "$FW_MODE" != "skip" && -f /etc/systemd/system/na-fleet-sync.timer ]]; then
+    systemctl disable --now na-fleet-sync.timer >/dev/null 2>&1 || true
+    info "fleet-sync выключен — таймер снят$([[ -f "$CONF_DIR/fleet.env" ]] && echo "; $CONF_DIR/fleet.env с доступом к панели оставлен: не нужен — удали")"
 fi
 
 # ── Статич-блоклисты: Spamhaus DROP + FireHOL L1 [+ Tor] → nft-сет blocklist_* ─
 # (при FW_MODE=skip сеты blocklist_* не существуют — модуль пропускается, info выше)
 if [[ "$ENABLE_BLOCKLISTS" == "1" && "$FW_MODE" != "skip" ]]; then
     title "Статич-блоклисты (Spamhaus DROP / FireHOL L1$([[ "$BLOCK_TOR" == "1" ]] && echo ' / Tor'))"
-    cat > /usr/local/sbin/na-blocklist-update <<'BLUP'
-#!/usr/bin/env bash
-# na-blocklist-update — обновляет nft-сеты blocklist_v4/v6 из публичных threat-фидов.
-# Источники: Spamhaus DROP (json v4+v6), FireHOL Level 1 (v4), опц. Tor exit-list.
-# Плюс /etc/node-accelerator/custom-blocklist.txt (локальные дополнения оператора).
-# Bogon/private-фильтр, валидация, отдельная nft-транзакция (битый фид не ломает
-# na_filter), last-known-good при недоступности фидов.
-set -u
-TAG=na-blocklist
-BLOCK_TOR_FLAG="${1:-0}"
-CUSTOM=/etc/node-accelerator/custom-blocklist.txt
-nft list set inet na_filter blocklist_v4 >/dev/null 2>&1 || { logger -t "$TAG" "сет blocklist нет — выкл"; exit 0; }
-command -v curl >/dev/null 2>&1 || { logger -t "$TAG" "нет curl"; exit 1; }
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-fetch() { curl -fsSL --connect-timeout 10 --max-time 60 "$1" 2>/dev/null; }
-: > "$TMP/v4.raw"; : > "$TMP/v6.raw"
-# Spamhaus DROP (json). jq может не быть — тогда фид пропускается.
-if command -v jq >/dev/null 2>&1; then
-    fetch https://www.spamhaus.org/drop/drop_v4.json | jq -r '.cidr // empty' 2>/dev/null >> "$TMP/v4.raw"
-    fetch https://www.spamhaus.org/drop/drop_v6.json | jq -r '.cidr // empty' 2>/dev/null >> "$TMP/v6.raw"
-fi
-# FireHOL Level 1 (v4, high-confidence)
-fetch https://iplists.firehol.org/files/firehol_level1.netset | grep -vE '^#' >> "$TMP/v4.raw"
-# Tor exit nodes (опц.)
-[ "$BLOCK_TOR_FLAG" = "1" ] && fetch https://check.torproject.org/torbulkexitlist >> "$TMP/v4.raw"
-# локальные дополнения оператора (v4 и v6 вперемешку)
-[ -r "$CUSTOM" ] && grep -vE '^\s*#|^\s*$' "$CUSTOM" >> "$TMP/v4.raw" && grep ':' "$CUSTOM" 2>/dev/null >> "$TMP/v6.raw"
-# v4: только валидные IP/CIDR, без приватных/CGNAT/loopback/0.0.0.0
-grep -hoE '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?' "$TMP/v4.raw" 2>/dev/null \
-  | grep -vE '^(0\.|10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)' \
-  | sort -u > "$TMP/v4.clean"
-# Слишком широкие префиксы — отказ: одна строка `x.x.x.x/0` в custom-blocklist.txt или в
-# испорченном фиде заблокировала бы весь интернет (v4 короче /8, v6 короче /19 не бывает
-# в настоящих списках злоумышленников).
-awk -F/ 'NF==1 || $2>=8' "$TMP/v4.clean" > "$TMP/v4.ok"
-WIDE4=$(( $(grep -c . "$TMP/v4.clean" 2>/dev/null || true) - $(grep -c . "$TMP/v4.ok" 2>/dev/null || true) ))
-mv -f "$TMP/v4.ok" "$TMP/v4.clean"
-[ "$WIDE4" -gt 0 ] && logger -t "$TAG" "отброшено $WIDE4 v4-префиксов шире /8 (ошибка фида/опечатка в custom)"
-# v6: из jq-чистых .cidr (+ кастомные), базовая sanity
-grep -hE '^[0-9a-fA-F:/]+$' "$TMP/v6.raw" 2>/dev/null | grep ':' | awk -F/ 'NF==1 || $2>=19' | sort -u > "$TMP/v6.clean"
-# `grep -c` на пустом файле САМ печатает 0 и возвращает rc=1, поэтому `|| echo 0` дописал бы
-# второй ноль и превратил число в "0\n0" — арифметика ниже сломалась бы на ровном месте.
-N4="$(grep -c . "$TMP/v4.clean" 2>/dev/null)"; N4="${N4:-0}"
-N6="$(grep -c . "$TMP/v6.clean" 2>/dev/null)"; N6="${N6:-0}"
-[ "$N4" -gt 0 ] || { logger -t "$TAG" "0 v4-записей (фиды недоступны?) — last-known-good"; exit 0; }
-{
-    echo "flush set inet na_filter blocklist_v4"
-    echo "add element inet na_filter blocklist_v4 { $(paste -sd, "$TMP/v4.clean") }"
-    if [ "$N6" -gt 0 ]; then
-        echo "flush set inet na_filter blocklist_v6"
-        echo "add element inet na_filter blocklist_v6 { $(paste -sd, "$TMP/v6.clean") }"
-    fi
-} > "$TMP/bl.nft"
-if nft -f "$TMP/bl.nft" 2>/dev/null; then
-    mkdir -p /var/lib/node-accelerator && date +%s > /var/lib/node-accelerator/blocklist.last
-    logger -t "$TAG" "blocklist обновлён: ${N4} v4 + ${N6} v6"
-else
-    logger -t "$TAG" "nft apply не прошёл — last-known-good"
-fi
-BLUP
-    chmod +x /usr/local/sbin/na-blocklist-update
+    write_blocklist_update
     cat > /etc/systemd/system/na-blocklist.service <<EOF
 [Unit]
 Description=node-accelerator threat blocklist update
@@ -2016,8 +2647,12 @@ WantedBy=timers.target
 EOF
     systemctl daemon-reload
     systemctl enable --now na-blocklist.timer >/dev/null 2>&1 || true
-    /usr/local/sbin/na-blocklist-update "$BLOCK_TOR" >/dev/null 2>&1 || true
+    # в фоне и самим юнитом — см. fleet-sync выше (фиды качаются до минуты каждый)
+    systemctl start --no-block na-blocklist.service >/dev/null 2>&1 || true
     ok "блоклисты включены (обновление $BLOCKLIST_REFRESH). Лог: journalctl -t na-blocklist"
+elif [[ "$FW_MODE" != "skip" && -f /etc/systemd/system/na-blocklist.timer ]]; then
+    systemctl disable --now na-blocklist.timer >/dev/null 2>&1 || true
+    info "блоклисты выключены — таймер снят"
 fi
 
 # ── conntrack phantom-eviction (защита от distributed connect-and-hold) ───────
@@ -2054,6 +2689,9 @@ LIVE_FLOOR="${NA_CTG_LIVE_FLOOR:-2}"
 BANTIME="${NA_CTG_BANTIME:-15m}"
 COARSE_MULT="${NA_CTG_COARSE_MULT:-3}"
 command -v conntrack >/dev/null 2>&1 || { logger -t "$TAG" "нет conntrack-tools"; exit 0; }
+# Сборщик не ответил — тик пропускаем. Пустой вывод ss читался как «живых сокетов нет ни у кого», и
+# в ENFORCE эвиктился каждый крупный клиент; пустой `ip addr` снимал защиту с адреса самой ноды.
+skip() { logger -t "$TAG" "тик пропущен: $1 не ответил"; exit 0; }
 
 # своя изолированная таблица (priority -5 → раньше na_filter); rollback = удалить таблицу
 nft list table inet na_ctguard >/dev/null 2>&1 || nft -f - <<'NFTG'
@@ -2068,20 +2706,31 @@ table inet na_ctguard {
 }
 NFTG
 
+# observe — только журнал: блокировки, оставшиеся от ENFORCE, снимаем сразу, а не по истечении срока
+# (до v4.4 оператор, отключивший ENFORCE из-за ложного бана, ждал ещё весь BANTIME)
+if [ "$ENFORCE" != 1 ]; then
+    for s in phantom_v4 phantom_v6; do
+        nft list set inet na_ctguard "$s" 2>/dev/null | awk '/elements = \{/ { f = 1 } END { exit !f }' || continue
+        nft flush set inet na_ctguard "$s" 2>/dev/null && logger -t "$TAG" "[observe] $s очищен: блокировки ENFORCE сняты"
+    done
+fi
+
 CT_TOTAL="$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)"
-SS_TOTAL="$(ss -tnH state established 2>/dev/null | wc -l)"
 # коарс-гейт: дорогой дамп только если conntrack заметно больше живых сокетов И велик
 [ "$CT_TOTAL" -ge "$PHANTOM_MIN" ] || exit 0
+TMP="$(mktemp -d)" && [ -d "$TMP" ] || { logger -t "$TAG" "не создан временный каталог (диск полон?)"; exit 1; }
+trap 'rm -rf "$TMP"' EXIT
+ss -tnH state established > "$TMP/ss" 2>/dev/null || skip ss
+SS_TOTAL="$(wc -l < "$TMP/ss")"
 [ "$CT_TOTAL" -ge $((SS_TOTAL * COARSE_MULT)) ] || exit 0
 
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 # Живые established по src-IP клиента.
 # `::ffff:` снимаем обязательно: когда сервис слушает на `*:443` (v6-сокет принимает
 # v4-mapped), ss печатает пиров как `[::ffff:1.2.3.4]`, а conntrack — голым `1.2.3.4`.
 # Без нормализации лукап живых сокетов не матчится НИКОГДА, live всегда читается как 0,
 # и LIVE_FLOOR — вся CGNAT-защита — не срабатывает: эвиктится любой холдер выше
 # PHANTOM_MIN. Ровно та же нормализация давно стоит в harvest_node_port_peers().
-ss -tnH state established 2>/dev/null | awk '{print $NF}' \
+awk '{print $NF}' "$TMP/ss" \
   | sed -E 's/:[0-9]+$//; s/^\[//; s/\]$//; s/^::ffff:([0-9.]+)$/\1/' | sort | uniq -c > "$TMP/live"
 # Адреса, которые НЕ могут быть источником входящей атаки и потому не бывают кандидатами.
 # Первый src= в записи conntrack — клиентский IP только для ВХОДЯЩИХ соединений; для
@@ -2089,20 +2738,21 @@ ss -tnH state established 2>/dev/null | awk '{print $NF}' \
 # фильтра нода становится крупнейшим «фантом-холдером»: банит сама себя, и `conntrack -D`
 # по своему адресу сносит состояние всех проксируемых сессий разом. Приватные диапазоны
 # отсекаем по той же причине — там живут docker-бриджи и туннельные плечи.
-SELF_RE="$( { ip -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1
+ip -o addr show scope global > "$TMP/ip" 2>/dev/null || skip ip
+SELF_RE="$( { awk '{print $4}' "$TMP/ip" | cut -d/ -f1
               printf '127.0.0.1\n::1\n'; } | sed 's/\./\\./g' | paste -sd'|' - )"
 PRIV_RE='^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|f[cd]|fe[89ab])'
 # conntrack по ПЕРВОМУ src= — только tcp, без собственных и служебных адресов
 # DNAT-потоки (опубликованные порты контейнеров, второй тенант на боксе) пропускаем:
 # их живые сокеты — в netns контейнера, ss хоста их не видит, и клиент выглядел бы фантомом
 # (бан на input отрезал бы его от сервисов ЭТОЙ ноды). DNAT = reply-src ≠ orig-dst.
-conntrack -L -p tcp 2>/dev/null \
-  | awk '{ s=""; d=""; rs="";
+conntrack -L -p tcp > "$TMP/raw" 2>/dev/null || skip conntrack
+awk '{ s=""; d=""; rs="";
            for(i=1;i<=NF;i++){
                if($i ~ /^src=/){ if(s=="") s=substr($i,5); else if(rs=="") rs=substr($i,5) }
                else if($i ~ /^dst=/ && d=="") d=substr($i,5)
            }
-           if (s != "" && (rs == "" || rs == d)) print s }' \
+           if (s != "" && (rs == "" || rs == d)) print s }' "$TMP/raw" \
   | grep -Ev "^(${SELF_RE})$" | grep -Ev "$PRIV_RE" \
   | sort | uniq -c | sort -rn > "$TMP/ct"
 
@@ -2123,9 +2773,14 @@ while read -r cnt ip; do
     cand=$((cand+1))
     if [ "$ENFORCE" = "1" ]; then
         if printf '%s' "$ip" | grep -q ':'; then setn=phantom_v6; else setn=phantom_v4; fi
-        nft add element inet na_ctguard "$setn" "{ $ip timeout $BANTIME }" 2>/dev/null \
-            && conntrack -D -s "$ip" >/dev/null 2>&1 && eict=$((eict+1))
-        logger -t "$TAG" "evict $ip ct=$cnt live=$live (bantime $BANTIME)"
+        # удаляем только TCP: по нему и решали. Без -p уходили и UDP-потоки того же адреса (Hysteria)
+        if nft add element inet na_ctguard "$setn" "{ $ip timeout $BANTIME }" 2>/dev/null; then
+            eict=$((eict+1)); r=""
+            conntrack -D -p tcp -s "$ip" >/dev/null 2>&1 || r="; записи conntrack не удалены"
+            logger -t "$TAG" "evict $ip ct=$cnt live=$live (bantime $BANTIME$r)"
+        else
+            logger -t "$TAG" "кандидат $ip ct=$cnt live=$live: nft не принял блокировку"
+        fi
     else
         logger -t "$TAG" "[observe] phantom-кандидат $ip ct=$cnt live=$live (NA_CTG_ENFORCE=0 — без эвикта)"
     fi
@@ -2243,39 +2898,84 @@ STAT
 }
 write_fw_status
 
-# ─── na-fw: whitelist и разбан одной командой ────────────────────────────────
-# Whitelist живёт в четырёх местах (живой сет, na_filter.nft, WHITELIST= в protect.conf,
-# CrowdSec-yaml), и до v4.2 штатного способа поменять его, кроме полного ре-рана, не было:
+# ─── na-fw: whitelist, разбан и подтверждение доступа одной командой ─────────
+# Whitelist живёт в пяти местах (живой сет, na_filter.nft, WHITELIST= в protect.conf, парсер и
+# allowlist CrowdSec), и до v4.2 штатного способа поменять его, кроме полного ре-рана, не было:
 # на флоте их правили sed'ом по отдельности (сотни *.bak-*), слои расходились, а ре-ран
 # молча возвращал старое. na-fw меняет все слои разом, файл проверяет nft -c до замены.
 write_na_fw() {
-    cat > /usr/local/sbin/na-fw <<'NAFW'
+    {
+        cat <<'NAFWH'
 #!/usr/bin/env bash
-# na-fw — whitelist и разбан для na_filter (ставит protect.sh, снимает rollback).
+# na-fw — whitelist, разбан и подтверждение доступа (ставит protect.sh, снимает rollback).
+#   na-fw confirm                — вход проверен: снять сейфти-таймер, правила остаются
 #   na-fw allow add <ip|cidr>…   — в whitelist: protect.conf, na_filter.nft, живой сет,
-#                                  CrowdSec (парсер + правило CROWDSEC_SCOPE=ssh)
+#                                  CrowdSec (парсер, allowlist, правило CROWDSEC_SCOPE=ssh)
 #   na-fw allow del <ip|cidr>…   — убрать оттуда же
 #   na-fw allow list             — что сейчас в whitelist (живой сет и protect.conf)
-#   na-fw unban <ip>…            — снять autoban/suspect и решения CrowdSec
+#   na-fw unban <ip>…            — снять autoban/suspect, блок ctguard и решения CrowdSec
+# Код возврата: 0 — сделано, 2 — сделано не во всех слоях (что именно — в строках [!]), 1 — отказ.
+# Функции до «set -euo» вшиты из lib/common.sh.
+NAFWH
+        declare -f ip4_ok ip6_ok v6_full_stream v6_full na_safety_pid nft_set_replace
+        cat <<'NAFW'
 set -euo pipefail
 CONF_DIR=/etc/node-accelerator
 STATE_DIR=/var/lib/node-accelerator
 CONF="$CONF_DIR/protect.conf"
 NFT_FILE="$CONF_DIR/na_filter.nft"
 CS_YAML=/etc/crowdsec/parsers/s02-enrich/na-whitelist.yaml
+CS_ALLOWLIST=node-accelerator
 SCOPE_NFT="$CONF_DIR/na-crowdsec-scope.nft"
+PARTIAL=0
 die() { echo "[x] $*" >&2; exit 1; }
 say() { echo "[+] $*"; }
+note() { echo "[!] $*" >&2; PARTIAL=1; }   # слой не обновлён
 [[ ${EUID:-$(id -u)} -eq 0 ]] || die "нужен root"
 fam_of() {   # fam_of <адрес> → 4|6; rc=1 — не адрес
-    if [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]]; then echo 4
-    elif [[ "$1" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ && "$1" == *:* ]]; then echo 6
-    else return 1; fi
+    if ip4_ok "$1"; then echo 4; elif ip6_ok "$1"; then echo 6; else return 1; fi
 }
 # /32 — хост только у v4: у v6 это префикс на 2^96 адресов (до v4.3 срезался у любого, и
 # `allow add 2001:db8::/32` клал в whitelist хост 2001:db8:: вместо префикса)
-norm() { local a="$1"; if [[ "$a" == *:* ]]; then a="${a%/128}"; else a="${a%/32}"; fi; printf '%s' "$a"; }
+norm() {
+    local a="$1" p n o1 o2 o3 o4
+    if [[ "$a" == *:* ]]; then
+        [[ "$a" == */* ]] && ip6_ok "$a" && a="${a%/*}/$((10#${a#*/}))"   # /064 — это /64
+        printf '%s' "${a%/128}"; return
+    fi
+    a="${a%/32}"
+    if [[ "$a" == */* ]] && ip4_ok "$a"; then   # 198.51.100.77/24 — та же сеть, что 198.51.100.0/24
+        p=$(( 10#${a#*/} )); IFS=. read -r o1 o2 o3 o4 <<<"${a%/*}"
+        n=$(( (o1 << 24 | o2 << 16 | o3 << 8 | o4) & ~((1 << (32 - p)) - 1) ))
+        a="$((n >> 24)).$((n >> 16 & 255)).$((n >> 8 & 255)).$((n & 255))/$p"
+    fi
+    printf '%s' "$a"
+}
 nonempty() { grep -v '^$' || true; }   # под pipefail пустой вход — не ошибка
+# Один IPv6 пишут по-разному (2001:db8::7 и 2001:0db8:0:0:0:0:0:7): сравнение строк адреса не
+# узнавало — del рапортовал «снят», а запись оставалась в conf и файле. Сравниваем полную форму.
+key() {
+    local a h p i d b out=""; a="$(norm "$1")"
+    [[ "$a" == *:* ]] || { printf '%s\n' "$a"; return; }
+    a="$(v6_full "$a")"
+    [[ "$a" == */* ]] || { printf '%s\n' "$a"; return; }
+    h="${a%/*}"; h="${h//:/}"; p="${a#*/}"   # сеть с битами хоста (2001:db8::1/64) — та же сеть
+    for (( i = 0; i < 32; i++ )); do
+        d=$(( 16#${h:i:1} )); b=$(( p - 4 * i ))
+        if (( b <= 0 )); then d=0; elif (( b < 4 )); then d=$(( d & (15 << (4 - b)) & 15 )); fi
+        out+="$(printf %x "$d")"
+    done
+    printf '%s/%s\n' "$out" "$p"
+}
+without() {   # without <адрес> < список по строке — список без этого адреса
+    local want x; want="$(key "$1")"
+    while IFS= read -r x; do [[ -z "$x" || "$(key "$x")" == "$want" ]] || printf '%s\n' "$x"; done
+}
+listed() {   # listed <адрес> < список — есть ли он там
+    local want x hit=1; want="$(key "$1")"
+    while IFS= read -r x; do [[ -n "$x" && "$(key "$x")" == "$want" ]] && hit=0; done
+    return "$hit"
+}
 # нет conf (сброс к дефолтам — `rm protect.conf`, так советует шапка самого файла) — пустой
 # список, conf_set создаст файл: под pipefail отказ sed ронял `cur="$(conf_list)"` молча, rc≠0
 conf_list() { [[ -f "$CONF" ]] || return 0; sed -nE 's/^: "\$\{WHITELIST:?=([^}]*)\}".*/\1/p' "$CONF" 2>/dev/null | tail -1; }
@@ -2283,10 +2983,10 @@ conf_list() { [[ -f "$CONF" ]] || return 0; sed -nE 's/^: "\$\{WHITELIST:?=([^}]
 # по пробелам («a, b» — естественный ввод в интерактиве) и сам срезает /32. Сравнивать надо в
 # той же нормализации: строкой целиком del не находил « b» или «b/32», адрес оставался в conf
 # (при отчёте «во всех слоях»), и ре-ран protect молча возвращал его в whitelist.
-conf_norm() { tr ', \t' '\n\n\n' | nonempty | while IFS= read -r x; do norm "$x"; echo; done | paste -sd, -; }
+conf_norm() { tr ', \t' '\n\n\n' | nonempty | while IFS= read -r x; do norm "$x"; echo; done; }
 conf_set() {   # conf_set <csv> — переписать WHITELIST= в protect.conf (none = пусто)
     local v="${1:-none}" tmp
-    [[ -f "$CONF" ]] || { umask 077; : > "$CONF"; }
+    [[ -f "$CONF" ]] || ( umask 077; : > "$CONF" )
     tmp="$(mktemp "$CONF.XXXXXX")"
     if grep -qE '^: "\$\{WHITELIST:?=' "$CONF"; then
         sed -E "s|^: \"\\\$\\{WHITELIST(:?)=[^}]*\\}\"|: \"\\\${WHITELIST\\1=$v}\"|" "$CONF" > "$tmp"
@@ -2305,46 +3005,115 @@ set_line() {   # set_line <4|6> <имя набора> <отступ> <элеме
     if [[ -n "$list" ]]; then printf '%sset %s { type %s; flags interval; auto-merge; elements = { %s } }%s' "$3" "$2" "$typ" "$list" "${5:-}"
     else printf '%sset %s { type %s; flags interval; auto-merge; }%s' "$3" "$2" "$typ" "${5:-}"; fi
 }
+live_elems() {   # live_elems 4|6 — живой whitelist; слитые соседние адреса nft печатает интервалом a-b
+    local re='([0-9]{1,3}\.){3}[0-9]{1,3}'
+    [[ "$1" == 6 ]] && re='[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}'
+    nft list set inet na_filter "whitelist_v$1" 2>/dev/null | sed -n '/elements = {/,/}/p' | grep -oE "$re(/[0-9]+|-$re)?" | paste -sd' ' - || true
+}
+# Живой набор = файл. Отказ nft раньше глотался, а отчёт всё равно был «обновлён во всех слоях».
+# Аргументы: <семейство таблицы> <таблица> <набор> <4|6> [<адрес>]
+live_sync() { file_elems "$4" | nft_set_replace "$1" "$2" "$3" 2>/dev/null; }
+live_add() {   # отказ — ещё не беда: адрес может быть уже покрыт сетью из набора (старый nft такой add отвергает)
+    nft add element "$1" "$2" "$3" "{ $5 }" 2>/dev/null || nft get element "$1" "$2" "$3" "{ $5 }" >/dev/null 2>&1 || live_sync "$@"
+}
+# Удаляем не поэлементно, а перечитывая набор: он с auto-merge, и соседние адреса с сетями склеены в
+# один интервал. `delete element` на нём ведёт себя по-разному: nft 1.0.2–1.0.6 вместе с сетью стирал
+# отдельно внесённые адреса внутри неё (панель теряла доступ), 1.0.9+ выбивал дыру в сети, которая
+# осталась в файле, 0.9.x отказывал.
+live_del() { live_sync "$@"; }
+lock() {   # один исполнитель на файрвол: параллельный прогон protect перезаписал бы файл и вернул баны
+    command -v flock >/dev/null 2>&1 || return 0
+    mkdir -p "$STATE_DIR"; exec 9>"$STATE_DIR/protect.lock"
+    flock -n 9 || die "идёт прогон protect (лок $STATE_DIR/protect.lock) — повтори после него"
+}
+has_table() { nft -t list table inet na_filter >/dev/null 2>&1; }
+cs_allowlist() {   # cs_allowlist add|remove <адрес> — решения CAPI и подписок (CrowdSec 1.6.6+)
+    command -v cscli >/dev/null 2>&1 && timeout 10 cscli allowlists --help >/dev/null 2>&1 || return 0
+    local v="$2" x
+    if [[ "$1" == add ]]; then
+        timeout 10 cscli allowlists create "$CS_ALLOWLIST" -d "node-accelerator: WHITELIST из protect.conf" >/dev/null 2>&1 || true
+    else
+        # запись могла лечь в другой форме (2001:db8::7 и 2001:0db8::7), а remove чужой строки отвечает кодом 0
+        v=""
+        if ! x="$(timeout 10 cscli allowlists inspect "$CS_ALLOWLIST" -o raw 2>/dev/null)"; then
+            # списка нет — снимать нечего; cscli не ответил — адрес мог остаться в исключениях
+            timeout 10 cscli allowlists list -o raw >/dev/null 2>&1 || note "$2: allowlist CrowdSec не прочитан — адрес мог в нём остаться (cscli allowlists inspect $CS_ALLOWLIST)"
+            return 0
+        fi
+        for x in $(awk -F, 'NR > 1 && $3 != "" { print $3 }' <<<"$x"); do
+            [[ "$(key "$x")" == "$(key "$2")" ]] && v="$x"
+        done
+        [[ -n "$v" ]] || return 0
+    fi
+    timeout 10 cscli allowlists "$1" "$CS_ALLOWLIST" "$v" >/dev/null 2>&1 \
+        || note "$2: allowlist CrowdSec не обновлён (cscli allowlists $1 $CS_ALLOWLIST $v)"
+}
 cmd="${1:-}"; sub="${2:-}"
 case "$cmd" in
+    confirm)
+        # Без лока: protect, спросив «Соединение работает?», держит его, пока ждёт ответа, а
+        # подтверждают как раз из второго окна.
+        if [[ -e "$STATE_DIR/protect.applying" ]] && command -v flock >/dev/null 2>&1 && ! ( exec 8>"$STATE_DIR/protect.lock"; flock -n 8 ); then
+            die "protect прямо сейчас меняет правила — проверь вход и повтори через несколько секунд"
+        fi
+        pend="$STATE_DIR/safety.pending"; fire="$STATE_DIR/safety.firing"; pidf="$STATE_DIR/na-fw-safety.pid"; armed=0
+        reverting() { systemctl is-active --quiet na-fw-safety.service 2>/dev/null || pgrep -f '^(/usr)?/bin/sh /usr/local/sbin/na-fw-safety-revert' >/dev/null 2>&1; }
+        pid="$(na_safety_pid "$pidf" || true)"
+        if [[ -n "$pid" ]] || systemctl is-active --quiet na-fw-safety.timer 2>/dev/null; then armed=1; fi
+        # запись о взводе — первой: таймер мог сработать прямо сейчас, и откат без неё ничего не тронет
+        if mv -f "$pend" "$STATE_DIR/safety.confirmed" 2>/dev/null; then armed=1; fi
+        systemctl stop na-fw-safety.timer 2>/dev/null || true
+        if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
+        # откат уже выполняется — ждём, чем он кончится, иначе таблица исчезла бы после «подтверждено»
+        for _ in {1..40}; do reverting || break; sleep 0.5; done
+        ! reverting || die "сейфти сейчас снимает правила — дождись конца (journalctl -t na-fw-safety) и повтори protect"
+        # firing без идущего отката — след оборванного ребутом: доступ подтверждён, доводить его не надо
+        if mv -f "$fire" "$STATE_DIR/safety.confirmed" 2>/dev/null; then armed=1; fi
+        rm -f "$pidf"
+        has_table || die "таблицы na_filter нет: сейфти уже сработал (или protect не применён) — защиты сейчас НЕТ. Повтори protect, SAFETY_DELAY=… побольше"
+        if [[ "$armed" == 1 ]]; then say "доступ подтверждён: сейфти снят, правила остаются и переживут перезагрузку"
+        else say "сейфти не взведён — подтверждать нечего, na_filter на месте"; fi ;;
     allow)
         [[ -f "$NFT_FILE" ]] || die "нет $NFT_FILE — protect не ставился (или FW_MODE=skip)"
+        sha_was="$(sha256sum "$NFT_FILE" | awk '{print $1}')"
         case "$sub" in
             list)
-                echo "живой сет v4: $(nft list set inet na_filter whitelist_v4 2>/dev/null | sed -n '/elements = {/,/}/p' | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]+)?' | paste -sd' ' - || true)"
-                echo "живой сет v6: $(nft list set inet na_filter whitelist_v6 2>/dev/null | sed -n '/elements = {/,/}/p' | grep -oE '[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}(/[0-9]+)?' | paste -sd' ' - || true)"
+                has_table || note "живой таблицы na_filter нет — правила сейчас не действуют"
+                echo "живой сет v4: $(live_elems 4)"
+                echo "живой сет v6: $(live_elems 6)"
                 echo "protect.conf: $(conf_list)"; exit 0 ;;
             add|del) ;;
             *) die "использование: na-fw allow add|del|list <ip|cidr>…" ;;
         esac
         shift 2; [[ $# -gt 0 ]] || die "не указан адрес"
-        # один исполнитель на файрвол: параллельный прогон protect перезаписал бы файл
-        if command -v flock >/dev/null 2>&1; then
-            mkdir -p "$STATE_DIR"; exec 9>"$STATE_DIR/protect.lock"
-            flock -n 9 || die "идёт прогон protect (лок $STATE_DIR/protect.lock) — повтори после него"
-        fi
+        lock
         cur="$(conf_list | conf_norm)"; [[ "$cur" == none ]] && cur=""
         e4="$(file_elems 4)"; e6="$(file_elems 6)"
-        live_add=(); live_del=()
+        items=()
         for a in "$@"; do
             fam="$(fam_of "$a")" || die "'$a' — не IPv4/IPv6/CIDR"
             a="$(norm "$a")"
             if [[ "$a" == */* ]]; then
-                pfx="${a#*/}"; deny_lt=8; warn_lt=29
+                pfx=$(( 10#${a#*/} )); deny_lt=8; warn_lt=29
                 [[ "$fam" == 6 ]] && { deny_lt=16; warn_lt=64; }
                 (( pfx >= deny_lt )) || die "'$a' — слишком широко для whitelist (полный обход защиты для огромного диапазона)"
-                (( pfx >= warn_lt )) || echo "[!] $a — это ПОЛНЫЙ обход защиты для всего диапазона; сузь до хостов, если можно" >&2
+                [[ "$sub" == del ]] || (( pfx >= warn_lt )) || echo "[!] $a — это ПОЛНЫЙ обход защиты для всего диапазона; сузь до хостов, если можно" >&2
             fi
+            if [[ "$fam" == 4 ]]; then have="$e4"; else have="$e6"; fi
             if [[ "$sub" == add ]]; then
-                [[ ",$cur," == *",$a,"* ]] || cur+="${cur:+,}$a"
-                if [[ "$fam" == 4 ]]; then e4+=$'\n'"$a"; else e6+=$'\n'"$a"; fi
-                live_add+=("$fam $a")
+                listed "$a" <<<"$cur" || cur+=$'\n'"$a"
+                listed "$a" <<<"$have" || have+=$'\n'"$a"
             else
-                cur="$(tr ',' '\n' <<<"$cur" | grep -vxF -- "$a" | paste -sd, - || true)"
-                if [[ "$fam" == 4 ]]; then e4="$(grep -vxF -- "$a" <<<"$e4" || true)"; else e6="$(grep -vxF -- "$a" <<<"$e6" || true)"; fi
-                live_del+=("$fam $a")
+                if ! listed "$a" <<<"$cur"$'\n'"$have" \
+                   && ! nft get element inet na_filter "whitelist_v$fam" "{ $a }" >/dev/null 2>&1; then
+                    note "$a: в whitelist его нет — снимать нечего"; continue
+                fi
+                cur="$(without "$a" <<<"$cur")"; have="$(without "$a" <<<"$have")"
             fi
+            if [[ "$fam" == 4 ]]; then e4="$have"; else e6="$have"; fi
+            items+=("$fam $a")
         done
+        (( ${#items[@]} )) || exit 2
         # 1) файл автозагрузки: обе строки сразу, nft -c ДО замены — не прошло, ничего не тронуто
         tmp="$(mktemp "$NFT_FILE.XXXXXX")"
         l4="$(set_line 4 whitelist_v4 '    ' "$e4")"; l6="$(set_line 6 whitelist_v6 '    ' "$e6")"
@@ -2352,19 +3121,29 @@ case "$cmd" in
         nft -c -f "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; die "изменённый na_filter.nft не прошёл nft -c — ничего не тронуто"; }
         chmod 0644 "$tmp"; mv -f "$tmp" "$NFT_FILE"
         # 2) живые наборы
-        for x in ${live_add[@]+"${live_add[@]}"}; do
-            nft add element inet na_filter "whitelist_v${x%% *}" "{ ${x#* } }" 2>/dev/null || true
-            nft delete element inet na_filter "autoban_v${x%% *}" "{ ${x#* } }" 2>/dev/null || true
-            say "allow ${x#* }"
-        done
-        for x in ${live_del[@]+"${live_del[@]}"}; do
-            nft delete element inet na_filter "whitelist_v${x%% *}" "{ ${x#* } }" 2>/dev/null \
-                || echo "[!] ${x#* } не удалён из живого сета (слит с соседним интервалом?) — уйдёт при ребуте/ре-ране protect" >&2
-            say "deny ${x#* } (снят из whitelist)"
+        live=1
+        has_table || { live=0; note "живой таблицы na_filter нет (сработал сейфти?) — адреса записаны в файлы, но правила сейчас не действуют: повтори protect"; }
+        for x in "${items[@]}"; do
+            f="${x%% *}"; a="${x#* }"
+            if [[ "$sub" == add ]]; then
+                if (( live )); then
+                    live_add inet na_filter "whitelist_v$f" "$f" "$a" || note "$a не добавлен в живой сет — подействует при ребуте/ре-ране protect"
+                    nft delete element inet na_filter "autoban_v$f" "{ $a }" 2>/dev/null || true
+                fi
+                say "allow $a"
+            else
+                if (( live )); then
+                    if ! live_del inet na_filter "whitelist_v$f" "$f" "$a"; then note "$a не удалён из живого сета — уйдёт при ребуте/ре-ране protect"
+                    elif [[ "$a" != */* ]] && nft get element inet na_filter "whitelist_v$f" "{ $a }" >/dev/null 2>&1; then
+                        echo "[!] $a по-прежнему проходит: он внутри другой записи whitelist (na-fw allow list)" >&2
+                    fi
+                fi
+                say "deny $a (снят из whitelist)"
+            fi
         done
         # 3) protect.conf — ре-ран protect применит то же самое
-        conf_set "$cur"
-        # 4) CrowdSec-парсер: из итогового файла
+        conf_set "$(nonempty <<<"$cur" | paste -sd, -)"
+        # 4) CrowdSec: парсер (решения по журналу ЭТОЙ ноды) — из итогового файла, allowlist — поадресно
         if [[ -d "$(dirname "$CS_YAML")" ]]; then
             ip=""; cidr=""
             for x in $(file_elems 4) $(file_elems 6); do
@@ -2373,10 +3152,11 @@ case "$cmd" in
             if [[ -n "$ip$cidr" ]]; then
                 { echo "name: node-accelerator/whitelist"; echo "description: never ban admin/panel"; echo "whitelist:"
                   echo "  reason: node-accelerator trusted"
-                  [[ -n "$ip"   ]] && { echo "  ip:";   printf "%s" "$ip"; }
-                  [[ -n "$cidr" ]] && { echo "  cidr:"; printf "%s" "$cidr"; }; } > "$CS_YAML"
+                  [[ -z "$ip"   ]] || { echo "  ip:";   printf "%s" "$ip"; }
+                  [[ -z "$cidr" ]] || { echo "  cidr:"; printf "%s" "$cidr"; }; } > "$CS_YAML"
             else rm -f "$CS_YAML"; fi
             systemctl reload crowdsec >/dev/null 2>&1 || true
+            for x in "${items[@]}"; do cs_allowlist "$([[ "$sub" == add ]] && echo add || echo remove)" "${x#* }"; done
         fi
         # 5) правило CROWDSEC_SCOPE=ssh: строки-наборы в файле + живые наборы (без рестарта bouncer'а)
         if [[ -f "$SCOPE_NFT" ]]; then
@@ -2387,39 +3167,48 @@ case "$cmd" in
             tmp="$(mktemp "$SCOPE_NFT.XXXXXX")"
             awk -v l4="$s4l" -v l6="$s6l" '/# na-wl4$/{print l4; next} /# na-wl6$/{print l6; next} {print}' "$SCOPE_NFT" > "$tmp"
             mv -f "$tmp" "$SCOPE_NFT"
-            # поэлементно, как основной whitelist: на nft 0.9.x `flush` + `add` всем списком
-            # падает целиком («interval overlaps»), если адрес лежит внутри CIDR из того же
-            # списка. Адрес, уже покрытый CIDR-ом набора, и так в whitelist — это проверяет get.
-            for x in ${live_add[@]+"${live_add[@]}"} ${live_del[@]+"${live_del[@]}"}; do
+            for x in "${items[@]}"; do
                 f="${x%% *}"; a="${x#* }"; tb="$t4"; fm=ip; [[ "$f" == 6 ]] && { tb="$t6"; fm=ip6; }
                 [[ -n "$tb" ]] || continue
                 if [[ "$sub" == add ]]; then
-                    nft add element "$fm" "$tb" "na_wl$f" "{ $a }" 2>/dev/null \
-                        || nft get element "$fm" "$tb" "na_wl$f" "{ $a }" >/dev/null 2>&1 \
-                        || echo "[!] $a не добавлен в живой набор na_wl$f правила CrowdSec — применится при ребуте/ре-ране protect" >&2
+                    live_add "$fm" "$tb" "na_wl$f" "$f" "$a" || note "$a не добавлен в живой набор na_wl$f правила CrowdSec — применится при ребуте/ре-ране protect"
                 else
-                    nft delete element "$fm" "$tb" "na_wl$f" "{ $a }" 2>/dev/null \
-                        || echo "[!] $a не удалён из живого набора na_wl$f правила CrowdSec (слит с соседним интервалом?) — уйдёт при ребуте/ре-ране protect" >&2
+                    live_del "$fm" "$tb" "na_wl$f" "$f" "$a" || note "$a не удалён из живого набора na_wl$f правила CrowdSec — уйдёт при ребуте/ре-ране protect"
                 fi
             done
         fi
-        # 6) хэш файла в маркере: правка через na-fw — не «ручная»
-        if [[ -f "$STATE_DIR/protect.installed" ]]; then
+        # 6) хэш файла в маркере: правка через na-fw — не «ручная». Но если файл уже был правлен руками, метку
+        # не освежаем: иначе диагностика перестаёт о нём предупреждать
+        if grep -qxF "nft_sha256=$sha_was" "$STATE_DIR/protect.installed" 2>/dev/null; then
             sha="$(sha256sum "$NFT_FILE" | awk '{print $1}')"
             sed -i.na-tmp -E "s/^nft_sha256=.*/nft_sha256=$sha/" "$STATE_DIR/protect.installed" && rm -f "$STATE_DIR/protect.installed.na-tmp"
         fi
+        if (( PARTIAL )); then echo "[!] whitelist обновлён не во всех слоях — см. строки [!] выше" >&2; exit 2; fi
         say "whitelist обновлён во всех слоях (сет, na_filter.nft, protect.conf, CrowdSec)" ;;
     unban)
         shift; [[ $# -gt 0 ]] || die "не указан адрес"
+        lock   # protect снимает копию банов и возвращает её в новую таблицу — разбан между ними пропал бы
         for a in "$@"; do
-            fam="$(fam_of "$a")" || die "'$a' — не IP"
-            for st in autoban suspect; do nft delete element inet na_filter "${st}_v$fam" "{ $a }" 2>/dev/null || true; done
-            command -v cscli >/dev/null 2>&1 && cscli decisions delete --ip "$a" >/dev/null 2>&1 || true
-            say "unban $a (autoban/suspect/CrowdSec)"
-        done ;;
-    *) sed -n '2,7p' "$0"; exit 1 ;;
+            [[ "$a" != */* ]] && fam="$(fam_of "$a")" || die "'$a' — не IP"
+            got=""
+            for x in "na_filter autoban" "na_filter suspect" "na_ctguard phantom"; do
+                nft delete element inet "${x% *}" "${x#* }_v$fam" "{ $a }" 2>/dev/null && got+="${got:+, }${x#* }"
+            done
+            if command -v cscli >/dev/null 2>&1; then
+                if out="$(timeout 20 cscli decisions delete --ip "$a" 2>&1)"; then
+                    n="$(grep -oE '[0-9]+ decision' <<<"$out" | grep -oE '^[0-9]+' | head -n 1 || true)"
+                    (( ${n:-0} > 0 )) && got+="${got:+, }CrowdSec ($n)"
+                else note "$a: cscli не ответил — решения CrowdSec могли остаться"; fi
+            fi
+            if [[ -n "$got" ]]; then say "unban $a: снят из $got"
+            else say "unban $a: забанен не был (autoban, suspect, ctguard, CrowdSec)"; fi
+        done
+        has_table || note "живой таблицы na_filter нет — защита сейчас не действует, снимать там нечего"
+        (( PARTIAL == 0 )) || exit 2 ;;
+    *) sed -n '2,9p' "$0"; exit 1 ;;
 esac
 NAFW
+    } > /usr/local/sbin/na-fw
     chmod +x /usr/local/sbin/na-fw
 }
 write_na_fw
@@ -2435,22 +3224,23 @@ cat > /usr/local/sbin/na-fw-top-talkers <<'TT'
 # лимиты (CONN_LIMIT/SYN_RATE) их не резали. Хелпер показывает кандидатов.
 #   na-fw-top-talkers [порт[,порт...]] [N]   (по умолчанию порты из protect, N=25)
 set -u
+MARK=/var/lib/node-accelerator/protect.installed
 DEF=443
-if [ -r /var/lib/node-accelerator/protect.installed ]; then
-    DEF="$(awk -F= '/^tcp_ports=/{print $2}' /var/lib/node-accelerator/protect.installed)"
-fi
-PORTS="${1:-${DEF:-443}}"
+# пустое tcp_ports= — это TCP_PORTS=none, а не «не знаю»: раньше тут молча подставлялся 443
+if [ -r "$MARK" ] && grep -q '^tcp_ports=' "$MARK"; then DEF="$(awk -F= '/^tcp_ports=/{print $2}' "$MARK")"; fi
+PORTS="${1:-$DEF}"
 N="${2:-25}"
 filt=""
 for p in ${PORTS//,/ }; do
     [ -n "$p" ] || continue
     filt="${filt:+$filt or }sport = :$p"
 done
-[ -n "$filt" ] || { echo "нет портов для анализа"; exit 1; }
+[ -n "$filt" ] || { echo "сервисных TCP-портов у protect нет (TCP_PORTS=none) — укажи порт: na-fw-top-talkers <порт>"; exit 1; }
+out="$(ss -Hnt state established "( $filt )" 2>/dev/null)" || { echo "ss не ответил (порты: $PORTS)" >&2; exit 1; }
 echo "── Топ-$N удалённых IP по established TCP на портах: $PORTS ──"
 # при `state established` ss не печатает колонку State — адрес пира последний, а не 5-й
-ss -Hnt state established "( $filt )" 2>/dev/null \
-    | awk '{print $NF}' \
+printf '%s\n' "$out" \
+    | awk 'NF {print $NF}' \
     | sed -E 's/:[0-9]+$//; s/^\[//; s/\]$//; s/^::ffff:([0-9.]+)$/\1/' \
     | sort | uniq -c | sort -rn | head -n "$N"
 TT
@@ -2529,19 +3319,24 @@ else
                 ok "Сейфти-таймер снят. Защита активна."
             else
                 err "Сейфти-таймер УЖЕ сработал (таблицы na_filter нет, автозагрузка выключена) — защиты сейчас нет. Прогони protect заново (SAFETY_DELAY=… побольше)."
+                exit 3
             fi
+        elif [[ -s "$STATE_DIR/safety.confirmed" ]] && nft -t list table inet na_filter >/dev/null 2>&1; then
+            ok "Доступ уже подтверждён из другого окна (na-fw confirm) — сейфти снят, защита активна."
         else
             warn "Сейфти оставлен: через ${SAFETY_DELAY}s na_filter удалится сам."
-            warn "Если всё ок — сними: systemctl stop na-fw-safety.timer  (или kill \$(cat $STATE_DIR/na-fw-safety.pid))"
+            warn "Если всё ок — подтверди: na-fw confirm"
         fi
     elif nft -t list table inet na_filter >/dev/null 2>&1; then
         warn "Неинтерактивно: сейфти-таймер на ${SAFETY_DELAY}s АКТИВЕН."
-        warn "Подтверди доступ и сними: systemctl stop na-fw-safety.timer"
+        warn "Проверь вход и подтверди: na-fw confirm. Без подтверждения правила снимутся; перезагрузка его не заменяет — после неё таймер взведётся заново."
     else
         # Сейфти успел сработать, пока после взвода шли apt (jq/conntrack), фиды блок-листов и
         # fleet-sync. «Таймер АКТИВЕН — подтверди и сними» тут ложь: вход работает (файрвола-то
         # нет), оператор снимал уже сработавший таймер и уходил с нодой без защиты.
         err "Сейфти-таймер УЖЕ сработал (таблицы na_filter нет, автозагрузка выключена) — защиты сейчас нет. Прогони protect заново (SAFETY_DELAY=… побольше)."
+        # не 0: оркестратор и `install.sh all` считали такую ноду защищённой и шли дальше
+        exit 3
     fi
     echo
     [[ "$FW_MODE" == "open" ]] && info "FW_MODE=open: не перечисленные порты открыты. Появится полный список — закрой всё ре-раном с FW_MODE=strict TCP_PORTS=… UDP_PORTS=…"
