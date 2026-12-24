@@ -61,6 +61,7 @@ cat "$2" > "$REC/tx"
 case "$(head -n 1 "$REC/tx")" in *blocklist_v4*) f=4;; *) f=6;; esac
 [ -f "$REC/refuse$f" ] && { echo "Error: syntax error, unexpected newline" >&2; exit 1; }
 # …а refuse_add — отказ на добавлении, когда прежнее уже удалено (первая попытка; возврат прежнего проходит)
+[ -s "$REC/refuse_n" ] && ! grep -q '^flush' "$REC/tx" && { sed -i.b 1d "$REC/refuse_n"; echo "Error: Could not process rule: No space left on device" >&2; exit 1; }
 [ -f "$REC/refuse_add" ] && ! grep -q '^flush' "$REC/tx" && { rm -f "$REC/refuse_add"; echo "Error: Could not process rule: No space left on device" >&2; exit 1; }
 # ядро 5.4: flush молча ничего не сделал — новое легло поверх прежнего, rc=0
 [ -f "$REC/k54" ] && grep -q '^flush' "$REC/tx" && { cat "$REC/tx" >> "$REC/live$f"; exit 0; }
@@ -140,7 +141,10 @@ go
 : > "$REC/refuse_add"; printf '192.0.2.95\n' > "$REC/feed/firehol_level1.netset"
 go
 { has 4 192.0.2.90 && hasnt 4 192.0.2.95; }; check $? "новое не принято вторым шагом — возвращено прежнее, набор не пуст"
-rm -f "$REC/old" "$REC/refuse_add"
+printf 'раз\nдва\n' > "$REC/refuse_n"; printf '192.0.2.96\n' > "$REC/feed/firehol_level1.netset"
+go
+{ has 4 192.0.2.90 && hasnt 4 192.0.2.96; }; check $? "не принято ни новое, ни возврат прежнего — набор поднят из удачной копии на диске"
+rm -f "$REC/old" "$REC/refuse_add" "$REC"/refuse_n*
 
 echo "== ядро 5.4: flush молча не срабатывает, а замена рапортует успех =="
 : > "$REC/k54"; printf '192.0.2.91\n' > "$REC/feed/firehol_level1.netset"

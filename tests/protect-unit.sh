@@ -474,7 +474,8 @@ case "\$1" in
 esac
 exit 0
 SC
-    printf '#!/bin/sh\necho "$*" >> "%s/cscli.log"\ncase "$*" in "decisions delete --ip 192.0.2.66") echo "3 decision(s) deleted";; "decisions delete"*) echo "0 decision(s) deleted";; esac\n[ ! -e "%s/csfail" ]\n' "$F" "$F" > "$F/bin/cscli"
+    printf 'name,created,value\nna,x,203.0.113.7\nna,x,2001:db8::77\n' > "$F/cslist"
+    printf '#!/bin/sh\necho "$*" >> "%s/cscli.log"\ncase "$*" in "allowlists add "*) [ ! -e "'"$F/csaddfail"'" ] || exit 1;; "allowlists inspect node-accelerator -o raw") cat "'"$F/cslist"'";; "decisions delete --ip 192.0.2.66") echo "3 decision(s) deleted";; "decisions delete"*) echo "0 decision(s) deleted";; esac\n[ ! -e "%s/csfail" ]\n' "$F" "$F" > "$F/bin/cscli"
     printf '#!/bin/sh\nexit 0\n' > "$F/bin/sleep"
     chmod +x "$F/bin"/*; mkdir -p "$F/active"
     printf ': "${FW_MODE:=strict}"\n: "${WHITELIST:=203.0.113.7}"\n' > "$F/etc/protect.conf"
@@ -555,6 +556,19 @@ SCN
     check "…а в файл и conf адрес записан" 2 "$(cat "$F/etc/na_filter.nft" "$F/etc/protect.conf" | grep -c '198.51.100.11')"
     rm -f "$F/notable"; fw allow del 198.51.100.11 >/dev/null
 
+    # адрес записан в другой форме — это та же запись: и в conf, и в файле, и в allowlist CrowdSec
+    fw allow add 2001:db8::77 198.51.100.0/24 2001:db8:5::/64 >/dev/null; : > "$F/cscli.log"
+    rc=0; OUT="$(fw allow del 2001:0db8::0077)" || rc=$?
+    check "del другой записью IPv6: снят и из allowlist CrowdSec" "0|1|0" \
+          "$rc|$(grep -c '^allowlists remove node-accelerator 2001:db8::77$' "$F/cscli.log")|$(cat "$F/etc/na_filter.nft" "$F/etc/protect.conf" | grep -c '2001:db8::77')"
+    rc=0; OUT="$(fw allow del 198.51.100.77/24 2001:db8:5::9/64)" || rc=$?
+    check "del сети с битами хоста — та же сеть" "0|0" "$rc|$(cat "$F/etc/na_filter.nft" "$F/etc/protect.conf" | grep -cE '198.51.100.0/24|2001:db8:5::')"
+    rc=0; OUT="$(fw allow del 192.0.2.250)" || rc=$?
+    check "del того, чего нет: сказано, код 2, без «снят»" "2|1|0" "$rc|$(grep -c 'снимать нечего' <<<"$OUT")|$(grep -c 'снят' <<<"$OUT")"
+    : > "$F/csaddfail"; rc=0; OUT="$(fw allow add 198.51.100.12)" || rc=$?; rm -f "$F/csaddfail"
+    check "allowlist CrowdSec отказал — код 2, а не «во всех слоях»" "2|1|0" "$rc|$(grep -c 'allowlist CrowdSec не обновлён' <<<"$OUT")|$(grep -c 'во всех слоях (' <<<"$OUT")"
+    fw allow del 198.51.100.12 >/dev/null || true
+
     # v4.4: unban — по факту
     echo 192.0.2.66 > "$F/live/na_filter.suspect_v4"; echo 192.0.2.66 > "$F/live/na_ctguard.phantom_v4"
     OUT="$(fw unban 192.0.2.66)"
@@ -579,6 +593,13 @@ SCN
           "$rc|$(grep -c 'доступ подтверждён' <<<"$OUT")|$(grep -c '^stop na-fw-safety.timer$' "$F/systemctl.log")|$(head -1 "$F/state/safety.confirmed")|$(ls "$F/state/safety.pending" 2>/dev/null | wc -l | tr -d ' ')"
     check "confirm без взвода — «подтверждать нечего»" 1 "$(fw confirm | grep -c 'подтверждать нечего')"
     : > "$F/notable"; rc=0; OUT="$(fw confirm)" || rc=$?; rm -f "$F/notable"
+    # откат уже идёт: ждём его конца — таблица исчезнет, и «подтверждено» было бы неправдой
+    : > "$F/active/na-fw-safety.service"; printf '#!/bin/sh\nrm -f "%s/active/na-fw-safety.service"; : > "%s/notable"\n' "$F" "$F" > "$F/bin/sleep"
+    rc2=0; fw confirm >/dev/null || rc2=$?; rm -f "$F/notable"; printf '#!/bin/sh\nexit 0\n' > "$F/bin/sleep"
+    check "confirm во время отката: дождались и сказали правду" 1 "$rc2"
+    # оборванный откат оставил safety.firing — подтверждение снимает и его
+    echo token=F > "$F/state/safety.firing"; fw confirm >/dev/null || true
+    check "confirm снимает след оборванного отката" "token=F|0" "$(cat "$F/state/safety.confirmed")|$(ls "$F/state/safety.firing" 2>/dev/null | wc -l | tr -d ' ')"
     check "confirm, когда сейфти уже сработал, — ошибка, а не «подтверждено»" "1|1" "$rc|$(grep -c 'защиты сейчас НЕТ' <<<"$OUT")"
     # protect ждёт ответа «Соединение работает?» с локом в руках — подтверждают из второго окна
     if command -v flock >/dev/null 2>&1; then

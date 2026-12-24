@@ -56,6 +56,8 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -n "$HDR" ] && [ -f "$HDR" ] && cat "$HDR" >> "$REC/curl.headers"
+for f in "$HDR" "$CFG"; do [ -z "$f" ] || ls -l "$f" | cut -c1-10 >> "$REC/curl.modes"; done
+ulimit -f >> "$REC/curl.fsize"
 [ -n "$CFG" ] && [ -f "$CFG" ] && cat "$CFG" >> "$REC/curl.config"
 [ -n "$OUT" ] && [ -f "$REC/fixture" ] && cp "$REC/fixture" "$OUT"
 cat "$REC/http" 2>/dev/null || printf '200'
